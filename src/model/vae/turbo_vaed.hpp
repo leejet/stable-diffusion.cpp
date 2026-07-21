@@ -315,10 +315,10 @@ namespace TURBOVAED {
             : has_conv_in(has_conv_in), has_upsampler(has_upsampler), is_dw(is_dw),
               in_ch(in_ch), out_ch(out_ch), num_resnets(num_resnets), s0(s0), r(r), dw_kernel(dw_kernel) {
             if (has_conv_in) {
-                // `upsampler_modified` follows sts[bi] for the conv_in resnet in the .py
-                // reference (which passes sts[bi] to both conv_in and the inner resnets when
-                // this block also carries an upsampler) — hence `has_upsampler`, not `false`.
-                blocks["conv_in"] = std::make_shared<TurboResnet3d>(in_ch, out_ch, is_dw, has_upsampler, dw_kernel);
+                // Reference TurboVAEDUpBlock3d.__init__ never passes is_upsampler_modified to
+                // conv_in's resnet (only to the per-layer `resnets` list below) — it always
+                // defaults to False (SiLU-first), regardless of has_upsampler.
+                blocks["conv_in"] = std::make_shared<TurboResnet3d>(in_ch, out_ch, is_dw, false, dw_kernel);
             }
             if (has_upsampler) {
                 blocks["upsamplers.0"] = std::make_shared<TurboUpsampler3d>(out_ch, s0, r);
@@ -633,10 +633,16 @@ namespace TURBOVAED {
             // TurboVAED decoder ops assume ggml shape [W, H, T, C] (ne0..ne3). No batch
             // unsqueeze — a WanVAE-style unsqueeze(2) would collapse T and C into ne3
             // via make_ggml_tensor's dim==5 merge rule and destroy the channel axis.
-            if (temporal_tiling_enabled && z4.shape()[2] > t_block_size) {
-                return compute_temporal_tiled(n_threads, z4);
+            sd::Tensor<float> result = (temporal_tiling_enabled && z4.shape()[2] > t_block_size)
+                                            ? compute_temporal_tiled(n_threads, z4)
+                                            : compute_single(n_threads, z4);
+            if (result.empty()) {
+                return result;
             }
-            return compute_single(n_threads, z4);
+            // The decoder's graph-tail permute returns [W, H, C, T]. Video consumers
+            // (decode_video_outputs / tensor_to_sd_image) expect the WanVAE/LTX video
+            // convention: 5D [W, H, T, C, N=1] (frame axis at ne2, batch dim restored).
+            return result.permute({0, 1, 3, 2}).unsqueeze(4);
         }
 
         sd::Tensor<float> compute_single(const int n_threads, const sd::Tensor<float>& z) {
