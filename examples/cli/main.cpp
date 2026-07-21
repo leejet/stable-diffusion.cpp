@@ -27,6 +27,9 @@
 
 namespace fs = std::filesystem;
 
+// Temporary CPU parity harness for the TurboVAED decoder (removed after verification).
+extern void sd_turbo_vaed_parity_test(const char* model_path, const char* z_path, const char* out_path);
+
 const char* previews_str[] = {
     "none",
     "proj",
@@ -564,6 +567,13 @@ bool save_results(const SDCliParams& cli_params,
 int main(int argc, const char* argv[]) {
     if (argc > 1 && std::string(argv[1]) == "--version") {
         std::cout << version_string() << "\n";
+        return EXIT_SUCCESS;
+    }
+
+    if (const char* pm = std::getenv("SD_TURBO_PARITY_MODEL")) {
+        const char* pz = std::getenv("SD_TURBO_PARITY_Z");
+        const char* po = std::getenv("SD_TURBO_PARITY_OUT");
+        sd_turbo_vaed_parity_test(pm, pz ? pz : "turbo_z.bin", po ? po : "turbo_out.bin");
         return EXIT_SUCCESS;
     }
 
