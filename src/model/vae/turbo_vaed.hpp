@@ -645,11 +645,15 @@ namespace TURBOVAED {
             return result.permute({0, 1, 3, 2}).unsqueeze(4);
         }
 
-        sd::Tensor<float> compute_single(const int n_threads, const sd::Tensor<float>& z) {
+        // release_weights=false keeps staged params resident across calls on this runner
+        // (compute_temporal_tiled uses this so the VAE's weights aren't re-staged/re-released
+        // on every one of its temporal tiles); the caller must then call runner_done() itself
+        // once all tiles are decoded.
+        sd::Tensor<float> compute_single(const int n_threads, const sd::Tensor<float>& z, bool release_weights = true) {
             auto get_graph = [&]() -> ggml_cgraph* {
                 return build_graph(z, true);
             };
-            auto result = GGMLRunner::compute<float>(get_graph, n_threads, true, true, true);
+            auto result = GGMLRunner::compute<float>(get_graph, n_threads, release_weights, true, release_weights);
             if (!result.has_value()) {
                 return {};
             }
@@ -711,10 +715,11 @@ namespace TURBOVAED {
                 auto z_chunk = sd::ops::slice(z, 2, start, end);
 
                 int64_t t_chunk_start = ggml_time_ms();
-                auto chunk_out        = compute_single(n_threads, z_chunk);
+                auto chunk_out        = compute_single(n_threads, z_chunk, /*release_weights=*/false);
                 int64_t t_chunk_end   = ggml_time_ms();
                 if (chunk_out.empty()) {
                     LOG_ERROR("TurboVAED temporal tile %lld/%lld decode failed", (long long)(i + 1), (long long)num_chunks);
+                    runner_done();
                     return {};
                 }
                 LOG_DEBUG("TurboVAED temporal tile %lld/%lld: latent [%lld, %lld) -> %lld output frames in %ldms",
@@ -753,6 +758,9 @@ namespace TURBOVAED {
                 prev_abs_start = abs_start;
                 prev_out_T     = chunk_T;
             }
+            // Every tile above kept weights resident (release_weights=false); release them
+            // here, once, instead of on every tile.
+            runner_done();
             return out;
         }
 
