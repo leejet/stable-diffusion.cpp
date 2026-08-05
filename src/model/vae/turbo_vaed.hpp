@@ -571,16 +571,14 @@ namespace TURBOVAED {
         // Wan2.2 48-channel de-norm (identical constants to WanVAERunner::get_latents_mean_std).
         // The file's bundled latents_mean/latents_std are identity and intentionally not used.
         sd::Tensor<float> diffusion_to_vae_latents(const sd::Tensor<float>& latents) override {
-            // Locate the channel axis: it is the only dim of size 48 (Wan2.2 z_dim).
-            // Matches WanVAERunner convention (dim=5 -> axis 3, dim=4 -> axis 2 or 3).
-            int channel_dim = -1;
-            for (int i = 0; i < latents.dim(); ++i) {
-                if (latents.shape()[static_cast<size_t>(i)] == 48) {
-                    channel_dim = i;
-                    break;
-                }
-            }
-            GGML_ASSERT(channel_dim >= 0);
+            // Locate the channel axis positionally: video latents are [W, H, T, C] (dim 4)
+            // or [W, H, T, C, B] (dim 5), so the channel axis is 3 either way. Searching for
+            // "the dim of size 48" instead aliases a spatial extent of 48 latent units
+            // (= 768 px), which applies the per-channel stats along H or W and stripes the
+            // decode along the other axis -- the 1024x768 / 768x1024 corruption.
+            GGML_ASSERT(latents.dim() >= 4);
+            const int channel_dim = 3;
+            GGML_ASSERT(latents.shape()[static_cast<size_t>(channel_dim)] == 48);
             std::vector<int64_t> stats_shape(static_cast<size_t>(latents.dim()), 1);
             stats_shape[static_cast<size_t>(channel_dim)] = 48;
 
