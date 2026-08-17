@@ -8,8 +8,12 @@ shapes and the same config as vanilla Wan2.2-TI2V-5B, so it runs on the existing
 Wan implementation, the Wan VAE, and the UMT5-XXL text encoder. Distillation
 changes tensor *values* only.
 
-It pairs naturally with [TurboVAED](fastwan.md#adreno--snapdragon--turbovaed-higher-quality-on-device-decode),
-which comes from the same project and decodes the same 48-channel latents.
+Its own reference pipeline decodes exclusively through TurboVAED
+(`vae_model=wan22_v1_tiling_16_12`, framewise, `t_block_size=16`/`t_stride=12`)
+— the full Wan2.2 VAE never decodes in upstream's own scripts, and is loaded
+only to encode I2V's init-latent. TurboVAED comes from the same AMD project
+and decodes the same 48-channel latents, so this is the canonical VAE for both
+T2V and I2V here, not an alternative.
 
 ## `--dit-format hummingbird` is required
 
@@ -56,12 +60,14 @@ denoiser is shared between both models and pins its schedule in either case.
 ## Download weights
 
 - Diffusion model: https://huggingface.co/amd/HummingbirdXT (`hm_2.2_5B/`)
-- vae — wan_2.2_vae (for Wan2.2 TI2V 5B only)
-    - safetensors: https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/blob/main/split_files/vae/wan2.2_vae.safetensors
-
-  > The Wan VAE needs a lot of VRAM. If you do not have enough, use TurboVAED
-  > (see above) or [taesd](taesd.md) instead, at some cost to quality.
-
+- vae (decode, T2V and I2V) — TurboVAED, the canonical decoder for this model
+    - safetensors: `wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors` from
+      https://huggingface.co/AMD/HummingbirdXT (`vae/wan22_v1_tiling_16_12/`)
+- vae-encoder (I2V init-latent encode only) — the full Wan2.2 VAE; TurboVAED has
+  no encoder, so I2V needs this second VAE alongside TurboVAED (see the I2V
+  example below)
+    - safetensors: https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/blob/main/split_files/vae/wan2.2_vae.safetensors,
+      or the `Wan2.2_VAE.pth` shipped in `hm_2.2_5B/`
 - umt5_xxl
     - safetensors: https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/blob/main/split_files/text_encoders/umt5_xxl_fp16.safetensors
     - gguf: https://huggingface.co/city96/umt5-xxl-encoder-gguf/tree/main
@@ -69,24 +75,11 @@ denoiser is shared between both models and pins its schedule in either case.
 Only the `hm_2.2_5B` TI2V model is supported. The XTX autoregressive long-video
 model and the `sr_v3.pth` super-resolution module are not implemented.
 
-## Low VRAM
-
-The checkpoint is ~9.4 GB in bf16, which does not fit a 10 GB card alongside the
-text encoder and VAE. Quantize it to a GGUF first — detection and the
-`--dit-format` declaration are unaffected by the file's precision:
-
-```
-./bin/sd-cli -M convert \
-  --diffusion-model ../models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors \
-  --type q8_0 -o hummingbird_ti2v_5b_q8_0.gguf
-```
-
-Pair it with a quantized UMT5-XXL (the fp16 encoder is 11 GB, larger than the
-whole card) and, if the Wan VAE still does not fit, `--vae-tiling` with a small
-`--vae-tile-size` — the decode compute buffer is sized per spatial tile across
-the full temporal depth, so the tile size is the lever that matters.
-
 ## Examples
+
+Parameters below (resolution, frame count, fps, seed) match upstream's own
+`infer/run_t2v.sh` and `infer/run_i2v.sh` exactly — both scripts use the same
+704x1280, 121 frames, 24 fps, seed 123.
 
 ### T2V
 
@@ -94,34 +87,14 @@ the full temporal depth, so the tile size is the lever that matters.
 ./bin/sd-cli -M vid_gen \
   --t5xxl ../models/text_encoders/umt5_xxl_fp16.safetensors \
   --diffusion-model ../models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors \
-  --vae ../models/vae/wan2.2_vae.safetensors \
+  --vae ../models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors \
   --dit-format hummingbird \
   -p "A curious raccoon peers through a vibrant field of yellow sunflowers, its eyes wide with interest." \
-  -v -W 832 -H 480 --diffusion-fa --offload-to-cpu --video-frames 81 --fps 16 -s 1024 \
+  -v -W 1280 -H 704 --diffusion-fa --offload-to-cpu --video-frames 121 --fps 24 -s 123 \
   -o output.avi
 ```
-
-Upstream's own T2V recipe is 704x1280, 121 frames at 24 fps; scale `-W`/`-H`/
-`--video-frames`/`--fps` up to that if you have the VRAM for it.
 
 [▶ HummingbirdXT 5B T2V (video)](../assets/hummingbird/HummingbirdXT_5B_t2v.mp4)
-
-### I2V
-
-```
-./bin/sd-cli -M vid_gen \
-  --t5xxl ../models/text_encoders/umt5_xxl_fp16.safetensors \
-  --diffusion-model ../models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors \
-  --vae ../models/vae/wan2.2_vae.safetensors \
-  --dit-format hummingbird \
-  -p "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard." \
-  -i ../assets/fastwan/wan_i2v_input.JPG \
-  -v -W 544 -H 704 --diffusion-fa --offload-to-cpu --video-frames 81 --fps 24 -s 1024 \
-  -o output.avi
-```
-
-I2V uses the same three step labels and the same shift as T2V, so no extra flags
-are needed beyond `-i`.
 
 ### I2V with TurboVAED
 
@@ -129,19 +102,33 @@ TurboVAED is decode-only — it has no encoder, in both this port and upstream's
 own `AutoencoderKLTurboVAED` (a `TurboVAEDDecoder3d` and `decode()`, nothing
 else). I2V needs to *encode* the input image into an init-latent, so pairing
 `--vae TurboVAED-checkpoint` with I2V needs a second, encode-capable VAE for
-that step:
+that step, matching upstream's own pipeline (a base full-VAE for encode, plus
+`compressed_vae`/TurboVAED for all decoding):
 
 ```
---vae ../models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors \
---vae-encoder ../models/HummingbirdXT/hm_2.2_5B/Wan2.2_VAE.pth \
+./bin/sd-cli -M vid_gen \
+  --t5xxl ../models/text_encoders/umt5_xxl_fp16.safetensors \
+  --diffusion-model ../models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors \
+  --vae ../models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors \
+  --vae-encoder ../models/HummingbirdXT/hm_2.2_5B/Wan2.2_VAE.pth \
+  --dit-format hummingbird \
+  -p "a lovely cat" \
+  -i ../assets/hummingbird/cat_with_sd_cpp_42.png \
+  -v -W 1280 -H 704 --diffusion-fa --offload-to-cpu --video-frames 121 --fps 24 -s 123 \
+  -o output.avi
 ```
 
 `--vae` keeps decoding through TurboVAED as usual; `--vae-encoder` (any full
 Wan2.2 VAE, e.g. the downloaded `Wan2.2_VAE.pth` from `hm_2.2_5B/` or the
 shared `wan2.2_vae.safetensors`) is used only for the I2V init-latent encode.
-Omitting `--vae-encoder` while `--vae` is TurboVAED now fails cleanly with a
+Omitting `--vae-encoder` while `--vae` is TurboVAED fails cleanly with a
 `LOG_ERROR` ("the configured VAE (--vae) cannot encode...") instead of
-crashing.
+crashing. I2V uses the same three step labels and the same shift as T2V, so no
+extra sampling flags are needed beyond `-i`/`--vae-encoder`.
+
+`cat_with_sd_cpp_42.png` is upstream's own canonical I2V reference input
+(sha256 `98bfff21…`), the same file its `i2v_cat_704x1280_f121_s3_seed123`
+reference dump conditions on.
 
 [▶ HummingbirdXT 5B I2V — TurboVAED decode + `--vae-encoder` (video)](../assets/hummingbird/HummingbirdXT_5B_i2v.mp4)
 
