@@ -584,6 +584,14 @@ static void collect_tensors_from_pickle_value(const PickleValue& value,
         if (item.first.kind == PickleValue::STRING && item.second.kind == PickleValue::TENSOR) {
             TensorStorage tensor_storage = item.second.tensor.tensor_storage;
             tensor_storage.name          = item.first.str_value;
+            if (tensor_storage.n_dims == 5) {
+                tensor_storage.n_dims = 4;
+                tensor_storage.ne[0]  = tensor_storage.ne[0] * tensor_storage.ne[1];
+                tensor_storage.ne[1]  = tensor_storage.ne[2];
+                tensor_storage.ne[2]  = tensor_storage.ne[3];
+                tensor_storage.ne[3]  = tensor_storage.ne[4];
+                tensor_storage.ne[4]  = 1;
+            }
             tensor_storage.reverse_ne();
             tensor_storages.push_back(tensor_storage);
         } else if (item.second.kind == PickleValue::DICT || item.second.kind == PickleValue::ORDERED_DICT) {

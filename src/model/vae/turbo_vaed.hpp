@@ -38,8 +38,8 @@ namespace TURBOVAED {
         for (int i = 1; i < pad; i++) {
             left = ggml_concat(ctx, left, first, 2);
         }
-        x         = ggml_concat(ctx, left, x, 2);
-        auto last = ggml_ext_slice(ctx, x, 2, x->ne[2] - 1, x->ne[2]);
+        x          = ggml_concat(ctx, left, x, 2);
+        auto last  = ggml_ext_slice(ctx, x, 2, x->ne[2] - 1, x->ne[2]);
         auto right = last;
         for (int i = 1; i < pad; i++) {
             right = ggml_concat(ctx, right, last, 2);
@@ -55,11 +55,11 @@ namespace TURBOVAED {
     // NOTE: this ordering differs from LTXVAE::depth_to_space_3d (co, tf, hf, wf), so
     // that helper cannot be reused. Derived by hand; validated by CPU parity test.
     static inline ggml_tensor* depth_to_space_turbo(ggml_context* ctx,
-                                                     ggml_tensor* x,
-                                                     int64_t C_in,
-                                                     int s0,
-                                                     int r,
-                                                     bool drop_first) {
+                                                    ggml_tensor* x,
+                                                    int64_t C_in,
+                                                    int s0,
+                                                    int r,
+                                                    bool drop_first) {
         const int64_t W  = x->ne[0];
         const int64_t H  = x->ne[1];
         const int64_t T  = x->ne[2];
@@ -72,9 +72,9 @@ namespace TURBOVAED {
         if (s0 > 1) {
             C1 = Cc / s0;
             // [W,H,T,Cc] -> [W*H, T, s0(tf), C1]
-            x  = ggml_reshape_4d(ctx, x, W * H, T, s0, C1);
+            x = ggml_reshape_4d(ctx, x, W * H, T, s0, C1);
             // -> [W*H, s0, T, C1]
-            x  = ggml_ext_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
+            x = ggml_ext_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
             // merge (s0, T) -> Tp = t*s0 + tf ; split (W*H) -> [W, H, Tp, C1]
             xt = ggml_reshape_4d(ctx, x, W, H, s0 * T, C1);
             Tp = s0 * T;
@@ -91,13 +91,13 @@ namespace TURBOVAED {
         s      = ggml_reshape_4d(ctx, s, W * r, H * Tp, r * C_in, 1);   // [W*r, H*Tp, hf*co]
 
         // HEIGHT expand
-        s = ggml_reshape_4d(ctx, s, W * r * H, Tp, r, C_in);            // [W*r*H, Tp, hf, co]
-        s = ggml_ext_cont(ctx, ggml_permute(ctx, s, 0, 1, 3, 2));       // [W*r*H, Tp, co, hf]
-        s = ggml_reshape_4d(ctx, s, W * r * H, Tp * C_in, r, 1);        // [W*r*H, Tp*co, hf]
-        s = ggml_reshape_4d(ctx, s, W * r, H, Tp * C_in, r);            // [W*r, H, Tp*co, hf]
-        s = ggml_ext_cont(ctx, ggml_permute(ctx, s, 0, 2, 3, 1));       // [W*r, hf, H, Tp*co]
-        s = ggml_reshape_4d(ctx, s, W * r, H * r, Tp * C_in, 1);        // [W*r, H*r, Tp*co]
-        s = ggml_reshape_4d(ctx, s, W * r, H * r, Tp, C_in);            // [W*r, H*r, Tp, co]
+        s = ggml_reshape_4d(ctx, s, W * r * H, Tp, r, C_in);       // [W*r*H, Tp, hf, co]
+        s = ggml_ext_cont(ctx, ggml_permute(ctx, s, 0, 1, 3, 2));  // [W*r*H, Tp, co, hf]
+        s = ggml_reshape_4d(ctx, s, W * r * H, Tp * C_in, r, 1);   // [W*r*H, Tp*co, hf]
+        s = ggml_reshape_4d(ctx, s, W * r, H, Tp * C_in, r);       // [W*r, H, Tp*co, hf]
+        s = ggml_ext_cont(ctx, ggml_permute(ctx, s, 0, 2, 3, 1));  // [W*r, hf, H, Tp*co]
+        s = ggml_reshape_4d(ctx, s, W * r, H * r, Tp * C_in, 1);   // [W*r, H*r, Tp*co]
+        s = ggml_reshape_4d(ctx, s, W * r, H * r, Tp, C_in);       // [W*r, H*r, Tp, co]
 
         if (drop_first && s0 > 1) {
             s = ggml_ext_slice(ctx, s, 2, s0 - 1, Tp);
@@ -125,17 +125,17 @@ namespace TURBOVAED {
             : channels(channels), kernel(kernel) {}
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
-            auto c            = ctx->ggml_ctx;
-            const int pad_t   = (kernel - 1) / 2;
-            const int pad_s   = kernel / 2;
-            ggml_tensor* w    = params["weight"];  // [kw, kh, kd, C]
-            ggml_tensor* b    = params["bias"];    // [C]
-            const int64_t T   = x->ne[2];
-            auto xp           = temporal_replicate_pad(c, x, pad_t);  // [W, H, T+2*pad_t, C]
-            ggml_tensor* acc  = nullptr;
+            auto c           = ctx->ggml_ctx;
+            const int pad_t  = (kernel - 1) / 2;
+            const int pad_s  = kernel / 2;
+            ggml_tensor* w   = params["weight"];  // [kw, kh, kd, C]
+            ggml_tensor* b   = params["bias"];    // [C]
+            const int64_t T  = x->ne[2];
+            auto xp          = temporal_replicate_pad(c, x, pad_t);  // [W, H, T+2*pad_t, C]
+            ggml_tensor* acc = nullptr;
             for (int tau = 0; tau < kernel; tau++) {
-                auto xt = ggml_ext_slice(c, xp, 2, tau, tau + T);         // [W, H, T, C]
-                xt      = ggml_cont(c, ggml_permute(c, xt, 0, 1, 3, 2));  // [W, H, C, T]
+                auto xt = ggml_ext_slice(c, xp, 2, tau, tau + T);               // [W, H, T, C]
+                xt      = ggml_cont(c, ggml_permute(c, xt, 0, 1, 3, 2));        // [W, H, C, T]
                 auto wt = ggml_cont(c, ggml_ext_slice(c, w, 2, tau, tau + 1));  // [kw, kh, 1, C]
                 ggml_tensor* y;
                 if (ctx->conv2d_direct_enabled) {
@@ -177,7 +177,7 @@ namespace TURBOVAED {
     public:
         PointwiseConv3d(int64_t in_ch, int64_t out_ch) {
             blocks["conv"] = std::make_shared<Conv3d>(in_ch, out_ch,
-                                                       std::tuple<int, int, int>{1, 1, 1});
+                                                      std::tuple<int, int, int>{1, 1, 1});
         }
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
             return std::dynamic_pointer_cast<Conv3d>(blocks["conv"])->forward(ctx, x);
@@ -231,12 +231,12 @@ namespace TURBOVAED {
 
             ggml_tensor* res = x;
             if (in_ch != out_ch) {
-                auto norm3     = std::dynamic_pointer_cast<LayerNorm>(blocks["norm3"]);
-                auto shortcut  = std::dynamic_pointer_cast<PointwiseConv3d>(blocks["conv_shortcut"]);
-                auto r         = ggml_ext_cont(c, ggml_permute(c, x, 1, 2, 3, 0));  // [C, W, H, T]
-                r              = norm3->forward(ctx, r);
-                r              = ggml_ext_cont(c, ggml_permute(c, r, 3, 0, 1, 2));  // [W, H, T, C]
-                res            = shortcut->forward(ctx, r);
+                auto norm3    = std::dynamic_pointer_cast<LayerNorm>(blocks["norm3"]);
+                auto shortcut = std::dynamic_pointer_cast<PointwiseConv3d>(blocks["conv_shortcut"]);
+                auto r        = ggml_ext_cont(c, ggml_permute(c, x, 1, 2, 3, 0));  // [C, W, H, T]
+                r             = norm3->forward(ctx, r);
+                r             = ggml_ext_cont(c, ggml_permute(c, r, 3, 0, 1, 2));  // [W, H, T, C]
+                res           = shortcut->forward(ctx, r);
             }
             return ggml_add(c, h, res);
         }
@@ -312,8 +312,7 @@ namespace TURBOVAED {
                        int s0,
                        int r,
                        int dw_kernel)
-            : has_conv_in(has_conv_in), has_upsampler(has_upsampler), is_dw(is_dw),
-              in_ch(in_ch), out_ch(out_ch), num_resnets(num_resnets), s0(s0), r(r), dw_kernel(dw_kernel) {
+            : has_conv_in(has_conv_in), has_upsampler(has_upsampler), is_dw(is_dw), in_ch(in_ch), out_ch(out_ch), num_resnets(num_resnets), s0(s0), r(r), dw_kernel(dw_kernel) {
             if (has_conv_in) {
                 // Reference TurboVAEDUpBlock3d.__init__ never passes is_upsampler_modified to
                 // conv_in's resnet (only to the per-layer `resnets` list below) — it always
@@ -344,25 +343,25 @@ namespace TURBOVAED {
     };
 
     struct TurboBlockConfig {
-        bool is_dw        = false;
-        bool has_conv_in  = false;
+        bool is_dw         = false;
+        bool has_conv_in   = false;
         bool has_upsampler = false;
-        int64_t in_ch     = 0;
-        int64_t out_ch    = 0;
-        int num_resnets   = 0;
-        int s0            = 1;
-        int r             = 1;
-        int dw_kernel     = 3;
+        int64_t in_ch      = 0;
+        int64_t out_ch     = 0;
+        int num_resnets    = 0;
+        int s0             = 1;
+        int r              = 1;
+        int dw_kernel      = 3;
     };
 
     struct TurboVAEDConfig {
-        int64_t latent_ch  = 48;
-        int64_t mid_ch     = 512;
-        bool mid_is_dw     = true;
-        int mid_resnets    = 4;
-        int dw_kernel      = 5;
+        int64_t latent_ch = 48;
+        int64_t mid_ch    = 512;
+        bool mid_is_dw    = true;
+        int mid_resnets   = 4;
+        int dw_kernel     = 5;
         std::vector<TurboBlockConfig> up_blocks;
-        bool has_upsampler2d = true;
+        bool has_upsampler2d   = true;
         int64_t upsampler2d_ch = 32;
         int64_t conv_out_in    = 8;
 
@@ -398,8 +397,8 @@ namespace TURBOVAED {
 
             for (int i = 0;; i++) {
                 const std::string ub = "up_blocks." + std::to_string(i) + ".";
-                bool dw = exists(ub + "resnets.0.conv1.depthwise_conv.weight");
-                bool plain = exists(ub + "resnets.0.conv1.conv.weight");
+                bool dw              = exists(ub + "resnets.0.conv1.depthwise_conv.weight");
+                bool plain           = exists(ub + "resnets.0.conv1.conv.weight");
                 if (!dw && !plain) {
                     break;
                 }
@@ -461,11 +460,11 @@ namespace TURBOVAED {
 
         explicit TurboVAEDDecoder(const TurboVAEDConfig& cfg)
             : cfg(cfg) {
-            blocks["conv_in"] = std::make_shared<LTXVAE::CausalConv3d>(cfg.latent_ch, cfg.mid_ch, 3);
+            blocks["conv_in"]   = std::make_shared<LTXVAE::CausalConv3d>(cfg.latent_ch, cfg.mid_ch, 3);
             blocks["mid_block"] = std::make_shared<TurboUpBlock3d>(
                 false, false, cfg.mid_is_dw, cfg.mid_ch, cfg.mid_ch, cfg.mid_resnets, 1, 1, cfg.dw_kernel);
             for (size_t i = 0; i < cfg.up_blocks.size(); i++) {
-                const auto& bc = cfg.up_blocks[i];
+                const auto& bc                           = cfg.up_blocks[i];
                 blocks["up_blocks." + std::to_string(i)] = std::make_shared<TurboUpBlock3d>(
                     bc.has_conv_in, bc.has_upsampler, bc.is_dw, bc.in_ch, bc.out_ch,
                     bc.num_resnets, bc.s0, bc.r, bc.dw_kernel);
@@ -604,6 +603,8 @@ namespace TURBOVAED {
             GGML_ABORT("TurboVAED is decode-only; vae_to_diffusion_latents unsupported");
         }
 
+        bool can_encode() const override { return false; }
+
         int get_encoder_output_channels(int input_channels) {
             SD_UNUSED(input_channels);
             GGML_ABORT("TurboVAED is decode-only; encode unsupported");
@@ -632,8 +633,8 @@ namespace TURBOVAED {
             // unsqueeze — a WanVAE-style unsqueeze(2) would collapse T and C into ne3
             // via make_ggml_tensor's dim==5 merge rule and destroy the channel axis.
             sd::Tensor<float> result = (temporal_tiling_enabled && z4.shape()[2] > t_block_size)
-                                            ? compute_temporal_tiled(n_threads, z4)
-                                            : compute_single(n_threads, z4);
+                                           ? compute_temporal_tiled(n_threads, z4)
+                                           : compute_single(n_threads, z4);
             if (result.empty()) {
                 return result;
             }
@@ -689,13 +690,13 @@ namespace TURBOVAED {
 
         sd::Tensor<float> compute_temporal_tiled(int n_threads, const sd::Tensor<float>& z) {
             const int64_t T_lat = z.shape()[2];
-            const int block   = std::min<int>(t_block_size, static_cast<int>(T_lat));
-            const int overlap = std::min<int>(t_overlap, block - 1);
-            const int stride  = std::max(1, block - overlap);
+            const int block     = std::min<int>(t_block_size, static_cast<int>(T_lat));
+            const int overlap   = std::min<int>(t_overlap, block - 1);
+            const int stride    = std::max(1, block - overlap);
             const int64_t num_chunks =
                 std::max<int64_t>(1, (T_lat - overlap + stride - 1) / stride);
-            const int tscale             = temporal_scale();
-            const int64_t T_out_total    = temporal_upscale(static_cast<int>(T_lat));
+            const int tscale          = temporal_scale();
+            const int64_t T_out_total = temporal_upscale(static_cast<int>(T_lat));
 
             LOG_INFO("TurboVAED temporal tiling: T_lat=%lld, block=%d, overlap=%d, stride=%d, %lld chunks, T_out=%lld",
                      (long long)T_lat, block, overlap, stride, (long long)num_chunks, (long long)T_out_total);
@@ -769,7 +770,7 @@ namespace TURBOVAED {
             auto z = sd::load_tensor_from_file_as_tensor<float>(z_path);
             print_sd_tensor(z, true, "turbo_z");
 
-            auto denormed = diffusion_to_vae_latents(z);
+            auto denormed             = diffusion_to_vae_latents(z);
             sd_tiling_params_t tiling = {false, false, 0, 0, 0.5f, 0, 0, nullptr};
             // Env-driven temporal tiling for parity vs numpy on longer T_lat:
             //   SD_TURBO_PARITY_T_BLOCK=<int>, SD_TURBO_PARITY_T_OVERLAP=<int>
@@ -786,7 +787,8 @@ namespace TURBOVAED {
                 int o = 0;
                 if (parse_strict_int(po, o) && o >= 0) {
                     tiling.temporal_tiling = true;
-                    if (!extra.empty()) extra += ",";
+                    if (!extra.empty())
+                        extra += ",";
                     extra += "t_overlap=" + std::to_string(o);
                 }
             }
@@ -795,9 +797,9 @@ namespace TURBOVAED {
                 LOG_INFO("turbo_vaed parity: enabling temporal tiling (%s)", extra.c_str());
             }
 
-            int64_t t0  = ggml_time_ms();
-            auto    out = decode(1, denormed, tiling, true);
-            int64_t t1  = ggml_time_ms();
+            int64_t t0 = ggml_time_ms();
+            auto out   = decode(1, denormed, tiling, true);
+            int64_t t1 = ggml_time_ms();
             GGML_ASSERT(!out.empty());
             print_sd_tensor(out, true, "turbo_out");
             LOG_INFO("turbo_vaed decode test done in %ldms", (long)(t1 - t0));
@@ -821,9 +823,9 @@ namespace TURBOVAED {
         static void load_from_file_and_test(const std::string& model_path,
                                             const std::string& z_path,
                                             const std::string& out_path) {
-            ggml_backend_t backend    = sd_backend_cpu_init();
-            auto           model_mgr  = std::make_shared<ModelManager>();
-            ModelLoader&   loader     = model_mgr->loader();
+            ggml_backend_t backend = sd_backend_cpu_init();
+            auto model_mgr         = std::make_shared<ModelManager>();
+            ModelLoader& loader    = model_mgr->loader();
             if (!loader.init_from_file_and_convert_name(model_path, "vae.")) {
                 LOG_ERROR("init model loader from file failed: '%s'", model_path.c_str());
                 return;
