@@ -1,8 +1,8 @@
 # How to Use
 
 HummingbirdXT 5B TI2V is AMD's DMD-distilled
-[Wan2.2-TI2V-5B](https://github.com/AMD-AGI/HummingbirdXT). Unlike FastWan, it is
-**not** a separate architecture port: the checkpoint uses native Wan tensor names
+[Wan2.2-TI2V-5B](https://github.com/AMD-AGI/HummingbirdXT). It is
+**not** a separate architecture: the checkpoint uses native Wan tensor names
 (`blocks.{i}.self_attn.q.weight`, `blocks.{i}.modulation`, ...) with the same
 shapes and the same config as vanilla Wan2.2-TI2V-5B, so it runs on the existing
 Wan implementation, the Wan VAE, and the UMT5-XXL text encoder. Distillation
@@ -47,10 +47,8 @@ The schedule is hardcoded to the step labels `[1000, 750, 500]` with flow shift
 `--shift 10.0`, and both use the same three labels), giving sigmas
 `[1.0, 0.967742, 0.909091]`.
 
-`--flow-shift` has no effect on the schedule. Unlike FastWan — whose scheduler
-cancels the shift out, making it shift-independent — HummingbirdXT's shift is
-load-bearing, so it is pinned at 10.0 rather than left adjustable. The DMD
-denoiser is shared between both models and pins its schedule in either case.
+`--flow-shift` has no effect on the schedule. HummingbirdXT's shift is
+load-bearing, so it is pinned at 10.0 rather than left adjustable.
 
 > One upstream quirk is deliberately not reproduced: upstream re-creates its RNG
 > with `seed + 2` on every re-noise call, so its per-step noise tensor is
@@ -75,6 +73,17 @@ denoiser is shared between both models and pins its schedule in either case.
 Only the `hm_2.2_5B` TI2V model is supported. The XTX autoregressive long-video
 model and the `sr_v3.pth` super-resolution module are not implemented.
 
+## Hardware
+
+The commands below reproduce the reference resolution and frame count and are
+intended for a high-VRAM GPU. On an NVIDIA A100-SXM4-80GB, measured with
+`--diffusion-fa --offload-to-cpu`, the canonical T2V run peaked at 63,933 MiB
+(62.4 GiB) of GPU memory. The canonical I2V run peaked at 63,937 MiB
+(62.4 GiB). These are observed peaks, not a minimum-card requirement; leave
+headroom for the driver and other workloads. CPU/RAM usage was approximately
+20.0 GiB for T2V and 21.3 GiB for I2V. The minimum-card requirement has not been
+established.
+
 ## Examples
 
 Parameters below (resolution, frame count, fps, seed) match upstream's own
@@ -89,18 +98,18 @@ Parameters below (resolution, frame count, fps, seed) match upstream's own
   --diffusion-model ../models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors \
   --vae ../models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors \
   --dit-format hummingbird \
-  -p "A curious raccoon peers through a vibrant field of yellow sunflowers, its eyes wide with interest." \
+  -p "A stylish woman walks down a Tokyo street filled with warm glowing neon and animated city signage. She wears a black leather jacket, a long red dress, and black boots, and carries a black purse. She wears sunglasses and red lipstick. She walks confidently and casually. The street is damp and reflective, creating a mirror effect of the colorful lights. Many pedestrians walk about." \
   -v -W 1280 -H 704 --diffusion-fa --offload-to-cpu --video-frames 121 --fps 24 -s 123 \
   -o output.avi
 ```
 
 [▶ HummingbirdXT 5B T2V (video)](../assets/hummingbird/HummingbirdXT_5B_t2v.mp4)
 
-### I2V with TurboVAED
+### I2V
 
-TurboVAED is decode-only — it has no encoder, in both this port and upstream's
-own `AutoencoderKLTurboVAED` (a `TurboVAEDDecoder3d` and `decode()`, nothing
-else). I2V needs to *encode* the input image into an init-latent, so pairing
+TurboVAED is decode-only — it has no encoder, in either this port or the reference
+`AutoencoderKLTurboVAED` (a `TurboVAEDDecoder3d` and `decode()`, nothing else).
+I2V needs to *encode* the input image into an init-latent, so pairing
 `--vae TurboVAED-checkpoint` with I2V needs a second, encode-capable VAE for
 that step, matching upstream's own pipeline (a base full-VAE for encode, plus
 `compressed_vae`/TurboVAED for all decoding):
@@ -118,7 +127,8 @@ that step, matching upstream's own pipeline (a base full-VAE for encode, plus
   -o output.avi
 ```
 
-`--vae` keeps decoding through TurboVAED as usual; `--vae-encoder` (any full
+`--vae` decodes through TurboVAED, matching the reference pipeline;
+`--vae-encoder` (any full
 Wan2.2 VAE, e.g. the downloaded `Wan2.2_VAE.pth` from `hm_2.2_5B/` or the
 shared `wan2.2_vae.safetensors`) is used only for the I2V init-latent encode.
 Omitting `--vae-encoder` while `--vae` is TurboVAED fails cleanly with a
