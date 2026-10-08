@@ -75,14 +75,14 @@ model and the `sr_v3.pth` super-resolution module are not implemented.
 
 ## Hardware
 
-The commands below reproduce the reference resolution and frame count and are
-intended for a high-VRAM GPU. On an NVIDIA A100-SXM4-80GB, measured with
+The canonical commands below reproduce the reference resolution and frame count.
+On an NVIDIA A100-SXM4-80GB, measured with
 `--diffusion-fa --offload-to-cpu`, the canonical T2V run peaked at 63,933 MiB
 (62.4 GiB) of GPU memory. The canonical I2V run peaked at 63,937 MiB
-(62.4 GiB). These are observed peaks, not a minimum-card requirement; leave
-headroom for the driver and other workloads. CPU/RAM usage was approximately
-20.0 GiB for T2V and 21.3 GiB for I2V. The minimum-card requirement has not been
-established.
+(62.4 GiB). Automatic segmented compute also runs canonical T2V on a 10 GiB
+card; see the command below. These are observed peaks, not minimum-card
+requirements; leave headroom for the driver and other workloads. CPU/RAM usage
+on the 80 GiB runs was approximately 20.0 GiB for T2V and 21.3 GiB for I2V.
 
 ## Examples
 
@@ -104,6 +104,31 @@ Parameters below (resolution, frame count, fps, seed) match upstream's own
 ```
 
 [▶ HummingbirdXT 5B T2V (video)](../assets/hummingbird/HummingbirdXT_5B_t2v.mp4)
+
+### 10 GiB VRAM T2V
+
+The fp16 Hummingbird-XT DiT and UMT5-XXL encoder can run unchanged on a 10 GiB
+GPU using automatic segmented compute. `--max-vram 8` sets an 8 GiB managed
+budget; CUDA contexts and other allocations remain outside that budget.
+TurboVAED temporal tiling limits each decode chunk to 16 latent frames with a
+4-frame overlap:
+
+```
+./build-container/bin/sd-cli -M vid_gen \
+  --t5xxl ../models/text_encoders/umt5_xxl_fp16.safetensors \
+  --diffusion-model ../models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors \
+  --vae ../models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors \
+  --dit-format hummingbird \
+  -p "A stylish woman walks down a Tokyo street filled with warm glowing neon and animated city signage. She wears a black leather jacket, a long red dress, and black boots, and carries a black purse. She wears sunglasses and red lipstick. She walks confidently and casually. The street is damp and reflective, creating a mirror effect of the colorful lights. Many pedestrians walk about." \
+  -v -W 1280 -H 704 --diffusion-fa --offload-to-cpu --max-vram 8 \
+  --temporal-tiling --extra-tiling-args "temporal_tile_frames=16,temporal_tile_overlap=4" \
+  --video-frames 121 --fps 24 -s 123 -o output.avi
+```
+
+This configuration completed on a 10,235 MiB `GRID A100D-10C`. A 200 ms
+`nvidia-smi` trace sampled a peak of 8,541 MiB. The VAE's first decode attempt
+exceeded the remaining memory, so the standard OOM fallback retried with
+spatial and temporal tiling and completed successfully.
 
 ### I2V
 
