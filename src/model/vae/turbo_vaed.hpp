@@ -317,7 +317,8 @@ namespace TURBOVAED {
                 // Reference TurboVAEDUpBlock3d.__init__ never passes is_upsampler_modified to
                 // conv_in's resnet (only to the per-layer `resnets` list below) — it always
                 // defaults to False (SiLU-first), regardless of has_upsampler.
-                blocks["conv_in"] = std::make_shared<TurboResnet3d>(in_ch, out_ch, is_dw, false, dw_kernel);
+                // Name conversion maps this transition block from `conv_in` to `conv1`.
+                blocks["conv1"] = std::make_shared<TurboResnet3d>(in_ch, out_ch, is_dw, false, dw_kernel);
             }
             if (has_upsampler) {
                 blocks["upsamplers.0"] = std::make_shared<TurboUpsampler3d>(out_ch, s0, r);
@@ -330,7 +331,7 @@ namespace TURBOVAED {
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
             if (has_conv_in) {
-                x = std::dynamic_pointer_cast<TurboResnet3d>(blocks["conv_in"])->forward(ctx, x);
+                x = std::dynamic_pointer_cast<TurboResnet3d>(blocks["conv1"])->forward(ctx, x);
             }
             if (has_upsampler) {
                 x = std::dynamic_pointer_cast<TurboUpsampler3d>(blocks["upsamplers.0"])->forward(ctx, x);
@@ -405,8 +406,8 @@ namespace TURBOVAED {
                 TurboBlockConfig bc;
                 bc.is_dw       = dw;
                 bc.dw_kernel   = dw ? cfg.dw_kernel : 3;
-                bc.has_conv_in = exists(ub + "conv_in.conv1.conv.weight") ||
-                                 exists(ub + "conv_in.conv1.pointwise_conv.weight");
+                bc.has_conv_in = exists(ub + "conv1.conv1.conv.weight") ||
+                                 exists(ub + "conv1.conv1.pointwise_conv.weight");
 
                 bc.num_resnets = 0;
                 while (exists(ub + "resnets." + std::to_string(bc.num_resnets) + ".conv1.pointwise_conv.weight") ||
@@ -419,7 +420,7 @@ namespace TURBOVAED {
                                : ne_of(ub + "resnets.0.conv2.conv.bias", 0);
 
                 if (bc.has_conv_in) {
-                    int64_t sc_ne3 = ne_of(ub + "conv_in.conv_shortcut.conv.weight", 3);
+                    int64_t sc_ne3 = ne_of(ub + "conv1.conv_shortcut.conv.weight", 3);
                     bc.in_ch       = sc_ne3 / bc.out_ch;
                 } else {
                     bc.in_ch = bc.out_ch;
@@ -519,9 +520,8 @@ namespace TURBOVAED {
         // boundary frames drift from the un-chunked reference by a few output frames
         // because the drop_first slice in the temporal upsamplers behaves differently at
         // chunk boundaries vs interior). Overlap blend absorbs that drift.
-        bool temporal_tiling_enabled = false;
-        int t_block_size             = 16;
-        int t_overlap                = 4;
+        int t_block_size = 16;
+        int t_overlap    = 4;
 
         TurboVAEDRunner(ggml_backend_t backend,
                         const String2TensorStorage& tensor_storage_map      = {},
@@ -538,24 +538,20 @@ namespace TURBOVAED {
             return "turbo_vaed";
         }
 
-        void set_temporal_tiling_enabled(bool enabled) override {
-            temporal_tiling_enabled = enabled;
+        bool supports_temporal_tiling(VAETemporalDirection direction) const override {
+            return direction == VAETemporalDirection::DECODE;
         }
 
-        void set_tiling_params(const sd_tiling_params_t& params) override {
-            temporal_tiling_enabled = params.temporal_tiling;
-            for (const auto& [key, value] : parse_key_value_args(params.extra_tiling_args, "TurboVAED extra tiling arg")) {
-                int parsed = 0;
-                if (!parse_strict_int(value, parsed)) {
-                    LOG_WARN("ignoring invalid TurboVAED extra tiling arg '%s=%s'", key.c_str(), value.c_str());
-                } else if (key == "t_block_size") {
-                    t_block_size = std::max(1, parsed);
-                } else if (key == "t_overlap") {
-                    t_overlap = std::max(0, parsed);
-                } else {
-                    LOG_WARN("ignoring unknown TurboVAED extra tiling arg '%s'", key.c_str());
-                }
-            }
+        int get_default_temporal_tile_frames(VAETemporalDirection direction) const override {
+            return direction == VAETemporalDirection::DECODE ? t_block_size : 1;
+        }
+
+        int get_default_temporal_tile_overlap(VAETemporalDirection direction) const override {
+            return direction == VAETemporalDirection::DECODE ? t_overlap : 0;
+        }
+
+        int get_temporal_tile_output_scale(VAETemporalDirection direction) const override {
+            return direction == VAETemporalDirection::DECODE ? temporal_scale() : 1;
         }
 
         void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
@@ -632,9 +628,7 @@ namespace TURBOVAED {
             // TurboVAED decoder ops assume ggml shape [W, H, T, C] (ne0..ne3). No batch
             // unsqueeze — a WanVAE-style unsqueeze(2) would collapse T and C into ne3
             // via make_ggml_tensor's dim==5 merge rule and destroy the channel axis.
-            sd::Tensor<float> result = (temporal_tiling_enabled && z4.shape()[2] > t_block_size)
-                                           ? compute_temporal_tiled(n_threads, z4)
-                                           : compute_single(n_threads, z4);
+            sd::Tensor<float> result = compute_single(n_threads, z4);
             if (result.empty()) {
                 return result;
             }
@@ -644,15 +638,11 @@ namespace TURBOVAED {
             return result.permute({0, 1, 3, 2}).unsqueeze(4);
         }
 
-        // release_weights=false keeps staged params resident across calls on this runner
-        // (compute_temporal_tiled uses this so the VAE's weights aren't re-staged/re-released
-        // on every one of its temporal tiles); the caller must then call runner_done() itself
-        // once all tiles are decoded.
-        sd::Tensor<float> compute_single(const int n_threads, const sd::Tensor<float>& z, bool release_weights = true) {
+        sd::Tensor<float> compute_single(const int n_threads, const sd::Tensor<float>& z, bool auto_runner_end = true) {
             auto get_graph = [&]() -> ggml_cgraph* {
                 return build_graph(z, true);
             };
-            auto result = GGMLRunner::compute<float>(get_graph, n_threads, release_weights, true, release_weights);
+            auto result = GGMLRunner::compute(get_graph, n_threads, auto_runner_end);
             if (!result.has_value()) {
                 return {};
             }
@@ -688,10 +678,12 @@ namespace TURBOVAED {
             return T;
         }
 
-        sd::Tensor<float> compute_temporal_tiled(int n_threads, const sd::Tensor<float>& z) {
+        sd::Tensor<float> compute_temporal_tiled(int n_threads,
+                                                 const sd::Tensor<float>& z,
+                                                 const VAETemporalTilingConfig& config) {
             const int64_t T_lat = z.shape()[2];
-            const int block     = std::min<int>(t_block_size, static_cast<int>(T_lat));
-            const int overlap   = std::min<int>(t_overlap, block - 1);
+            const int block     = std::min<int>(config.tile_frames, static_cast<int>(T_lat));
+            const int overlap   = std::min<int>(config.overlap, block - 1);
             const int stride    = std::max(1, block - overlap);
             const int64_t num_chunks =
                 std::max<int64_t>(1, (T_lat - overlap + stride - 1) / stride);
@@ -712,13 +704,15 @@ namespace TURBOVAED {
                     break;
                 }
                 auto z_chunk = sd::ops::slice(z, 2, start, end);
+                if (z_chunk.dim() == 5 && z_chunk.shape()[4] == 1) {
+                    z_chunk = z_chunk.squeeze(4);
+                }
 
                 int64_t t_chunk_start = ggml_time_ms();
                 auto chunk_out        = compute_single(n_threads, z_chunk, /*release_weights=*/false);
                 int64_t t_chunk_end   = ggml_time_ms();
                 if (chunk_out.empty()) {
                     LOG_ERROR("TurboVAED temporal tile %lld/%lld decode failed", (long long)(i + 1), (long long)num_chunks);
-                    runner_done();
                     return {};
                 }
                 LOG_DEBUG("TurboVAED temporal tile %lld/%lld: latent [%lld, %lld) -> %lld output frames in %ldms",
@@ -727,8 +721,8 @@ namespace TURBOVAED {
                           (long long)chunk_out.shape()[3],
                           (long)(t_chunk_end - t_chunk_start));
 
-                // free_compute_buffer between chunks to avoid holding the peak allocation.
-                free_compute_buffer();
+                // Drop graph-cache state between chunks while retaining staged weights.
+                free_cache_ctx_and_buffer();
 
                 const int64_t abs_start = tscale * start;
                 const int64_t chunk_T   = chunk_out.shape()[3];
@@ -757,10 +751,19 @@ namespace TURBOVAED {
                 prev_abs_start = abs_start;
                 prev_out_T     = chunk_T;
             }
-            // Every tile above kept weights resident (release_weights=false); release them
-            // here, once, instead of on every tile.
-            runner_done();
             return out;
+        }
+
+        sd::Tensor<float> _compute_temporal_tiled(const int n_threads,
+                                                  const sd::Tensor<float>& input,
+                                                  VAETemporalDirection direction,
+                                                  const VAETemporalTilingConfig& config) override {
+            GGML_ASSERT(direction == VAETemporalDirection::DECODE);
+            auto result = compute_temporal_tiled(n_threads, input, config);
+            if (result.empty()) {
+                return result;
+            }
+            return result.permute({0, 1, 3, 2}).unsqueeze(4);
         }
 
         // Decode-only parity harness (CPU): reads a diffusion-space latent [W,H,T,48] from
@@ -780,7 +783,7 @@ namespace TURBOVAED {
                 int b = 0;
                 if (parse_strict_int(pb, b) && b > 0) {
                     tiling.temporal_tiling = true;
-                    extra += "t_block_size=" + std::to_string(b);
+                    extra += "temporal_tile_frames=" + std::to_string(b);
                 }
             }
             if (const char* po = std::getenv("SD_TURBO_PARITY_T_OVERLAP")) {
@@ -789,7 +792,7 @@ namespace TURBOVAED {
                     tiling.temporal_tiling = true;
                     if (!extra.empty())
                         extra += ",";
-                    extra += "t_overlap=" + std::to_string(o);
+                    extra += "temporal_tile_overlap=" + std::to_string(o);
                 }
             }
             if (!extra.empty()) {
@@ -825,7 +828,7 @@ namespace TURBOVAED {
                                             const std::string& out_path) {
             ggml_backend_t backend = sd_backend_cpu_init();
             auto model_mgr         = std::make_shared<ModelManager>();
-            ModelLoader& loader    = model_mgr->loader();
+            ModelLoader loader;
             if (!loader.init_from_file_and_convert_name(model_path, "vae.")) {
                 LOG_ERROR("init model loader from file failed: '%s'", model_path.c_str());
                 return;
@@ -835,7 +838,8 @@ namespace TURBOVAED {
                                                          "first_stage_model",
                                                          VERSION_WAN2_2_TI2V,
                                                          model_mgr);
-            if (!model_mgr->register_runner_params("TurboVAED test",
+            if (!model_mgr->set_loader(std::move(loader)) ||
+                !model_mgr->register_runner_params(ModelComponent::VAE,
                                                    *vae,
                                                    ModelManager::ResidencyMode::ParamBackend,
                                                    backend,
