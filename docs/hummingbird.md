@@ -77,7 +77,7 @@ model and the `sr_v3.pth` super-resolution module are not implemented.
 
 The canonical commands below reproduce the reference resolution and frame count.
 On an NVIDIA A100-SXM4-80GB, measured with
-`--diffusion-fa --offload-to-cpu`, the canonical T2V run peaked at 63,933 MiB
+`--flash-attn off,diffusion=on --offload-to-cpu`, the canonical T2V run peaked at 63,933 MiB
 (62.4 GiB) of GPU memory. The canonical I2V run peaked at 63,937 MiB
 (62.4 GiB). Automatic segmented compute also runs canonical T2V on a 10 GiB
 card; see the command below. These are observed peaks, not minimum-card
@@ -99,7 +99,7 @@ Parameters below (resolution, frame count, fps, seed) match upstream's own
   --vae ../models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors \
   --dit-format hummingbird \
   -p "A stylish woman walks down a Tokyo street filled with warm glowing neon and animated city signage. She wears a black leather jacket, a long red dress, and black boots, and carries a black purse. She wears sunglasses and red lipstick. She walks confidently and casually. The street is damp and reflective, creating a mirror effect of the colorful lights. Many pedestrians walk about." \
-  -v -W 1280 -H 704 --diffusion-fa --offload-to-cpu --video-frames 121 --fps 24 -s 123 \
+  -v -W 1280 -H 704 --flash-attn off,diffusion=on --offload-to-cpu --video-frames 121 --fps 24 -s 123 \
   -o output.avi
 ```
 
@@ -120,7 +120,7 @@ TurboVAED temporal tiling limits each decode chunk to 16 latent frames with a
   --vae ../models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors \
   --dit-format hummingbird \
   -p "A stylish woman walks down a Tokyo street filled with warm glowing neon and animated city signage. She wears a black leather jacket, a long red dress, and black boots, and carries a black purse. She wears sunglasses and red lipstick. She walks confidently and casually. The street is damp and reflective, creating a mirror effect of the colorful lights. Many pedestrians walk about." \
-  -v -W 1280 -H 704 --diffusion-fa --offload-to-cpu --max-vram 8 \
+  -v -W 1280 -H 704 --flash-attn off,diffusion=on --offload-to-cpu --max-vram 8 \
   --temporal-tiling --extra-tiling-args "temporal_tile_frames=16,temporal_tile_overlap=4" \
   --video-frames 121 --fps 24 -s 123 -o output.avi
 ```
@@ -148,7 +148,7 @@ that step, matching upstream's own pipeline (a base full-VAE for encode, plus
   --dit-format hummingbird \
   -p "a lovely cat" \
   -i ../assets/hummingbird/cat_with_sd_cpp_42.png \
-  -v -W 1280 -H 704 --diffusion-fa --offload-to-cpu --video-frames 121 --fps 24 -s 123 \
+  -v -W 1280 -H 704 --flash-attn off,diffusion=on --offload-to-cpu --video-frames 121 --fps 24 -s 123 \
   -o output.avi
 ```
 
