@@ -498,11 +498,6 @@ namespace TURBOVAED {
             x = rms_norm_channel(c, x);
             x = ggml_silu(c, x);
             x = conv_out->forward(ctx, x, false);
-            // Decoder pipeline uses ggml layout [W, H, T, C] internally. The base VAE
-            // caller (tensor_to_sd_image / preprocessing_tensor_frame_to_sd_image) expects
-            // a 4D output as [W, H, C, T] (channel on axis 2, frames on axis 3), matching
-            // the WanVAE decoder convention. Swap T<->C once at the graph tail.
-            x = ggml_cont(c, ggml_permute(c, x, 0, 1, 3, 2));
             return x;
         }
     };
@@ -632,10 +627,7 @@ namespace TURBOVAED {
             if (result.empty()) {
                 return result;
             }
-            // The decoder's graph-tail permute returns [W, H, C, T]. Video consumers
-            // (decode_video_outputs / tensor_to_sd_image) expect the WanVAE/LTX video
-            // convention: 5D [W, H, T, C, N=1] (frame axis at ne2, batch dim restored).
-            return result.permute({0, 1, 3, 2}).unsqueeze(4);
+            return result.unsqueeze(4);
         }
 
         sd::Tensor<float> compute_single(const int n_threads, const sd::Tensor<float>& z, bool auto_runner_end = true) {
@@ -681,6 +673,7 @@ namespace TURBOVAED {
         sd::Tensor<float> compute_temporal_tiled(int n_threads,
                                                  const sd::Tensor<float>& z,
                                                  const VAETemporalTilingConfig& config) {
+            // The decoder and video consumers both use [W, H, T, C].
             const int64_t T_lat = z.shape()[2];
             const int block     = std::min<int>(config.tile_frames, static_cast<int>(T_lat));
             const int overlap   = std::min<int>(config.overlap, block - 1);
@@ -718,34 +711,34 @@ namespace TURBOVAED {
                 LOG_DEBUG("TurboVAED temporal tile %lld/%lld: latent [%lld, %lld) -> %lld output frames in %ldms",
                           (long long)(i + 1), (long long)num_chunks,
                           (long long)start, (long long)end,
-                          (long long)chunk_out.shape()[3],
+                          (long long)chunk_out.shape()[2],
                           (long)(t_chunk_end - t_chunk_start));
 
                 // Drop graph-cache state between chunks while retaining staged weights.
                 free_cache_ctx_and_buffer();
 
                 const int64_t abs_start = tscale * start;
-                const int64_t chunk_T   = chunk_out.shape()[3];
+                const int64_t chunk_T   = chunk_out.shape()[2];
 
                 if (i == 0) {
                     std::vector<int64_t> full_shape = chunk_out.shape();
-                    full_shape[3]                   = T_out_total;
+                    full_shape[2]                   = T_out_total;
                     out                             = sd::zeros<float>(full_shape);
-                    sd::ops::slice_assign(&out, 3, 0, chunk_T, chunk_out);
+                    sd::ops::slice_assign(&out, 2, 0, chunk_T, chunk_out);
                 } else {
                     // Blend region in output space: [abs_start, prev_abs_start + prev_out_T).
                     const int64_t blend_end = std::min<int64_t>(prev_abs_start + prev_out_T, abs_start + chunk_T);
                     const int64_t blend_len = std::max<int64_t>(0, blend_end - abs_start);
                     for (int64_t j = 0; j < blend_len; ++j) {
                         const float alpha = static_cast<float>(j + 1) / static_cast<float>(blend_len + 1);
-                        auto prev_frame   = sd::ops::slice(out, 3, abs_start + j, abs_start + j + 1);
-                        auto new_frame    = sd::ops::slice(chunk_out, 3, j, j + 1);
+                        auto prev_frame   = sd::ops::slice(out, 2, abs_start + j, abs_start + j + 1);
+                        auto new_frame    = sd::ops::slice(chunk_out, 2, j, j + 1);
                         auto blended      = prev_frame * (1.0f - alpha) + new_frame * alpha;
-                        sd::ops::slice_assign(&out, 3, abs_start + j, abs_start + j + 1, blended);
+                        sd::ops::slice_assign(&out, 2, abs_start + j, abs_start + j + 1, blended);
                     }
                     if (chunk_T > blend_len) {
-                        auto tail = sd::ops::slice(chunk_out, 3, blend_len, chunk_T);
-                        sd::ops::slice_assign(&out, 3, abs_start + blend_len, abs_start + chunk_T, tail);
+                        auto tail = sd::ops::slice(chunk_out, 2, blend_len, chunk_T);
+                        sd::ops::slice_assign(&out, 2, abs_start + blend_len, abs_start + chunk_T, tail);
                     }
                 }
                 prev_abs_start = abs_start;
@@ -763,7 +756,7 @@ namespace TURBOVAED {
             if (result.empty()) {
                 return result;
             }
-            return result.permute({0, 1, 3, 2}).unsqueeze(4);
+            return result.unsqueeze(4);
         }
     };
 
