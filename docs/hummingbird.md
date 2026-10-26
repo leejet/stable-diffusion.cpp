@@ -90,6 +90,9 @@ Parameters below (resolution, frame count, fps, seed) match upstream's own
 `infer/run_t2v.sh` and `infer/run_i2v.sh` exactly — both scripts use the same
 704x1280, 121 frames, 24 fps, seed 123.
 
+HummingbirdXT I2V defaults its init-image preprocessing to a center crop and
+Lanczos resize. Supply `--image-preprocess` to override that behavior.
+
 ### T2V
 
 ```
