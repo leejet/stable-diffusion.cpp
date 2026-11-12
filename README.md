@@ -89,7 +89,7 @@ API and command-line option may change frequently.***
     - [Fibo 2.0 Dev / Edit Turbo](./docs/models/fibo2.md#fibo-20-edit-turbo)
     - [MOSS-Image Edit](./docs/models/moss_image.md#moss-image-edit)
   - Video Models
-    - [Wan2.1/Wan2.2, including FastWan2.2 TI2V](./docs/models/wan.md)
+    - [Wan2.1/Wan2.2, including FastWan2.2 TI2V and HummingbirdXT](./docs/models/wan.md)
     - [MiniMax-H3](./docs/models/minimax_h3.md)
     - [LTX-2.3/LTX-2.5](./docs/models/ltx2.md)
     - [HunyuanVideo 1.5](./docs/models/hunyuan_video.md)
@@ -105,6 +105,7 @@ API and command-line option may change frequently.***
   - [Textual inversion embeddings](./docs/embeddings.md) for SD 1.x/2.x/SDXL via `--embd-dir` and `<embedding:...>` tags
   - Latent Consistency Models support (LCM/LCM-LoRA)
   - Faster and memory efficient latent decoding with [TAESD](./docs/models/taesd.md)
+  - Lightweight Wan2.2 TI2V decoding with [TurboVAED](./docs/models/wan.md#hummingbirdxt-and-turbovaed)
   - Upscale images with [ESRGAN or MoSR](./docs/models/esrgan.md) and [Kandinsky ImageSR 2.0](./docs/models/kandinsky_imagesr.md)
 - Supported backends
   - CPU (AVX, AVX2 and AVX512 support for x86 architectures)

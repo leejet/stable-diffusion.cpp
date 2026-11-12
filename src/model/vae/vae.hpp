@@ -186,6 +186,8 @@ public:
 
     virtual int get_encoder_output_channels(int input_channels) = 0;
 
+    virtual bool can_encode() const { return true; }
+
     bool can_temporal_tile_decode() const {
         return supports_temporal_tiling(VAETemporalDirection::DECODE);
     }

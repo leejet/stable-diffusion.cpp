@@ -16,30 +16,32 @@
 // AMD HummingbirdXT TurboVAED decoder (AutoencoderKLTurboVAED / TurboVAEDDecoder3d).
 // Decode-only, non-causal, whole-clip: decodes Wan2.2 TI2V latents (z=48, 16x spatial /
 // 4x temporal) with depthwise-separable convs + pixel-shuffle upsampling. Ported from
-// U:/hummingbird_vae.py; architecture verified against the wan22_v1_tiling_16_12 weights.
+// AMD's HummingbirdXT implementation; architecture verified against the wan22_v1_tiling_16_12 weights.
 namespace TURBOVAED {
 
     // RMSNorm over the channel dim (torch dim=1 / ggml ne3), no affine, eps=1e-8.
     // Reuses the same permute/rms/permute pattern as LTXVAE::PixelNorm3D.
-    static inline ggml_tensor* rms_norm_channel(ggml_context* ctx, ggml_tensor* x, float eps = 1e-8f) {
-        auto h = ggml_ext_cont(ctx, ggml_permute(ctx, x, 1, 2, 3, 0));  // [C, W, H, T]
-        h      = ggml_rms_norm(ctx, h, eps);
-        h      = ggml_ext_cont(ctx, ggml_permute(ctx, h, 3, 0, 1, 2));  // [W, H, T, C]
+    static inline ggml_tensor* rms_norm_channel(GGMLRunnerContext* ctx, ggml_tensor* x, float eps = 1e-8f) {
+        auto c = ctx->ggml_ctx;
+        auto h = ggml_ext_cont(ctx, ggml_permute(c, x, 1, 2, 3, 0));  // [C, W, H, T]
+        h      = ggml_rms_norm(c, h, eps);
+        h      = ggml_ext_cont(ctx, ggml_permute(c, h, 3, 0, 1, 2));  // [W, H, T, C]
         return h;
     }
 
     // Replicate-pad `pad` frames on both temporal ends. x: [W, H, T, C].
-    static inline ggml_tensor* temporal_replicate_pad(ggml_context* ctx, ggml_tensor* x, int pad) {
+    static inline ggml_tensor* temporal_replicate_pad(GGMLRunnerContext* runner_ctx, ggml_tensor* x, int pad) {
+        auto ctx = runner_ctx->ggml_ctx;
         if (pad <= 0) {
             return x;
         }
-        auto first = ggml_ext_slice(ctx, x, 2, 0, 1);
+        auto first = ggml_ext_slice(runner_ctx, x, 2, 0, 1);
         auto left  = first;
         for (int i = 1; i < pad; i++) {
             left = ggml_concat(ctx, left, first, 2);
         }
         x          = ggml_concat(ctx, left, x, 2);
-        auto last  = ggml_ext_slice(ctx, x, 2, x->ne[2] - 1, x->ne[2]);
+        auto last  = ggml_ext_slice(runner_ctx, x, 2, x->ne[2] - 1, x->ne[2]);
         auto right = last;
         for (int i = 1; i < pad; i++) {
             right = ggml_concat(ctx, right, last, 2);
@@ -54,12 +56,13 @@ namespace TURBOVAED {
     // Output: [W*r, H*r, T*s0 - (drop_first ? s0-1 : 0), C_in].
     // NOTE: this ordering differs from LTXVAE::depth_to_space_3d (co, tf, hf, wf), so
     // that helper cannot be reused. Derived by hand; validated by CPU parity test.
-    static inline ggml_tensor* depth_to_space_turbo(ggml_context* ctx,
+    static inline ggml_tensor* depth_to_space_turbo(GGMLRunnerContext* runner_ctx,
                                                     ggml_tensor* x,
                                                     int64_t C_in,
                                                     int s0,
                                                     int r,
                                                     bool drop_first) {
+        auto ctx         = runner_ctx->ggml_ctx;
         const int64_t W  = x->ne[0];
         const int64_t H  = x->ne[1];
         const int64_t T  = x->ne[2];
@@ -74,7 +77,7 @@ namespace TURBOVAED {
             // [W,H,T,Cc] -> [W*H, T, s0(tf), C1]
             x = ggml_reshape_4d(ctx, x, W * H, T, s0, C1);
             // -> [W*H, s0, T, C1]
-            x = ggml_ext_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
+            x = ggml_ext_cont(runner_ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
             // merge (s0, T) -> Tp = t*s0 + tf ; split (W*H) -> [W, H, Tp, C1]
             xt = ggml_reshape_4d(ctx, x, W, H, s0 * T, C1);
             Tp = s0 * T;
@@ -86,21 +89,21 @@ namespace TURBOVAED {
 
         // ---- spatial pixel shuffle (factor r), C1 = co*r*r + hf*r + wf ----
         // WIDTH expand
-        auto s = ggml_reshape_4d(ctx, xt, W, H * Tp, r, r * C_in);      // [W, H*Tp, wf, hf*co]
-        s      = ggml_ext_cont(ctx, ggml_permute(ctx, s, 1, 2, 0, 3));  // [wf, W, H*Tp, hf*co]
-        s      = ggml_reshape_4d(ctx, s, W * r, H * Tp, r * C_in, 1);   // [W*r, H*Tp, hf*co]
+        auto s = ggml_reshape_4d(ctx, xt, W, H * Tp, r, r * C_in);             // [W, H*Tp, wf, hf*co]
+        s      = ggml_ext_cont(runner_ctx, ggml_permute(ctx, s, 1, 2, 0, 3));  // [wf, W, H*Tp, hf*co]
+        s      = ggml_reshape_4d(ctx, s, W * r, H * Tp, r * C_in, 1);          // [W*r, H*Tp, hf*co]
 
         // HEIGHT expand
-        s = ggml_reshape_4d(ctx, s, W * r * H, Tp, r, C_in);       // [W*r*H, Tp, hf, co]
-        s = ggml_ext_cont(ctx, ggml_permute(ctx, s, 0, 1, 3, 2));  // [W*r*H, Tp, co, hf]
-        s = ggml_reshape_4d(ctx, s, W * r * H, Tp * C_in, r, 1);   // [W*r*H, Tp*co, hf]
-        s = ggml_reshape_4d(ctx, s, W * r, H, Tp * C_in, r);       // [W*r, H, Tp*co, hf]
-        s = ggml_ext_cont(ctx, ggml_permute(ctx, s, 0, 2, 3, 1));  // [W*r, hf, H, Tp*co]
-        s = ggml_reshape_4d(ctx, s, W * r, H * r, Tp * C_in, 1);   // [W*r, H*r, Tp*co]
-        s = ggml_reshape_4d(ctx, s, W * r, H * r, Tp, C_in);       // [W*r, H*r, Tp, co]
+        s = ggml_reshape_4d(ctx, s, W * r * H, Tp, r, C_in);              // [W*r*H, Tp, hf, co]
+        s = ggml_ext_cont(runner_ctx, ggml_permute(ctx, s, 0, 1, 3, 2));  // [W*r*H, Tp, co, hf]
+        s = ggml_reshape_4d(ctx, s, W * r * H, Tp * C_in, r, 1);          // [W*r*H, Tp*co, hf]
+        s = ggml_reshape_4d(ctx, s, W * r, H, Tp * C_in, r);              // [W*r, H, Tp*co, hf]
+        s = ggml_ext_cont(runner_ctx, ggml_permute(ctx, s, 0, 2, 3, 1));  // [W*r, hf, H, Tp*co]
+        s = ggml_reshape_4d(ctx, s, W * r, H * r, Tp * C_in, 1);          // [W*r, H*r, Tp*co]
+        s = ggml_reshape_4d(ctx, s, W * r, H * r, Tp, C_in);              // [W*r, H*r, Tp, co]
 
         if (drop_first && s0 > 1) {
-            s = ggml_ext_slice(ctx, s, 2, s0 - 1, Tp);
+            s = ggml_ext_slice(runner_ctx, s, 2, s0 - 1, Tp);
         }
         return s;
     }
@@ -131,12 +134,12 @@ namespace TURBOVAED {
             ggml_tensor* w   = params["weight"];  // [kw, kh, kd, C]
             ggml_tensor* b   = params["bias"];    // [C]
             const int64_t T  = x->ne[2];
-            auto xp          = temporal_replicate_pad(c, x, pad_t);  // [W, H, T+2*pad_t, C]
+            auto xp          = temporal_replicate_pad(ctx, x, pad_t);  // [W, H, T+2*pad_t, C]
             ggml_tensor* acc = nullptr;
             for (int tau = 0; tau < kernel; tau++) {
-                auto xt = ggml_ext_slice(c, xp, 2, tau, tau + T);               // [W, H, T, C]
-                xt      = ggml_cont(c, ggml_permute(c, xt, 0, 1, 3, 2));        // [W, H, C, T]
-                auto wt = ggml_cont(c, ggml_ext_slice(c, w, 2, tau, tau + 1));  // [kw, kh, 1, C]
+                auto xt = ggml_ext_slice(ctx, xp, 2, tau, tau + T);               // [W, H, T, C]
+                xt      = ggml_cont(c, ggml_permute(c, xt, 0, 1, 3, 2));          // [W, H, C, T]
+                auto wt = ggml_cont(c, ggml_ext_slice(ctx, w, 2, tau, tau + 1));  // [kw, kh, 1, C]
                 ggml_tensor* y;
                 if (ctx->conv2d_direct_enabled) {
                     y = ggml_conv_2d_dw_direct(c, wt, xt, 1, 1, pad_s, pad_s, 1, 1);
@@ -222,10 +225,10 @@ namespace TURBOVAED {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
             auto c = ctx->ggml_ctx;
 
-            auto h = rms_norm_channel(c, x);
+            auto h = rms_norm_channel(ctx, x);
             h      = upsampler_modified ? ggml_relu(c, h) : ggml_silu(c, h);
             h      = conv_forward(ctx, "conv1", h);
-            h      = rms_norm_channel(c, h);
+            h      = rms_norm_channel(ctx, h);
             h      = ggml_silu(c, h);
             h      = conv_forward(ctx, "conv2", h);
 
@@ -233,9 +236,9 @@ namespace TURBOVAED {
             if (in_ch != out_ch) {
                 auto norm3    = std::dynamic_pointer_cast<LayerNorm>(blocks["norm3"]);
                 auto shortcut = std::dynamic_pointer_cast<PointwiseConv3d>(blocks["conv_shortcut"]);
-                auto r        = ggml_ext_cont(c, ggml_permute(c, x, 1, 2, 3, 0));  // [C, W, H, T]
+                auto r        = ggml_ext_cont(ctx, ggml_permute(c, x, 1, 2, 3, 0));  // [C, W, H, T]
                 r             = norm3->forward(ctx, r);
-                r             = ggml_ext_cont(c, ggml_permute(c, r, 3, 0, 1, 2));  // [W, H, T, C]
+                r             = ggml_ext_cont(ctx, ggml_permute(c, r, 3, 0, 1, 2));  // [W, H, T, C]
                 res           = shortcut->forward(ctx, r);
             }
             return ggml_add(c, h, res);
@@ -258,7 +261,7 @@ namespace TURBOVAED {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
             auto conv = std::dynamic_pointer_cast<LTXVAE::CausalConv3d>(blocks["conv"]);
             x         = conv->forward(ctx, x, false);
-            x         = depth_to_space_turbo(ctx->ggml_ctx, x, in_ch, s0, r, /*drop_first*/ true);
+            x         = depth_to_space_turbo(ctx, x, in_ch, s0, r, /*drop_first*/ true);
             return x;
         }
     };
@@ -283,7 +286,7 @@ namespace TURBOVAED {
             x         = ggml_cont(c, ggml_permute(c, x, 0, 1, 3, 2));  // [W, H, C, T] (T as batch)
             x         = conv->forward(ctx, x);
             x         = ggml_cont(c, ggml_permute(c, x, 0, 1, 3, 2));  // [W, H, T, C]
-            x         = depth_to_space_turbo(c, x, in_ch / 4, /*s0*/ 1, /*r*/ 2, /*drop_first*/ false);
+            x         = depth_to_space_turbo(ctx, x, in_ch / 4, /*s0*/ 1, /*r*/ 2, /*drop_first*/ false);
             return x;
         }
     };
@@ -489,13 +492,13 @@ namespace TURBOVAED {
             }
 
             if (cfg.has_upsampler2d) {
-                x       = rms_norm_channel(c, x);
+                x       = rms_norm_channel(ctx, x);
                 x       = ggml_silu(c, x);
                 auto up = std::dynamic_pointer_cast<TurboConv2dSplitUpsampler>(blocks["upsampler2d_1"]);
                 x       = up->forward(ctx, x);
             }
 
-            x = rms_norm_channel(c, x);
+            x = rms_norm_channel(ctx, x);
             x = ggml_silu(c, x);
             x = conv_out->forward(ctx, x, false);
             return x;
@@ -519,10 +522,10 @@ namespace TURBOVAED {
         int t_overlap    = 4;
 
         TurboVAEDRunner(ggml_backend_t backend,
-                        const String2TensorStorage& tensor_storage_map      = {},
-                        const std::string prefix                            = "",
-                        SDVersion version                                   = VERSION_WAN2_2_TI2V,
-                        std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
+                        const String2TensorStorage& tensor_storage_map         = {},
+                        const std::string prefix                               = "",
+                        SDVersion version                                      = VERSION_WAN2_2_TI2V,
+                        std::shared_ptr<DeviceResidencyManager> weight_manager = nullptr)
             : VAE(version, backend, prefix, weight_manager) {
             cfg     = TurboVAEDConfig::detect_from_weights(tensor_storage_map);
             decoder = TurboVAEDDecoder(cfg);
@@ -553,7 +556,7 @@ namespace TURBOVAED {
             decoder.get_param_tensors(tensors, weight_prefix);
         }
 
-        sd::Tensor<float> vae_output_to_latents(const sd::Tensor<float>& vae_output, std::shared_ptr<RNG> rng) override {
+        sd::Tensor<float> vae_output_to_latents(const sd::Tensor<float>& vae_output, std::shared_ptr<RNG> rng, VAEPosterior, bool) override {
             SD_UNUSED(rng);
             return vae_output;
         }
@@ -606,7 +609,7 @@ namespace TURBOVAED {
             ggml_cgraph* gf = new_graph_custom(10240 * z_tensor.shape()[2]);
             ggml_tensor* z  = make_input(z_tensor);
 
-            auto runner_ctx  = get_context();
+            auto runner_ctx  = get_context(gf);
             ggml_tensor* out = decoder.forward(&runner_ctx, z);
 
             ggml_build_forward_expand(gf, out);
@@ -634,11 +637,7 @@ namespace TURBOVAED {
             auto get_graph = [&]() -> ggml_cgraph* {
                 return build_graph(z, true);
             };
-            auto result = GGMLRunner::compute(get_graph, n_threads, auto_runner_end);
-            if (!result.has_value()) {
-                return {};
-            }
-            return std::move(*result);
+            return take_or_empty(GGMLRunner::compute(get_graph, n_threads, auto_runner_end));
         }
 
         // Total temporal upscale factor: product of s0 over up_blocks that have an

@@ -1576,7 +1576,6 @@ std::vector<std::string> diffuison_model_prefix_vec = {
 std::vector<std::string> first_stage_model_prefix_vec = {
     "first_stage_model.",
     "vae.",
-    "vae_encoder_model.",
 };
 
 bool is_cond_stage_model_name(const std::string& name) {

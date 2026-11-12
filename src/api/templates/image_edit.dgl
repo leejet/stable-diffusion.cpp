@@ -10,6 +10,7 @@ fn main({{inputs}}) {
     base_model = {{model_loader}}(model_path{{model_options}})
     base_text = load_text_encoder(text_path{{text_options}})
     vae = {{vae_loader}}(vae_path{{vae_options}})
+{% include "vae_encoder" %}
 {{loras}}
     model = {{patched_model}}
     text = {{patched_text}}
@@ -17,9 +18,9 @@ fn main({{inputs}}) {
 {% if flags.has_init %}
     source = fit_canvas(input_image, width, height, mode = "nearest")
 {% if flags.raw_reference %}
-    image_base = vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng, posterior = "mode"{{vae_run_options}})
+    image_base = vae_encode(encoder, image::to_f32(source, channels = {{channels}}), rng = encode_rng, posterior = "mode"{{vae_run_options}})
 {% else %}
-    image_base = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}))
+    image_base = {{from_vae}}(encoder, vae_encode(encoder, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}))
 {% endif %}
 {% else %}
     image_base = tensor::zeros(latent_shape(vae, width = width, height = height))
@@ -39,11 +40,11 @@ fn main({{inputs}}) {
 {% if flags.control_image %}
     control_pixels = image::to_f32(fit_canvas(input_control, width, height, mode = "nearest"), channels = 3)
 {% if flags.native_control %}
-    control_latent = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng{{vae_run_options}}))
+    control_latent = {{from_vae}}(encoder, vae_encode(encoder, control_pixels, rng = encode_rng{{vae_run_options}}))
 {% else %}
     control_model = controlnet::load(control_path{{control_options}})
 {% if flags.z_control %}
-    control_encoded = {{from_vae}}(vae, vae_encode(vae, control_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}}))
+    control_encoded = {{from_vae}}(encoder, vae_encode(encoder, control_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}}))
     control_hint = tensor::pad(control_encoded, [0, 0, 0, 0, 0, 33 - tensor::shape(control_encoded)[2]])
 {% endif %}
 {% endif %}

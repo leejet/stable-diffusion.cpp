@@ -233,6 +233,8 @@ namespace sd::api {
                                                                                                       : method == EULER_A_SAMPLE_METHOD || method == DPMPP2S_A_SAMPLE_METHOD || method == ER_SDE_SAMPLE_METHOD || method == EULER_A_CFG_PP_SAMPLE_METHOD || method == DPMPP2M_SDE_SAMPLE_METHOD || method == DPMPP2M_SDE_BT_SAMPLE_METHOD ? 1.0
                                                                                                                                                                                                                                                                                                                                           : 0.0;
         auto values                  = components.values;
+        if (settings.vae_encoder_path && *settings.vae_encoder_path)
+            values["vae_encoder_path"] = settings.vae_encoder_path;
         values.update({{"prompt", text(image.prompt)}, {"negative_prompt", text(image.negative_prompt)}, {"seed", seed}, {"width", image.width}, {"height", image.height}, {"steps", image.sample_params.sample_steps}, {"cfg_scale", image.sample_params.guidance.txt_cfg}, {"method", sd_sample_method_name(method)}, {"scheduler", sd_scheduler_name(scheduler)}, {"eta", eta}, {"rng_type", sd_rng_type_name(settings.rng_type)}});
         const auto vae_version = definition.traits.vae_format_override && !components.tae ? sd::vae::version_for_format(settings.vae_format, definition.version) : definition.version;
         const int scale        = sd_version_is_pid(definition.version) ? 1 : sd::vae::spatial_scale(vae_version);
@@ -310,6 +312,7 @@ namespace sd::api {
                                                   {"schedule_predictor", "guided"},
                                                   {"audio", "{}"}};
         fields.insert(components.fields.begin(), components.fields.end());
+        fields["vae_encoder_options"] = arguments(loader_options(settings, SDBackendModule::VAE, definition));
         GenerationTemplate request{context, image, explicit_options, definition, program, values, fields, video, axes, seed};
         if (video)
             prepare_video_program(request);
@@ -325,7 +328,8 @@ namespace sd::api {
         request.flags["encode_negative"] = image.sample_params.guidance.txt_cfg != 1.f || use_apg || request.flags.value("image_guidance", false) ||
                                            method == EULER_CFG_PP_SAMPLE_METHOD || method == EULER_A_CFG_PP_SAMPLE_METHOD ||
                                            std::any_of(guidance_schedule.begin(), guidance_schedule.end(), [](float scale) { return scale != 1.f; });
-        request.flags["shared_rng"]      = sampler_type == settings.rng_type;
+        request.flags["shared_rng"]           = sampler_type == settings.rng_type;
+        request.flags["separate_vae_encoder"] = settings.vae_encoder_path && *settings.vae_encoder_path;
         if (sampler_type != settings.rng_type)
             values["sampler_rng_type"] = sd_rng_type_name(sampler_type);
         prepare_hires_program(request);

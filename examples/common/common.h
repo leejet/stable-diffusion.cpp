@@ -139,6 +139,7 @@ struct SDContextParams {
     std::string uncond_diffusion_model_path;
     std::string embeddings_connectors_path;
     std::string vae_path;
+    std::string vae_encoder_path;
     std::optional<std::string> vae_format;
     std::string audio_vae_path;
     std::string audio_encoder_path;

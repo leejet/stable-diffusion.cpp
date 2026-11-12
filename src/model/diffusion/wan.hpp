@@ -896,7 +896,7 @@ namespace WAN {
             : DiffusionModelRunner(backend, prefix, weight_manager),
               config(WanConfig::detect_from_weights(tensor_storage_map, prefix)) {
             if (config.num_layers == 30) {
-                if (sd_version_is_wan22_ti2v(version)) {
+                if (version == VERSION_WAN2_2_TI2V) {
                     desc             = "Wan2.2-TI2V-5B";
                     config.dim       = 3072;
                     config.eps       = 1e-06f;

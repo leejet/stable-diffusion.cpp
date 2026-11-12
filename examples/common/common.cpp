@@ -454,6 +454,11 @@ ArgOptions SDContextParams::get_options() {
          0,
          &vae_path},
         {"",
+         "--vae-encoder",
+         "encode-capable VAE for I2V/img2img when --vae is a decode-only checkpoint",
+         1,
+         &vae_encoder_path},
+        {"",
          "--vae-format",
          "VAE latent format override: auto, flux, sd3, flux2, or wan (default: auto)",
          0,
@@ -969,6 +974,7 @@ std::string SDContextParams::to_string() const {
         << "  uncond_diffusion_model_path: \"" << uncond_diffusion_model_path << "\",\n"
         << "  embeddings_connectors_path: \"" << embeddings_connectors_path << "\",\n"
         << "  vae_path: \"" << vae_path << "\",\n"
+        << "  vae_encoder_path: \"" << vae_encoder_path << "\",\n"
         << "  vae_format: \"" << vae_format << "\",\n"
         << "  audio_vae_path: \"" << audio_vae_path << "\",\n"
         << "  audio_encoder_path: \"" << audio_encoder_path << "\",\n"
@@ -1057,6 +1063,7 @@ SDOptPtr SDContextParams::to_context_opt() {
     opt.set_string("uncond_diffusion_model_path", uncond_diffusion_model_path);
     opt.set_string("embeddings_connectors_path", embeddings_connectors_path);
     opt.set_string("vae_path", vae_path);
+    opt.set_string("vae_encoder_path", vae_encoder_path);
     opt.set_string("audio_vae_path", audio_vae_path);
     opt.set_string("audio_encoder_path", audio_encoder_path);
     opt.set_string("taesd_path", taesd_path);

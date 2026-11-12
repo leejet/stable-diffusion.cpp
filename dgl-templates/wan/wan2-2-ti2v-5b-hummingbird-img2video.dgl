@@ -1,0 +1,50 @@
+# version: 0.0.0
+# docs/models/wan.md — HummingbirdXT three-step I2V preset
+
+var {
+    model_path = "../models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors"
+    text_path = "../models/text_encoders/umt5_xxl_fp16.safetensors"
+    vae_path = "../models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors"
+    encoder_path = "../models/HummingbirdXT/hm_2.2_5B/Wan2.2_VAE.pth"
+    first_frame_path = "../assets/hummingbird/cat_with_sd_cpp_42.png"
+    output_path = "hummingbird-i2v.avi"
+    prompt = "a lovely cat"
+    seed = 123
+    rng_type = "cuda"
+    width = 1280
+    height = 704
+    frames = 121
+    fps = 24
+}
+
+fn fit_canvas(input, width, height) {
+    shape = tensor::shape(input)
+    crop_width = math::min(shape[1], math::floor(shape[2] * width / height))
+    crop_height = math::min(shape[2], math::floor(shape[1] * height / width))
+    start = [math::floor((shape[1] - crop_width) / 2), math::floor((shape[2] - crop_height) / 2)]
+    cropped = tensor::crop(input, axes = [1, 2], start = start, size = [crop_width, crop_height])
+    return tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = "nearest")
+}
+
+fn main() {
+    first_frame = image::load(first_frame_path)
+    model = load_dit(model_path, family = "wan2_2_ti2v", params_backend = "cpu", flash_attn_mode = "on")
+    text = load_text_encoder(text_path, family = "wan2_2_ti2v", params_backend = "cpu", t5_path = text_path, flash_attn_mode = "off")
+    vae = load_vae(vae_path, family = "wan2_2_ti2v", params_backend = "cpu", flash_attn_mode = "off")
+    encoder = load_vae(encoder_path, family = "wan2_2_ti2v", params_backend = "cpu", flash_attn_mode = "off")
+    rng = make_rng(rng_type, seed = seed)
+    video_base = tensor::zeros(latent_shape(vae, width = width, height = height, frames = frames))
+    first_pixels = tensor::unsqueeze(image::to_f32(fit_canvas(first_frame, width, height), channels = 3), axis = 2)
+    first_latent = vae_to_dit_latents(encoder, vae_encode(encoder, first_pixels, rng = rng))
+    base = tensor::replace_slice(video_base, first_latent, axis = 2, start = 0)
+    video_shape = tensor::shape(video_base)
+    video_mask = tensor::index_fill(tensor::full([1, 1, video_shape[2], 1, 1], 1), axis = 2, indices = [0], value = 0)
+    positive = encode_prompt(text, prompt, width = width, height = height)
+    predict = predictor(model, positive)
+    sigmas = tensor::vector([1.0, 0.9677419355, 0.9090909091, 0.0])
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = "lcm", rng = rng, base = base, denoise_mask = video_mask, mask_input = true)
+    output_frames = vae_decode(vae, dit_to_vae_latents(vae, latent), tiling = tiling(enabled = false, temporal_tiling = true, extra_args = "temporal_tile_frames=16,temporal_tile_overlap=4"))
+    video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1})
+    return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = latent}
+}
