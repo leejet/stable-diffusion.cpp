@@ -2214,7 +2214,7 @@ bool SDGenerationParams::from_json_str(
     if (j.contains("control_video") && !j.at("control_video").is_null()) {
         if (!j.at("control_video").is_string() ||
             !decode_base64_video(j.at("control_video").get<std::string>(), fps.value_or(16),
-                                 size_t(std::max(video_frames.value_or(0), 0)), control_frames, nullptr)) {
+                                 size_t(std::max(video_frames.value_or(6), 0)), control_frames, nullptr)) {
             LOG_ERROR("invalid control_video");
             return false;
         }
