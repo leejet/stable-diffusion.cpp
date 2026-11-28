@@ -64,6 +64,7 @@ private:
         bool warned_split_lora_skip_ = false;
         std::vector<LoraSpec> loras_;
         std::set<std::string> lora_targets_;
+        bool has_int8_weights_ = false;
         std::string shared_weights_key_;
         std::set<ModelLoader::FileId> lora_sources_;
         bool applying_loras_             = false;

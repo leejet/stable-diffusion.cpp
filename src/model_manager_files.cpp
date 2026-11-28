@@ -59,8 +59,9 @@ void ModelManager::reuse_shared_weights(std::vector<TensorState*>& need_load) {
     }
     size_t reused = 0;
     need_load.erase(std::remove_if(need_load.begin(), need_load.end(), [&](auto* state) {
+                        // A staged copy without its source keeps its own weights.
                         if (state->resource->shared_weights_key_.empty() || state->sources.empty() ||
-                            state->tensor->view_src || split_buffer_type_for(*state))
+                            state->staged_to_compute_backend || state->tensor->view_src || split_buffer_type_for(*state))
                             return false;
                         const auto found = resident.find({group(*state), state->name});
                         if (found == resident.end())
