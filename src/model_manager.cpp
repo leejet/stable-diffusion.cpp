@@ -496,7 +496,9 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
         }
         return true;
     }
+    std::unordered_set<Resource*> affected_resources;
     for (auto* state : target_states) {
+        affected_resources.insert(state->resource);
         if (state->lora_int8_partner) {
             state->lora_int8_partner->lora_int8_partner = nullptr;
             state->lora_int8_partner                    = nullptr;
@@ -515,6 +517,11 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
                                             return s == nullptr || target_states.count(s.get()) > 0;
                                         }),
                          tensor_states_.end());
+    for (Resource* resource : affected_resources) {
+        resource->has_int8_weights_ = std::any_of(tensor_states_.begin(), tensor_states_.end(), [&](const auto& s) {
+            return s->resource == resource && s->is_int8_weight;
+        });
+    }
 
     if (registered_tensor_size != nullptr) {
         if (released_size > *registered_tensor_size) {
