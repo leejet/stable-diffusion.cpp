@@ -79,8 +79,10 @@ namespace sd::api {
             const auto width = request.values.at("width").get<int>(), height = request.values.at("height").get<int>();
             const auto w = sd_tensor_dim(video.data, 1), h = sd_tensor_dim(video.data, 2);
             const auto scale = std::max(double(width) / w, double(height) / h);
-            const auto size = literal({int64_t(std::ceil(w * scale)), int64_t(std::ceil(h * scale))});
-            encode_visual("h3_guide_pixels(" + clip + ", width, height, " + size + ")");
+            const auto crop_w = std::min(w, std::max<int64_t>(1, std::llround(width / scale)));
+            const auto crop_h = std::min(h, std::max<int64_t>(1, std::llround(height / scale)));
+            const auto crop_start = literal({(w - crop_w) / 2, (h - crop_h) / 2}), size = literal({crop_w, crop_h});
+            encode_visual("h3_guide_pixels(" + clip + ", width, height, " + crop_start + ", " + size + ")");
             if (video.audio.data)
                 guide_audio(video.audio, start);
         }
