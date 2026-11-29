@@ -129,6 +129,7 @@ Select optional components when required by your checkpoint or task.
 | Example | Description |
 | --- | --- |
 | [Text to audio/video](../dgl/minimax_h3/minimax-h3-text-to-av.dgl) | Generate video and its soundtrack together. |
+| [pi-H3 text to audio/video](../dgl/minimax_h3/pi-h3-text-to-av.dgl) | Generate video and its soundtrack in four Euler steps with the native H3 VAEs. |
 | [First/last-frame conditioning](../dgl/minimax_h3/minimax-h3-first-last-frame.dgl) | Guide the video with endpoint images. |
 | [Reference to audio/video](../dgl/minimax_h3/minimax-h3-reference-to-av.dgl) | Use image, video and audio references. |
 | [Interpolated latent hires](../dgl/minimax_h3/minimax-h3-latent-hires.dgl) | Resize the draft latent, then run a second sampling pass. |
@@ -156,6 +157,17 @@ Choose another script from the table to run a different task. Add `--check`
 to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
+
+#### pi-H3 four-step generation
+
+Use a pruned MiniMax-H3 FL2VA transformer such as `minimax_h3_fl2va_pruned-Q4_K_M.gguf`.
+Save the [four-step pi-H3 adapter](https://huggingface.co/Lakonik/pi-H3/tree/main/pi_h3_4step_adapter)
+as `pi_h3_4step_adapter.safetensors` under `models/loras/minimax/` or set
+`adapter_path` in the script. Keep the MiniMax-H3 text encoder and both VAEs.
+The script applies the adapter's full-weight replacements and its LoRA at
+strength `1.0`. It uses the four-step pi-H3 schedule with video shift `12`,
+audio shift `3`, maximum raw sigma `0.96`, and final step size scale `0.6`.
+The adapter with `dwd` in its name requires a separate decoder head.
 
 #### Audio/video continuation
 
