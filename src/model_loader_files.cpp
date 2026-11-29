@@ -101,21 +101,43 @@ void ModelLoader::rebuild_catalog() {
         for (const auto& file : files_) {
             if (file.scope != FileScope::Overlay)
                 continue;
-            bool matched = false;
+            std::map<std::string, const TensorStorage*> replacements;
             for (const auto& [name, tensor] : file.tensors) {
-                auto target = tensor_storage_map.find(convert_tensor_name(name, version));
-                if (target == tensor_storage_map.end() && !starts_with(name, file.prefix))
-                    target = tensor_storage_map.find(convert_tensor_name(file.prefix + name, version));
+                auto normalized = convert_tensor_name(name, version);
+                if (!tensor_storage_map.count(normalized) && !starts_with(normalized, file.prefix))
+                    normalized = convert_tensor_name(file.prefix + name, version);
+                replacements.insert_or_assign(std::move(normalized), &tensor);
+            }
+            bool matched = false;
+            for (const auto& [name, tensor] : replacements) {
+                auto target = tensor_storage_map.find(name);
                 if (target == tensor_storage_map.end())
                     continue;
                 const auto& base = target->second;
-                if (tensor.logical_ne0() != base.logical_ne0() ||
-                    !std::equal(tensor.ne + 1, tensor.ne + SD_MAX_DIMS, base.ne + 1)) {
-                    throw std::runtime_error("weight override '" + file.path + "' has an incompatible shape for '" + target->first + "'");
+                if (tensor->logical_ne0() != base.logical_ne0() ||
+                    !std::equal(tensor->ne + 1, tensor->ne + SD_MAX_DIMS, base.ne + 1)) {
+                    throw std::runtime_error("weight override '" + file.path + "' has an incompatible shape for '" + name + "'");
                 }
-                target->second      = tensor;
-                target->second.name = target->first;
+                target->second      = *tensor;
+                target->second.name = name;
                 matched             = true;
+                if (!ends_with(name, ".weight"))
+                    continue;
+                if (tensor->is_int8_tensorwise && !replacements.count(name + "_scale")) {
+                    throw std::runtime_error("weight override '" + file.path + "' is missing the INT8 scale for '" + name + "'");
+                }
+                // Quantization companions describe the replacement weight's stored values.
+                for (const char* suffix : {"_scale", "_codebook", "_s_channel", "_s_rel"}) {
+                    const auto companion_name = name + suffix;
+                    auto companion            = replacements.find(companion_name);
+                    if (companion == replacements.end()) {
+                        tensor_storage_map.erase(companion_name);
+                    } else {
+                        auto& storage = tensor_storage_map[companion_name];
+                        storage       = *companion->second;
+                        storage.name  = companion_name;
+                    }
+                }
             }
             if (!matched)
                 throw std::runtime_error("weight override '" + file.path + "' has no matching model weights");
