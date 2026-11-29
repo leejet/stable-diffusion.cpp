@@ -1500,6 +1500,12 @@ std::string convert_sep_to_dot(std::string name, SDVersion version) {
         protected_tokens.push_back("layerwise_blocks");
         protected_tokens.push_back("refiner_blocks");
     }
+    if (sd_version_is_flux3(version)) {
+        for (const char* token : {"content_mode_blocks", "txt_mode_blocks", "image_cond",
+                                  "attn_out", "mlp_in", "mlp_out"}) {
+            protected_tokens.push_back(token);
+        }
+    }
 
     // record the positions of underscores that should NOT be replaced
     std::unordered_set<size_t> protected_positions;
