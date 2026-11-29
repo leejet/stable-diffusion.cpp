@@ -75,7 +75,7 @@ void ModelLoader::rebuild_catalog() {
     tensor_storage_map.clear();
     metadata_.clear();
     for (const auto& file : files_) {
-        if (file.scope == FileScope::Isolated)
+        if (file.scope != FileScope::Catalog)
             continue;
         if (!names_converted_ || version_ == VERSION_COUNT)
             for (auto& entry : prefixed_tensors(file.tensors, file.prefix)) {
@@ -90,13 +90,35 @@ void ModelLoader::rebuild_catalog() {
         const SDVersion version = version_ == VERSION_COUNT ? get_sd_version() : version_;
         tensor_storage_map.clear();
         for (const auto& file : files_) {
-            if (file.scope == FileScope::Isolated)
+            if (file.scope != FileScope::Catalog)
                 continue;
             for (auto& entry : prefixed_tensors(file.tensors, file.prefix)) {
                 TensorStorage tensor            = std::move(entry.second);
                 tensor.name                     = convert_tensor_name(tensor.name, version);
                 tensor_storage_map[tensor.name] = std::move(tensor);
             }
+        }
+        for (const auto& file : files_) {
+            if (file.scope != FileScope::Overlay)
+                continue;
+            bool matched = false;
+            for (const auto& [name, tensor] : file.tensors) {
+                auto target = tensor_storage_map.find(convert_tensor_name(name, version));
+                if (target == tensor_storage_map.end() && !starts_with(name, file.prefix))
+                    target = tensor_storage_map.find(convert_tensor_name(file.prefix + name, version));
+                if (target == tensor_storage_map.end())
+                    continue;
+                const auto& base = target->second;
+                if (tensor.logical_ne0() != base.logical_ne0() ||
+                    !std::equal(tensor.ne + 1, tensor.ne + SD_MAX_DIMS, base.ne + 1)) {
+                    throw std::runtime_error("weight override '" + file.path + "' has an incompatible shape for '" + target->first + "'");
+                }
+                target->second      = tensor;
+                target->second.name = target->first;
+                matched             = true;
+            }
+            if (!matched)
+                throw std::runtime_error("weight override '" + file.path + "' has no matching model weights");
         }
     }
     std::set<size_t> used_files;
@@ -219,7 +241,7 @@ bool ModelLoader::add_file_impl(const std::string& path, const std::string& pref
     } else {
         *existing = std::move(record);
     }
-    rebuild_catalog();
+    invalidate_file_data();
     return true;
 }
 
@@ -238,6 +260,7 @@ bool ModelLoader::add_file(const std::string& path, const std::string& prefix, F
     if (!candidate.add_file_impl(path, prefix, &added_id, force, scope)) {
         return false;
     }
+    candidate.rebuild_catalog();
     *this = std::move(candidate);
     if (id != nullptr) {
         *id = added_id;
@@ -312,6 +335,7 @@ bool ModelLoader::refresh_files(bool include_isolated) {
             return false;
         }
     }
+    candidate.rebuild_catalog();
     *this = std::move(candidate);
     return true;
 }
