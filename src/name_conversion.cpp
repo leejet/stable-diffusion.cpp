@@ -1914,10 +1914,8 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
     }
 
     if (sd_version_is_rd_flow(version)) {
-        // rdflow/text.py ships the prompt reader trimmed to embed_tokens, decoder
-        // layers 0-26 and the final norm, with the "model." level (and any
-        // language_model wrapper) stripped off. Put it back where the LLM runner
-        // expects it.
+        // The checkpoint strips the "model."/language_model wrapper from the trimmed
+        // prompt reader; restore the prefix the LLM runner expects.
         static const std::vector<std::string> rd_flow_te_prefixes = {
             "text_encoders.llm.",
             "text_encoders.llm.model.",

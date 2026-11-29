@@ -15,9 +15,8 @@
 #include <sstream>
 
 namespace sd::dgl {
-    // pipeline.parse_hex / read_palette_file: the "palette" argument is either a
-    // comma-separated list of "#rrggbb" colours or the path of a palette file
-    // (Lospec/paint.net/GIMP/JASC), like `generate.py --palette`. A path is only
+    // The "palette" argument is either a comma-separated list of "#rrggbb" colours
+    // or the path of a palette file (Lospec/paint.net/GIMP/JASC). A path is only
     // assumed for a single token that is not a colour, so "#abc,#def" never reads a
     // file.
     static std::vector<std::string> palette_colours(const std::string& text) {

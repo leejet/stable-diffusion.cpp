@@ -162,9 +162,7 @@ namespace sd {
         sd::CacheConfig cache{};
         HiresConfig hires{};
         int qwen_image_layers{};
-        // RD Flow 64: a locked palette ("#rrggbb,..." or a palette file path), the
-        // background mode, and the sampler knobs the reference flow exposes but its
-        // Pipeline does not. Unused on other models.
+        // RD Flow 64 only.
         const char* rd_flow_palette{};
         const char* rd_flow_background{};
         float rd_flow_shift{};

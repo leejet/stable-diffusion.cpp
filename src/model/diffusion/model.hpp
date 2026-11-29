@@ -117,30 +117,17 @@ struct MiniT2IDiffusionExtra {
 };
 
 struct RDFlowDiffusionExtra {
-    // Token key-padding mask [L] (1 = real token, 0 = padding). An all-zero row
-    // means no text (the unconditional pass).
-    const sd::Tensor<float>* text_mask = nullptr;
-    // Previous step's clean guess [64, 64, 4, B], the self-conditioning input
-    // (null on the first step).
-    const sd::Tensor<float>* self_cond = nullptr;
-    // Background mode: 1 = opaque, 2 = transparent.
-    int bg_mode = 2;
-    // Palette tokens for the core: rgb [P, 3, B] sRGB 0..255, ramp [P, B],
-    // level [P, B], valid [P, B]. Empty until the sampler locks or extracts a
-    // palette. rdflow::sample drives these directly on the runner.
-    const sd::Tensor<float>* pal_rgb     = nullptr;
-    const sd::Tensor<float>* pal_valid   = nullptr;
-    const sd::Tensor<int32_t>* pal_ramp  = nullptr;
-    const sd::Tensor<float>* pal_level   = nullptr;
-    int style  = 0;
-    int source = 6;
-    // rd_flow::sample drives the loop itself, so it also needs things the plain
-    // sample path never asks for: the u0 features of a forward (written to
-    // out_features when set), and the pointer head as its own request - with
-    // pointer_head the input x holds those features and the result is the
-    // [1 + P, size*size, B] slot scores instead of an image.
-    sd::Tensor<float>* out_features = nullptr;
-    bool pointer_head               = false;
+    const sd::Tensor<float>* text_mask  = nullptr;  // [L], 0 = padding, all-zero row = unconditional
+    const sd::Tensor<float>* self_cond  = nullptr;  // [64, 64, 4, B], null on the first step
+    int bg_mode                         = 2;        // 1 = opaque, 2 = transparent
+    const sd::Tensor<float>* pal_rgb    = nullptr;  // [P, 3, B] sRGB 0..255
+    const sd::Tensor<float>* pal_valid  = nullptr;  // [P, B]
+    const sd::Tensor<int32_t>* pal_ramp = nullptr;  // [P, B]
+    const sd::Tensor<float>* pal_level  = nullptr;  // [P, B]
+    int style                           = 0;
+    int source                          = 6;
+    sd::Tensor<float>* out_features     = nullptr;  // u0 features of the forward, when requested
+    bool pointer_head                   = false;    // x holds features; result is [1 + P, size*size, B] slot scores
 };
 
 struct SenseNovaU1DiffusionExtra {

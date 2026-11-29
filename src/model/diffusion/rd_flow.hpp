@@ -2,15 +2,13 @@
 #define __SD_MODEL_DIFFUSION_RD_FLOW_HPP__
 
 // RD Flow 64 drawing model: an hourglass flow transformer over the 64x64 pixel
-// grid with a palette-pointer head. Port of rd-flow-64/rdflow/model.py and
-// layers.py. See docs/development/rd-flow-64-port.md.
+// grid with a palette-pointer head.
 //
-// Precision: the Python model runs in bf16 or fp32 only (fp16 activations
-// overflow). Keep this graph in f32; weights load as bf16/f32.
+// Precision: the model runs in bf16 or fp32 only (fp16 activations overflow).
+// Keep this graph in f32; weights load as bf16/f32.
 //
-// Tensor layout note: sd.cpp ggml tensors are [ne0 = feature, ne1 = token,
-// ne2 = batch]. The Python reference is [B, token, feature]; indices below are
-// given in ggml order unless marked "(torch)".
+// Tensor layout: ggml tensors are [ne0 = feature, ne1 = token, ne2 = batch];
+// indices below are in ggml order unless marked "(torch)".
 
 #include <algorithm>
 #include <cinttypes>
@@ -134,7 +132,7 @@ namespace RDFlow {
         int64_t nc() const { return size / 4; }
     };
 
-    // RMSNorm with the Python "w" weight name (layers.py RMSNorm uses self.w).
+    // RMSNorm with the "w" weight name.
     struct RDRMSNorm : public GGMLBlock {
         int64_t dim;
         float eps;
@@ -267,7 +265,7 @@ namespace RDFlow {
     }
 
     // cat([sin(a), cos(a)]) with a = t * 1000 * exp(-log(10000) * j / half),
-    // exactly layers.py timestep_embed. -> [dim, 1, batch]
+    // timestep embedding -> [dim, 1, batch]
     inline sd::Tensor<float> make_timestep_embedding(const std::vector<float>& t, int64_t dim) {
         const int64_t half  = dim / 2;
         const int64_t batch = (int64_t)t.size();
@@ -314,8 +312,7 @@ namespace RDFlow {
     // ---- building blocks ----
 
     // Rotate-half rope on q/k [head_dim, n_head, L, groups] with cos/sin
-    // [head_dim/2, 1, L, 1] (broadcast over heads and groups). Mirrors
-    // layers.py apply_rope.
+    // [head_dim/2, 1, L, 1] (broadcast over heads and groups).
     inline ggml_tensor* rope_half(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* cos, ggml_tensor* sin) {
         auto g           = ctx->ggml_ctx;
         const int64_t hd = x->ne[0], H = x->ne[1], L = x->ne[2], NB = x->ne[3];
@@ -532,7 +529,7 @@ namespace RDFlow {
         }
     };
 
-    // sRGB [0,255] -> OKLab (matches layers.py ColourEmbed.oklab / palette.py).
+    // sRGB [0,255] -> OKLab.
     inline std::array<float, 3> srgb_to_oklab(float r, float g, float b) {
         auto lin = [](float c) {
             c /= 255.0f;
@@ -578,7 +575,7 @@ namespace RDFlow {
         return out;
     }
 
-    // Graph inputs for one drawing-model forward (see model.py forward()).
+    // Graph inputs for one drawing-model forward.
     struct RDFlowModelInputs {
         ggml_tensor* x_img         = nullptr;  // [size, size, 4, B] noisy pixels
         ggml_tensor* sc_img        = nullptr;  // [size, size, 4, B] self-conditioning guess
@@ -613,7 +610,7 @@ namespace RDFlow {
         ggml_tensor* feats = nullptr;  // [d0, size*size, B] pointer-head pixel features
     };
 
-    // The full hourglass network. See model.py PixelFlowModel.
+    // The full hourglass network.
     struct PixelFlowModel : public GGMLBlock {
         RDFlowConfig cfg;
         PixelFlowModel(const RDFlowConfig& cfg)
@@ -673,8 +670,8 @@ namespace RDFlow {
             return ggml_view_1d(g, params["modality"], cfg.dc, (size_t)i * params["modality"]->nb[1]);
         }
 
-        // [D, n*n, B] -> [4D, (n/2)^2, B]; layers.py merge, patch pair (yi,xi) is
-        // the channel block order (yi * 2 + xi).
+        // [D, n*n, B] -> [4D, (n/2)^2, B]; patch pair (yi,xi) is the channel
+        // block order (yi * 2 + xi).
         ggml_tensor* merge_tokens(GGMLRunnerContext* ctx, ggml_tensor* h, int64_t n, int64_t d, ggml_tensor* perm) {
             auto g        = ctx->ggml_ctx;
             auto gathered = ggml_get_rows(g, h, perm);  // [d, n*n, B] in slot order
@@ -835,7 +832,7 @@ namespace RDFlow {
             return out;
         }
 
-        // model.py pointer_logits: [1 + P, size*size, B]; channel 0 is transparent,
+        // Pointer logits [1 + P, size*size, B]; channel 0 is transparent,
         // 1 + s is palette slot s (invalid slots are -inf).
         ggml_tensor* pointer_logits(GGMLRunnerContext* ctx,
                                     ggml_tensor* feats,
@@ -1021,7 +1018,7 @@ namespace RDFlow {
             for (int64_t b = 0; b < batch; ++b) {
                 float* row = valid.data() + (size_t)b * (size_t)keys;
                 // registers are always valid; the null_text token is only attended when
-                // the whole row was dropped (model.py: tmask = cat([dropped, mask], 1))
+                // the whole row was dropped
                 for (int64_t l = 0; l < rows; ++l)
                     row[config.n_registers + l] = mask_all[(size_t)b * (size_t)rows + (size_t)l] > 0.f ? 1.f : 0.f;
                 for (int64_t p = 0; p < req.pal.P; ++p)
@@ -1051,8 +1048,8 @@ namespace RDFlow {
             return x.dim() >= 4 ? x.shape()[3] : 1;
         }
 
-        // Forward pass: model.py PixelFlowModel.forward. Returns the predicted
-        // clean image and (optionally) the pointer-head pixel features.
+        // Forward pass. Returns the predicted clean image and (optionally) the
+        // pointer-head pixel features.
         //
         // The joint key-padding mask varies per image (the unconditional half of a
         // CFG pair masks its text rows away), and ggml can only broadcast an
@@ -1249,7 +1246,7 @@ namespace RDFlow {
             return prediction;
         }
 
-        // model.py pointer_logits over the features of a previous forward.
+        // Pointer logits over the features of a previous forward.
         sd::Tensor<float> pointer_logits(const sd::Tensor<float>& feats,
                                          const Palette& palette,
                                          int64_t batch,

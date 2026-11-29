@@ -3287,9 +3287,8 @@ struct LLMEmbedder : public Conditioner {
 
             prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
         } else if (sd_version_is_rd_flow(version)) {
-            // RD Flow 64: raw caption tokens, no chat template, Qwen3-VL cut at
-            // 27 layers through the final norm, then a second weightless RMS norm
-            // per token, masked. Mirrors rd-flow-64/rdflow/text.py.
+            // Raw caption tokens, no chat template, Qwen3-VL cut at 27 layers through
+            // the final norm. Ref: rdflow/text.py.
             constexpr int rd_flow_max_length = 512;  // TEXT_LEN
             prompt                           = conditioner_params.text;
             prompt_attn_range                = {0, 0};
@@ -3314,8 +3313,7 @@ struct LLMEmbedder : public Conditioner {
             if (hidden_states.empty()) {
                 return {};
             }
-            // Second RMS norm (no weight) over the hidden dim, then mask padded
-            // tokens to zero. hidden_states is [hidden, L] (+ optional batch).
+            // Second RMS norm (no weight) over the hidden dim, then zero padded tokens.
             const int64_t hidden = hidden_states.shape()[0];
             const int64_t len    = hidden_states.shape()[1];
             for (int64_t t = 0; t < len; ++t) {
@@ -3338,8 +3336,7 @@ struct LLMEmbedder : public Conditioner {
 
             SDCondition result;
             result.c_crossattn = std::move(hidden_states);  // [2560, L]
-            // Carry the token key-padding mask to the drawing model.
-            result.c_vector    = mask.empty() ? sd::Tensor<float>::full({len}, 1.f) : std::move(mask);
+            result.c_vector    = mask.empty() ? sd::Tensor<float>::full({len}, 1.f) : std::move(mask);  // token key-padding mask
             return result;
         } else if (sd_version_is_pid(version)) {
             prompt                            = system_prefix("");

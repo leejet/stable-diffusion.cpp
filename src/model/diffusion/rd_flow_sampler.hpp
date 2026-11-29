@@ -1,8 +1,5 @@
 // RD Flow 64 sampler: host-side colour helpers and the Euler/pointer sampling
-// loop. Ports rd-flow-64/rdflow/{flow,palette,ramps}.py. The model itself lives
-// in rd_flow.hpp; this file only drives it, so the numerical behaviour of the
-// reference sampler (palette extraction, pointer expectations, commit) can be
-// checked step by step against the Python pipeline.
+// loop. The model itself lives in rd_flow.hpp; this file only drives it.
 #ifndef __SD_MODEL_DIFFUSION_RD_FLOW_SAMPLER_HPP__
 #define __SD_MODEL_DIFFUSION_RD_FLOW_SAMPLER_HPP__
 
@@ -25,9 +22,8 @@
 
 namespace RDFlow {
 
-    // rdflow/consts.py
     constexpr int64_t RD_FLOW_SLOTS = 256;  // palette slots (P)
-    // rdflow/flow.py: OKLab a, b are scaled by this in model space
+    // OKLab a, b are scaled by this in model space
     constexpr float RD_FLOW_AB_SCALE = 3.0f;
 
     struct RDFlowRGB {
@@ -48,7 +44,7 @@ namespace RDFlow {
         return std::nearbyintf(v);
     }
 
-    // palette.srgb_to_oklab: uint8 -> OKLab (float64 maths, float32 result)
+    // uint8 -> OKLab (float64 maths, float32 result)
     inline OKLab srgb_to_oklab(const RDFlowRGB& c) {
         double k[3] = {c.r / 255.0, c.g / 255.0, c.b / 255.0};
         for (double& v : k)
@@ -77,7 +73,7 @@ namespace RDFlow {
                 0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s};
     }
 
-    // flow.oklab_to_srgb: OKLab -> sRGB 0..255 (f32 maths, round-half-to-even)
+    // OKLab -> sRGB 0..255 (f32 maths, round-half-to-even)
     inline RDFlowRGB oklab_to_srgb(const OKLab& lab) {
         const double L = lab[0], a = lab[1], b = lab[2];
         const double l = std::pow(L + 0.3963377774 * a + 0.2158037573 * b, 3.0);
@@ -96,9 +92,8 @@ namespace RDFlow {
         return out;
     }
 
-    // flow.oklab_to_srgb: the same conversion but done in float32, which is what the
-    // reference does (torch float32 maths). extract_palette uses this one, so the
-    // rounding of near-.5 channels matches the golden palettes.
+    // The same conversion in float32. extract_palette uses this one, so the
+    // rounding of near-.5 channels matches the f32 golden palettes.
     inline RDFlowRGB oklab_to_srgb_f32(const OKLab& lab) {
         const float L = lab[0], a = lab[1], b = lab[2];
         const float l = std::pow(L + 0.3963377774f * a + 0.2158037573f * b, 3.0f);
@@ -117,7 +112,7 @@ namespace RDFlow {
         return out;
     }
 
-    // flow.from_model: model-space pixel -> (OKLab, opaque)
+    // model-space pixel -> (OKLab, opaque)
     inline void pixel_from_model(const float* x, OKLab& lab, bool& opaque) {
         lab    = {(x[0] + 1.0f) * 0.5f, x[1] / RD_FLOW_AB_SCALE, x[2] / RD_FLOW_AB_SCALE};
         opaque = x[3] > 0.0f;
@@ -136,7 +131,7 @@ namespace RDFlow {
         return out;
     }
 
-    // palette.ramp_order: hue family, then lightness, then rgb (numpy lexsort order)
+    // ramp_order: hue family, then lightness, then rgb (lexsort order)
     inline std::vector<size_t> ramp_order(const std::vector<RDFlowRGB>& colours) {
         const float ACHROMATIC_C = 0.04f;
         const size_t n           = colours.size();
@@ -168,7 +163,7 @@ namespace RDFlow {
         return idx;
     }
 
-    // ramps.ramps: OKLab palette -> (ramp id, dark->light level)
+    // OKLab palette -> (ramp id, dark->light level)
     inline void palette_ramps(const std::vector<OKLab>& lab, std::vector<int32_t>& ramp, std::vector<float>& level) {
         const float NEUTRAL_C = 0.035f;
         const double HUE_GAP  = 28.0 * M_PI / 180.0;
@@ -264,7 +259,7 @@ namespace RDFlow {
         }
     }
 
-    // flow.extract_palette: one image's continuous guess -> sRGB colours
+    // extract_palette: one image's continuous guess -> sRGB colours
     inline std::vector<RDFlowRGB> extract_palette(const float* x, int64_t n, int max_colours = 64, double merge = 0.05, double bin_size = 0.015, int iters = 4) {
         // OKLab of the opaque pixels, in float64 (the reference forces the CPU dtype)
         std::vector<std::array<double, 3>> pts;
@@ -408,7 +403,6 @@ namespace RDFlow {
         }
     };
 
-    // flow.palette_dict
     inline RDFlowPalette palette_dict(const std::vector<std::vector<RDFlowRGB>>& colour_lists) {
         RDFlowPalette pal;
         pal.B = (int64_t)colour_lists.size();
@@ -453,7 +447,7 @@ namespace RDFlow {
         return pal;
     }
 
-    // flow.bucket_palette: the shortest fixed-length palette that still holds every image's colours
+    // bucket_palette: the shortest fixed-length palette that still holds every image's colours
     inline RDFlowPalette bucket_palette(const RDFlowPalette& pal) {
         if (pal.empty())
             return {};
@@ -491,7 +485,7 @@ namespace RDFlow {
         return out;
     }
 
-    // palette.decode: (palette, tokens) -> RGBA
+    // decode: (palette, tokens) -> RGBA
     inline std::vector<uint8_t> palette_decode(const std::vector<RDFlowRGB>& pal, const int32_t* tokens, size_t count) {
         std::vector<uint8_t> out(count * 4, 0);
         for (size_t i = 0; i < count; ++i) {
@@ -536,7 +530,7 @@ namespace RDFlow {
         return t;
     }
 
-    // pipeline.parse_hex: "#aabbcc" | "aabbcc" | "abc" -> colours, deduped, in ramp order.
+    // parse_hex: "#aabbcc" | "aabbcc" | "abc" -> colours, deduped, in ramp order.
     // strict reports a token that is not a colour instead of dropping it, so a typo in
     // a user-supplied palette cannot silently draw with fewer colours.
     inline std::vector<RDFlowRGB> parse_hex(const std::vector<std::string>& colours, bool strict = false) {
@@ -578,9 +572,8 @@ namespace RDFlow {
         return sorted;
     }
 
-    // pipeline.read_palette_file body: the text of a Lospec/paint.net/GIMP/JASC palette
-    // file -> colour tokens for parse_hex. Text in, tokens out, so the file access and
-    // the parsing stay separately testable.
+    // The text of a Lospec/paint.net/GIMP/JASC palette file -> colour tokens for
+    // parse_hex. Text in, tokens out, so file access and parsing stay separable.
     inline std::vector<std::string> parse_palette_text(const std::string& text) {
         std::vector<std::string> lines;
         std::string line;
@@ -690,9 +683,8 @@ namespace RDFlow {
                                 int n_threads = 0) const;
     };
 
-    // rdflow.flow.sample - the drawing loop. `predict` runs one branch (B images)
-    // and `pointer` scores a palette; both are supplied by the caller so the loop can
-    // be driven either by RDFlowRunner directly (parity tests) or by the pipeline.
+    // The drawing loop. `predict` runs one branch (B images) and `pointer` scores
+    // a palette; both are supplied by the caller.
     inline RDFlowSamplerOutput RDFlowSampler::run(const sd::Tensor<float>& noise,
                                                   const sd::Tensor<float>& text,
                                                   const sd::Tensor<float>& text_mask,

@@ -305,9 +305,7 @@ namespace sd::dgl::models {
         const auto down_factor  = get_diffusion_model_down_factor();
         const bool packed       = sd_version_is_ltxav(version()) || sd_version_is_minimax_h3(version());
         const bool unet_batch   = shape.size() == 4 && sd_version_is_unet(version());
-        // RD Flow draws pixels and batches them itself (rd_flow::sample runs the
-        // doubled CFG batch, and its pointer head is fed features, not an image),
-        // so the latent contract below does not apply to it.
+        // RD Flow draws pixels and batches them itself, so the latent contract below does not apply.
         const bool rd_flow      = sd_version_is_rd_flow(version());
         if (!rd_flow && ((shape.size() != 4 && shape.size() != 5) ||
                          (packed ? shape[channel_axis] < get_latent_channel()
@@ -405,10 +403,8 @@ namespace sd::dgl::models {
         } else if (sd_version_is_minit2i(version())) {
             params.extra = MiniT2IDiffusionExtra{params.y};
         } else if (sd_version_is_rd_flow(version())) {
-            // rd_flow::sample owns the loop, so it hands the per-step state
-            // (self-conditioning, palette, background) through the options and
-            // reads the u0 features / pointer scores back out of them. Without
-            // that state this is a plain text-to-image forward, mask in c_vector.
+            // rd_flow::sample passes per-step state through options; without it this
+            // is a plain text-to-image forward with the mask in c_vector.
             RDFlowDiffusionExtra extra;
             if (options.rd_flow != nullptr) {
                 extra = *options.rd_flow;
@@ -434,8 +430,7 @@ namespace sd::dgl::models {
             }
             throw std::runtime_error("diffusion compute failed");
         }
-        // The RD Flow pointer head scores palette slots over the features of an
-        // earlier forward, so its output shape is not the image shape.
+        // The RD Flow pointer head outputs palette-slot scores, not an image shape.
         const bool rd_flow_pointer = options.rd_flow != nullptr && options.rd_flow->pointer_head;
         if (!rd_flow_pointer && result.shape() != shape) {
             throw std::runtime_error("diffusion output shape " + sd::tensor_shape_to_string(result.shape()) +

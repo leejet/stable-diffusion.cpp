@@ -171,10 +171,8 @@ namespace sd::api {
         request.fields["negative_condition"] = "controlled_negative";
     }
 
-    // RD Flow 64 draws one fixed 64 x 64 sprite from noise in a single pass. The
-    // pixel template has no branch for the modes it cannot serve, so those inputs
-    // are refused rather than quietly ignored, and its sampler knobs are passed to
-    // rd_flow::sample, which otherwise runs on its reference defaults.
+    // RD Flow 64 draws a fixed 64 x 64 sprite from noise; unsupported inputs are
+    // refused and the sampler knobs are passed through to rd_flow::sample.
     static void rd_flow_program(GenerationTemplate& request) {
         const auto& image = request.image;
         if (image.init_image.data)

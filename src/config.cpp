@@ -84,8 +84,6 @@ namespace sd {
         batch_count       = 1;
         control_strength  = 0.9f;
         qwen_image_layers = 3;
-        // Same defaults as the rd_flow::sample built-in, so the passthrough is a
-        // no-op until the user changes one of them.
         rd_flow_palette    = "";
         rd_flow_background = "transparent";
         rd_flow_shift      = 3.0f;

@@ -354,8 +354,7 @@ static void add_generation_specs(std::vector<ParamSpec>& specs) {
     img.choice("control_type", &sd::ImageConfig::control_type, str_to_sd_control_type, SD_CONTROL_TYPE_COUNT);
     img.image("mask_image", &sd::ImageConfig::mask_image);
     img.integer("qwen_image_layers", &sd::ImageConfig::qwen_image_layers, 0, INT32_MAX);
-    // RD Flow 64 only; generation_image.cpp rejects them on other models. Ranges
-    // match the rd_flow::sample built-in arguments.
+    // RD Flow 64 only.
     img.string("rd_flow_palette", &sd::ImageConfig::rd_flow_palette);
     img.string("rd_flow_background", &sd::ImageConfig::rd_flow_background);
     img.number("rd_flow_shift", &sd::ImageConfig::rd_flow_shift, 0.01, 100);
