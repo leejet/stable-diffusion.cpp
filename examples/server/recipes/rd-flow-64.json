@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "id": "rd-flow-64",
+  "name": "RD Flow 64",
+  "size_multiple": 1,
+  "description": "Pixel-space sprite model: 64 x 64 RGBA output drawn from a palette, no VAE required. Non-commercial weights.",
+  "model_url": "https://huggingface.co/Retro-Diffusion/rd-flow-64",
+  "slots": [
+    {
+      "id": "diffusion_model",
+      "required": true,
+      "label": "rd-flow-64.safetensors"
+    },
+    {
+      "id": "llm",
+      "required": true,
+      "label": "Qwen3-VL Prompt Reader (layers 0-26)"
+    },
+    {
+      "id": "tokenizer",
+      "required": true,
+      "label": "Qwen3-VL tokenizer.json"
+    }
+  ],
+  "defaults": {
+    "cfg_scale": 4,
+    "steps": 16,
+    "width": 64,
+    "height": 64,
+    "sampling_method": "euler"
+  },
+  "disabled_features": [
+    "img2img",
+    "init_image",
+    "mask_image",
+    "preview",
+    "vae_tiling",
+    "cache",
+    "cache_dit"
+  ]
+}

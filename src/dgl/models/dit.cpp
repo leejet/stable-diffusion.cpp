@@ -305,9 +305,14 @@ namespace sd::dgl::models {
         const auto down_factor  = get_diffusion_model_down_factor();
         const bool packed       = sd_version_is_ltxav(version()) || sd_version_is_minimax_h3(version());
         const bool unet_batch   = shape.size() == 4 && sd_version_is_unet(version());
-        if ((shape.size() != 4 && shape.size() != 5) ||
-            (packed ? shape[channel_axis] < get_latent_channel() : shape[channel_axis] != get_latent_channel()) ||
-            (!unet_batch && shape.back() != 1) || shape[0] % down_factor || shape[1] % down_factor) {
+        // RD Flow draws pixels and batches them itself (rd_flow::sample runs the
+        // doubled CFG batch, and its pointer head is fed features, not an image),
+        // so the latent contract below does not apply to it.
+        const bool rd_flow      = sd_version_is_rd_flow(version());
+        if (!rd_flow && ((shape.size() != 4 && shape.size() != 5) ||
+                         (packed ? shape[channel_axis] < get_latent_channel()
+                                 : shape[channel_axis] != get_latent_channel()) ||
+                         (!unet_batch && shape.back() != 1) || shape[0] % down_factor || shape[1] % down_factor)) {
             throw std::runtime_error("latent shape does not match the diffusion model");
         }
         if (!condition.c_concat.empty()) {
@@ -399,6 +404,19 @@ namespace sd::dgl::models {
             params.extra = LTXAVDiffusionExtra{nullptr, present(audio_time), options.audio_length, options.fps, present(options.video_positions), first(condition.extra_c_crossattns)};
         } else if (sd_version_is_minit2i(version())) {
             params.extra = MiniT2IDiffusionExtra{params.y};
+        } else if (sd_version_is_rd_flow(version())) {
+            // rd_flow::sample owns the loop, so it hands the per-step state
+            // (self-conditioning, palette, background) through the options and
+            // reads the u0 features / pointer scores back out of them. Without
+            // that state this is a plain text-to-image forward, mask in c_vector.
+            RDFlowDiffusionExtra extra;
+            if (options.rd_flow != nullptr) {
+                extra = *options.rd_flow;
+            }
+            if (extra.text_mask == nullptr) {
+                extra.text_mask = params.y;
+            }
+            params.extra = extra;
         } else if (sd_version_is_sensenova_u1(version())) {
             params.extra = SenseNovaU1DiffusionExtra{present(condition.c_input_ids)};
         } else if (sd_version_is_z_image(version()) && !step.controls.empty()) {
@@ -416,7 +434,10 @@ namespace sd::dgl::models {
             }
             throw std::runtime_error("diffusion compute failed");
         }
-        if (result.shape() != shape) {
+        // The RD Flow pointer head scores palette slots over the features of an
+        // earlier forward, so its output shape is not the image shape.
+        const bool rd_flow_pointer = options.rd_flow != nullptr && options.rd_flow->pointer_head;
+        if (!rd_flow_pointer && result.shape() != shape) {
             throw std::runtime_error("diffusion output shape " + sd::tensor_shape_to_string(result.shape()) +
                                      " does not match input " + sd::tensor_shape_to_string(shape));
         }

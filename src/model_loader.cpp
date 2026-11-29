@@ -458,6 +458,13 @@ SDVersion ModelLoader::get_sd_version() const {
             return VERSION_SEEDVR2;
     }
 
+    for (const std::string prefix : {"", "model.diffusion_model."}) {
+        if (tensor_storage_map.count(prefix + "pal_tok.weight") &&
+            tensor_storage_map.count(prefix + "down0.ada.weight") &&
+            tensor_storage_map.count(prefix + "transparent.weight"))
+            return VERSION_RD_FLOW_64;
+    }
+
     if (tensor_storage_map.count("model.diffusion_model.perceiver.latent_queries")) {
         return VERSION_FIBO2;
     }

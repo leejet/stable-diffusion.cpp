@@ -75,6 +75,7 @@ variant; a VAE or TAE selection must match that model.
 - [PixArt](pixart.md)
 - [Qwen Image](qwen_image.md)
 - [Qwen Image 2.1](qwen_image_2.1.md)
+- [RD Flow 64](rd_flow_64.md)
 - [SeFi-Image](sefi_image.md)
 - [SenseNova U1.5](sensenova_u1.md)
 - [Stable Diffusion 1.x, 2.x, and SDXL, including Turbo variants](sd.md)

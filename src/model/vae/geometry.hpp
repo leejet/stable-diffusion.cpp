@@ -30,7 +30,7 @@ namespace sd::vae {
             return 16;
         if (version == VERSION_CHROMA_RADIANCE || version == VERSION_HIDREAM_O1 ||
             sd_version_is_minit2i(version) || sd_version_is_sensenova_u1(version) ||
-            sd_version_is_z_image_l2p(version) || version == VERSION_IRIS)
+            sd_version_is_z_image_l2p(version) || version == VERSION_IRIS || sd_version_is_rd_flow(version))
             return 1;
         return 8;
     }
