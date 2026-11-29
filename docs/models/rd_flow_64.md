@@ -18,9 +18,7 @@ The prompt reader ships trimmed: `text_encoder_model.safetensors` holds
 encoded as plain tokens with no chat template.
 
 By default the prompt reader loads at f16 (5.9 GiB) and the drawing model at
-f16 (0.5 GiB); `--type f32` raises them to 11.6 GiB and 1.0 GiB. Both parts run
-on the CPU by default. Build with `-DSD_VULKAN=ON` and add `--backend vulkan0`
-to run them on a GPU, where f32 fits in 24 GiB of VRAM.
+f16 (0.5 GiB); `--type f32` raises them to 11.6 GiB and 1.0 GiB.
 
 Any weight load type works, including the f16 default and quantized GGUF. The
 port keeps activations in f32 regardless, so f16 weights do not overflow the way
