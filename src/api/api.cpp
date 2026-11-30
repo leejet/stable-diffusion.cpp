@@ -11,6 +11,7 @@
 #include "core/ggml_extend.h"
 #include "core/option_types.h"
 #include "core/util.h"
+#include "model/vae/geometry.hpp"
 
 static thread_local char last_error[512] = {};
 
@@ -197,6 +198,13 @@ bool sd_ctx_supports_video_generation(const sd_ctx_t* context) {
 const char* sd_get_model_version_name(const sd_ctx_t* context) {
     const auto* definition = context_definition(context);
     return definition ? definition->name : "Unknown";
+}
+
+int sd_ctx_get_video_frame_count(const sd_ctx_t* context, int frames) {
+    if (frames <= 0)
+        return 0;
+    const auto* definition = context_definition(context);
+    return definition ? sd::vae::aligned_frames(definition->version, frames) : 0;
 }
 
 sd_status_t sd_ctx_set_file_access_callback(sd_ctx_t* context, sd_dgl_file_access_cb_t callback, void* data) {

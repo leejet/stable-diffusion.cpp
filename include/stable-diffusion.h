@@ -243,6 +243,9 @@ SD_API bool sd_ctx_supports_video_generation(const sd_ctx_t* sd_ctx);
 
 // Probes model metadata lazily; returns a static string, or "Unknown" on error.
 SD_API const char* sd_get_model_version_name(const sd_ctx_t* sd_ctx);
+// Returns the frame count a video request for `frames` produces with the loaded model
+// (Wan, for example, aligns 6 to 9), or 0 on error.
+SD_API int sd_ctx_get_video_frame_count(const sd_ctx_t* sd_ctx, int frames);
 
 enum sd_cancel_mode_t {
     // Stop the current generation as soon as possible.
