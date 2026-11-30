@@ -2,7 +2,7 @@
 
 #include <utility>
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
 #include "core/ggml_tensor_utils.h"
 #include "core/util.h"
 #include "dgl/diagnostic.h"

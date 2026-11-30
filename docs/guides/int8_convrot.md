@@ -111,9 +111,19 @@ Immediate mode merges an adapter into INT8 tensorwise weights on first use.
 For convrot weights, sd.cpp rotates the adapter update before adding it to the
 dequantized weights. It then recalculates the weight
 scales and requantizes the result to INT8. The merge runs on the selected
-backend when it supports the operation, with ggml's usual CPU fallback. The
-additional quantization step can change the output compared with runtime
-application.
+backend when it supports the operation, with ggml's usual CPU fallback.
+
+Requantizing can drop an adapter's effect entirely. Each row of an INT8 weight
+can only change in steps of its scale, the row's largest magnitude divided by
+127. The original values lie exactly on those steps, so while the row's scale
+stays the same, an update smaller than half a step rounds back to the original
+INT8 value. The scale changes only when the update changes the row's largest
+magnitude; the new scale then moves every value in the row, so small updates
+can shift the result even though each one alone would round away.
+Many adapters, such as distillation LoRAs with small updates, fall below that
+threshold for nearly every weight; immediate mode then produces almost the same
+output as running without the adapter. Larger updates survive only partly. Use
+`--lora-apply-mode at_runtime` when the adapter must match its intended effect.
 
 The shared CUDA/HIP/MUSA convrot activation paths support H64 and H256.
 
@@ -166,12 +176,15 @@ these formats because they require the application extension API.
 
 ## Runtime requantization to INT8
 
-Use `--linear-type i8` to run eligible Q8_0 linear layers through INT8 GEMM on
-CUDA, HIP, MUSA, and Vulkan. A bare mode applies to all models in the context,
-including diffusion models and text encoders loaded with `--llm`. The default
-is `auto`, which currently behaves like `raw`. With `--linear-type raw`, each
-layer uses its original execution path. Native INT8 weights use their INT8
-path in all three modes.
+Use `--linear-type i8` to run eligible Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
+Q4_K, Q5_K, Q6_K, and Q8_K linear layers through INT8 GEMM on CUDA, HIP, MUSA,
+and Vulkan. A bare mode applies to all models in the context, including
+diffusion models and text encoders loaded with `--llm`. The default is `auto`,
+which currently behaves like `raw`. With
+`--linear-type raw`, each layer uses its original execution path. Native INT8
+weights use their INT8 path in all three modes. For floating-point checkpoints,
+use `--type q4_0` (or another supported weight type) to quantize eligible weights
+at load time.
 
 Use module assignments to apply a mode selectively. For example,
 `--linear-type dit=i8` selects runtime conversion for the diffusion module.
@@ -189,14 +202,14 @@ dot products and compatible storage buffer sizes and alignment. The C API option
 use `sd_dgl_ctx_set(ctx, "linear_type", "dit=i8")` or pass
 `--linear-type dit=i8` when running the script from the CLI.
 
-At runtime, sd.cpp dequantizes the Q8_0 blocks, rotates the weights, and
+At runtime, sd.cpp dequantizes the weight blocks, rotates the weights, and
 requantizes them to INT8 with one scale per output channel. It applies the
 same rotation to the activations before quantizing each input row. The
 converted matrix uses temporary GPU memory and feeds the standard INT8 kernels
 and their fusions. The checkpoint file stays in its original format.
 Requantization changes numerical results, and conversion overhead depends on
-matrix shape. Row-split models and unsupported layers use the standard Q8_0
-path.
+matrix shape. Row-split models and unsupported layers use their original
+execution paths.
 
 ## Example
 

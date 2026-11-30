@@ -485,7 +485,7 @@ ArgOptions SDContextParams::get_options() {
          &control_net_path},
         {"",
          "--embd-dir",
-         "embeddings directory",
+         "textual inversion embeddings directory (SD 1.x/2.x/SDXL only, see docs/embeddings.md)",
          0,
          &embedding_dir},
         {"",
@@ -539,7 +539,7 @@ ArgOptions SDContextParams::get_options() {
          &rpc_servers},
         {"",
          "--max-vram",
-         "optional per-device budget in GiB for managed weights and runner buffers during automatic graph-cut execution. Accepts a single value or assignments by backend/device, e.g. 6 or cuda0=6,vulkan0=4. 0 uses live free VRAM without an explicit budget; a negative value reserves that much free VRAM",
+         "optional per-device budget in GiB for managed weights, runner buffers, and idle backend buffers. Accepts a single value or assignments by backend/device, e.g. 6 or cuda0=6,vulkan0=4. 0 uses live free VRAM without an explicit budget; a negative value reserves that much free VRAM",
          0,
          &max_vram},
     };
@@ -571,7 +571,7 @@ ArgOptions SDContextParams::get_options() {
          true, &disable_segmented_compute},
         {"",
          "--eager-load",
-         "load all params into the params backend at model-load time instead of lazily on first use (defaults to false)",
+         "read params at model-load time into the highest residency location with free capacity instead of on first use (defaults to false)",
          true, &eager_load},
         {"",
          "--force-sdxl-vae-conv-scale",
@@ -747,8 +747,8 @@ ArgOptions SDContextParams::get_options() {
          }},
         {"",
          "--auto-fit",
-         "on|off (default: on). Preserve --backend (otherwise select one GPU) and place weights on the compute GPU, "
-         "RAM, another GPU, or disk in that order, according to available memory (--max-vram limits GPU budgets). "
+         "on|off (default: on). Preserve --backend (otherwise select one GPU) and move components to another GPU "
+         "when the weights do not fit the main GPU and RAM (--max-vram limits GPU budgets). "
          "Disabled by explicit --params-backend; uses automatic graph segmentation when needed",
          [this](int argc, const char** argv, int index) {
              return parse_on_off_arg(argc, argv, index, "--auto-fit", auto_fit);
@@ -1056,6 +1056,7 @@ SDOptPtr SDContextParams::to_context_opt() {
     opt.set_bool("disable_segmented_compute", disable_segmented_compute);
     opt.set_bool("batched_cfg", batched_cfg);
     opt.set_bool("eager_load", eager_load);
+    opt.set_bool("run_once", run_once);
     if (backend || !effective_backend.empty())
         opt.set_string("backend", effective_backend);
     if (params_backend || !effective_params_backend.empty())
@@ -2748,7 +2749,8 @@ SDOptPtr SDGenerationParams::to_video_opt() {
     opt.set_float("sample.flow_shift", high_noise_sample_params.flow_shift);
     opt.set_int("sample.shifted_timestep", high_noise_sample_params.shifted_timestep);
     set_sample_options(opt, "sample.", sample_params, skip_layers, custom_sigmas, extra_sample_args);
-    set_sample_options(opt, "high_noise_sample.", high_noise_sample_params, high_noise_skip_layers, {}, high_noise_extra_sample_args);
+    // Native video workflows share the sampler and guidance between stages.
+    opt.set_int("high_noise_sample.steps", high_noise_sample_params.sample_steps);
     set_cache_options(opt, cache_params);
     set_tiling_options(opt, vae_tiling_params);
     return opt.finish();
