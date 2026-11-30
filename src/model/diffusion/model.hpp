@@ -87,6 +87,7 @@ struct LTXAVDiffusionExtra {
     float frame_rate                         = 24.f;
     const sd::Tensor<float>* video_positions = nullptr;
     const sd::Tensor<float>* audio_context   = nullptr;
+    const sd::Tensor<float>* denoise_mask    = nullptr;
 };
 
 struct MiniMaxH3DiffusionExtra {
