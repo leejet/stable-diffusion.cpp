@@ -94,6 +94,8 @@ loading progress alongside sampling and output encoding.
 2. Open **Sample & Guidance** to set **Method**, **Scheduler**, **Steps**, and
    **CFG Scale** when the model guide specifies values different from the recipe
    defaults. Set the output dimensions in **Aspect Ratio & Resolution**.
+   For image generation, **Preset sigmas** displays the step count defined by
+   the preset. Select another scheduler to set your own step count.
 3. Supply inputs for the chosen task. Editing recipes use **Reference Images**;
    IP-Adapter uses **IP-Adapter Image**. For image-to-video, use video generation
    and upload a **Start Frame**; add an **End Frame** only for a compatible
