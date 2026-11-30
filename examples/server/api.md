@@ -1245,7 +1245,7 @@ Sampling fields:
 | --- | --- |
 | `sample_params.scheduler` | `string` |
 | `sample_params.sample_method` | `string` |
-| `sample_params.sample_steps` | `integer` |
+| `sample_params.sample_steps` | `integer \| null` |
 | `sample_params.eta` | `number` |
 | `sample_params.shifted_timestep` | `integer` |
 | `sample_params.custom_sigmas` | `array<number>` |
@@ -1257,6 +1257,10 @@ Sampling fields:
 | `sample_params.guidance.slg.layer_start` | `number` |
 | `sample_params.guidance.slg.layer_end` | `number` |
 | `sample_params.guidance.slg.scale` | `number` |
+
+An explicit `null` for `sample_params.sample_steps` clears the inherited step
+setting. When custom sigmas are active, their count minus one sets the number of
+steps in the schedule.
 
 Other native fields:
 
