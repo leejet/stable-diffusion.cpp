@@ -81,7 +81,8 @@ sd::weights::Snapshot ModelManager::residency_snapshot(const sd::weights::Reques
             if (!state)
                 continue;
             auto copy    = copy_of(state);
-            copy.movable = !state->sources.empty() && !state->tensor->view_src && (host || !state->split_buffer_type);
+            copy.movable = !state->sources.empty() && !state->tensor->view_src &&
+                           (host || (!state->split_buffer_type && state->usage_op != GGML_OP_CUSTOM));
             if (host) {
                 // A compute copy no longer reads its RAM original. A merge applied in place cannot be reread.
                 copy.superseded = state->staged();

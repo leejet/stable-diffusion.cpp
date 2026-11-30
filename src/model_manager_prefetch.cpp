@@ -172,8 +172,11 @@ void ModelManager::submit_prefetched_params(uintptr_t owner_id) {
     auto& block = *existing->second;
     std::vector<sd::weights::WeightTransfer::Copy> copies;
     for (const auto& staging_block : block.staging_blocks) {
-        for (const auto& [state, staging_tensor] : staging_block->staged_tensors)
+        for (const auto& [state, staging_tensor] : staging_block->staged_tensors) {
             copies.push_back({prefetch_source(block, *state), state->params_backend(), staging_tensor});
+            if (block.merged.count(state) == 0)
+                block.source_epochs[state] = state->loaded() ? state->storage_epoch() : UINT64_MAX;
+        }
     }
     transfer_.submit(block.transfer, copies);
 
@@ -333,8 +336,11 @@ bool ModelManager::activate_prefetched_params(
         for (const auto& pair : staging_block->staged_tensors) {
             TensorState* state          = pair.first;
             ggml_tensor* staging_tensor = pair.second;
+            const auto source           = block->source_epochs.find(state);
+            const bool stale            = source != block->source_epochs.end() &&
+                                          source->second != (state->loaded() ? state->storage_epoch() : UINT64_MAX);
             if (state == nullptr || state->tensor == nullptr || staging_tensor == nullptr ||
-                state->staged() || state->pin_count() > 0) {
+                state->staged() || state->pin_count() > 0 || stale) {
                 free_prefetch_block(*block);
                 return false;
             }
@@ -354,9 +360,11 @@ bool ModelManager::activate_prefetched_params(
             std::swap(state->tensor->data, staging_tensor->data);
             std::swap(state->tensor->extra, staging_tensor->extra);
             const auto merged = block->merged.find(state);
-            epochs.push_back(merged != block->merged.end() ? merged->second->lora_epoch
-                             : state->loaded()             ? state->storage_epoch()
-                                                           : UINT64_MAX);
+            const auto source = block->source_epochs.find(state);
+            epochs.push_back(merged != block->merged.end()          ? merged->second->lora_epoch
+                             : source != block->source_epochs.end() ? source->second
+                             : state->loaded()                      ? state->storage_epoch()
+                                                                    : UINT64_MAX);
             state->last_use_epoch = use_epoch;
         }
         store_.add_compute(std::move(staging_block), epochs);

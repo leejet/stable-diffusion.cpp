@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
-#include <set>
+#include <map>
 #include <vector>
 
 #if defined(_WIN32)
@@ -157,10 +157,17 @@ namespace sd::backend_fit {
 
     std::vector<DeviceBudget> gpu_device_budgets(const sd::ggml_graph_cut::MaxVramAssignment& budgets, const AvailableVRAM& available_vram) {
         std::vector<DeviceBudget> result;
-        std::set<std::string> seen;
+        std::map<std::string, size_t> seen;
         for (const auto& device : enumerate_gpu_devices(budgets, available_vram)) {
-            if (seen.insert(physical_device_key(device.device)).second)
-                result.push_back({device.device, device.name, static_cast<size_t>(std::max<int64_t>(device.budget_bytes, 0))});
+            const size_t bytes = static_cast<size_t>(std::max<int64_t>(device.budget_bytes, 0));
+            const auto added   = seen.emplace(physical_device_key(device.device), result.size());
+            if (added.second) {
+                result.push_back({device.device, device.name, bytes});
+            } else {
+                // Backends of one card share its memory, so the tightest --max-vram cap applies to all.
+                auto& budget = result[added.first->second].bytes;
+                budget       = std::min(budget, bytes);
+            }
         }
         return result;
     }

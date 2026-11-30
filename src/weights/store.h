@@ -161,6 +161,8 @@ namespace sd::weights {
         // Binds a sibling to an existing copy of the same weight.
         void share(TensorState& state, ParamsStorageBlock& block, const ggml_tensor& data, ggml_backend_t location);
         void detach_shared_weight(TensorState& state);
+        // Unregistration: the weights leave shared blocks, whose storage stays for the other members.
+        void leave_shared_blocks(const std::unordered_set<TensorState*>& states);
         // A demoted copy: the block now holds the weights at location.
         void replace_storage_buffer(ParamsStorageBlock& block, ggml_backend_buffer_t buffer, ggml_backend_t location);
         void free_params_storage_block(ParamsStorageBlock& block, bool use_model_file = false);

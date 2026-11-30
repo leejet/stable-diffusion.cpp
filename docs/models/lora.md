@@ -84,7 +84,7 @@ weights. For scripts, see
 
 The **immediately** mode may have precision and compatibility issues with quantized parameters, but it usually offers faster inference speed and, in some cases, lower memory usage.
 For INT8 tensorwise and convrot weights, **immediately** merges and requantizes
-the affected weights. Requantizing rounds away updates smaller than half an INT8
+the affected weights. Requantizing can round away updates smaller than half an INT8
 step, so adapters with small updates can lose most or all of their effect; use
 **at_runtime** for them. See the [INT8 convrot guide](../guides/int8_convrot.md).
 When the weights fill the `--max-vram` budget, **immediately** can merge a few

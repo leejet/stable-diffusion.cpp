@@ -1099,8 +1099,9 @@ struct LoraModel : public GGMLRunner {
                 LOG_DEBUG("LoRA graph did not fit in device memory");
             else
                 LOG_ERROR("LoRA graph execution failed");
+        } else {
+            stat(!warn_unused);
         }
-        stat(!warn_unused);
         int8_merged_weights.clear();
         int8_merge_status.clear();
         original_tensor_to_final_tensor.clear();

@@ -121,6 +121,9 @@ private:
         std::vector<std::unique_ptr<ComputeStagingBlock>> staging_blocks;
         // Merged weights upload from their RAM cache; holding it keeps the source alive.
         std::map<const TensorState*, std::shared_ptr<const CachedLoraWeight>> merged;
+        // The storage epoch of each original when its upload was queued. A merge in place
+        // afterwards leaves the uploaded bytes stale.
+        std::map<const TensorState*, uint64_t> source_epochs;
     };
 
     struct RuntimeResidency {
@@ -165,7 +168,8 @@ private:
     bool is_optional_missing_tensor(const std::string& name) const;
     bool validate_tensor(const TensorState& state) const;
 
-    bool load_tensors_to_params_backend(const std::vector<TensorState*>& states);
+    // capacity_failure reports that device memory ran out; the caller then retries with less.
+    bool load_tensors_to_params_backend(const std::vector<TensorState*>& states, bool* capacity_failure = nullptr);
     void reuse_shared_weights(std::vector<TensorState*>& need_load);
     static bool has_lora_int8_pair(const TensorState& state);
     static bool needs_lora_staging(const TensorState& state);
@@ -252,7 +256,8 @@ private:
     bool ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation = true, size_t pending_device_commit = 0, bool optional = false, const sd::weights::PriorityLimit* limit = nullptr);
     bool alloc_params_buffers(const std::vector<TensorState*>& states,
                               const std::vector<TensorState*>& required_states,
-                              std::vector<ParamsStorageBlock*>& created_storage_blocks);
+                              std::vector<ParamsStorageBlock*>& created_storage_blocks,
+                              bool* capacity_failure = nullptr);
     bool load_tensors(const std::vector<TensorState*>& states);
     bool stage_tensors_to_compute_backend(const std::vector<TensorState*>& states, bool& capacity_failure);
     size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,

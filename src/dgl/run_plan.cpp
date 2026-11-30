@@ -5,6 +5,7 @@
 
 #include "context.h"
 #include "core/backend_fit.h"
+#include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "executor.h"
 #include "model_value.h"
@@ -217,6 +218,10 @@ namespace sd::dgl {
         auto disk = [](const ModelEntry& entry) {
             return entry.memory.mode == ModelManager::ResidencyMode::Disk;
         };
+        // Weights stored in RAM count there; their compute device keeps only the reserve.
+        auto stored_in_ram = [](const ModelEntry& entry) {
+            return entry.memory.params_backend && sd_backend_is_cpu(entry.memory.params_backend);
+        };
         struct Usage {
             std::map<std::string, size_t> params, reserve;
             size_t ram = 0;
@@ -238,36 +243,33 @@ namespace sd::dgl {
                     if (budgets_.count(device))
                         devices.insert(device);
                 }
-                if (devices.empty()) {
+                const bool in_ram = devices.empty() || stored_in_ram(entry);
+                if (in_ram)
                     result.ram = add_size(result.ram, entry.memory.params_bytes);
-                    continue;
-                }
                 for (const auto& device : devices) {
-                    result.params[device]  = add_size(result.params[device], entry.memory.params_bytes);
+                    if (!in_ram)
+                        result.params[device] = add_size(result.params[device], entry.memory.params_bytes);
                     result.reserve[device] = std::max(result.reserve[device], entry.reserve);
                 }
             }
             return result;
         };
         // Weights a GPU cannot hold move to RAM, which also holds the weights of CPU modules.
-        auto fits = [&] {
-            const auto current = usage();
-            size_t overflow    = current.ram;
-            for (const auto& [device, bytes] : current.params) {
-                const auto need   = add_size(bytes, current.reserve.at(device));
+        auto fits_usage = [&](const Usage& current) {
+            size_t overflow = current.ram;
+            for (const auto& [device, reserve] : current.reserve) {
+                const auto params = current.params.find(device);
+                const auto need   = add_size(params == current.params.end() ? 0 : params->second, reserve);
                 const auto budget = budgets_.at(device);
                 overflow          = add_size(overflow, need > budget ? need - budget : 0);
             }
             return overflow <= ram_budget_;
         };
-
-        // Lower-priority modules move first, and only to a GPU that holds all their weights.
-        for (auto it = order.rbegin(); budgets_.size() > 1 && it != order.rend() && !fits(); ++it) {
-            const auto& entry = models_[*it];
-            if (!entry.automatic || !entry.compute_automatic || entry.kind == Kind::Denoiser || entry.memory.split ||
-                entry.memory.compute_backends.size() != 1 || !budgets_.count(device_of(entry)))
-                continue;
-            const auto others = usage(*it);
+        auto fits = [&] { return fits_usage(usage()); };
+        // The GPU with the most room that holds all of a module's weights, or none.
+        auto target_of = [&](size_t index) {
+            const auto& entry = models_[index];
+            const auto others = usage(index);
             std::string best;
             size_t best_free = 0;
             for (const auto& [device, budget] : budgets_) {
@@ -282,8 +284,40 @@ namespace sd::dgl {
                     best_free = free;
                 }
             }
-            if (!best.empty())
-                move_model(*it, device_names_.at(best));
+            return best;
+        };
+        auto fits_after = [&](size_t index, const std::string& device) {
+            const auto& entry = models_[index];
+            auto current      = usage(index);
+            if (stored_in_ram(entry))
+                current.ram = add_size(current.ram, entry.memory.params_bytes);
+            else
+                current.params[device] = add_size(current.params[device], entry.memory.params_bytes);
+            current.reserve[device] = std::max(current.reserve[device], entry.reserve);
+            return fits_usage(current);
+        };
+
+        // Lower-priority modules move first, and only to a GPU that holds all their weights. A move
+        // that alone makes the plan fit goes before one that only reduces the overflow.
+        std::set<size_t> tried;
+        while (budgets_.size() > 1 && !fits()) {
+            std::vector<std::pair<size_t, std::string>> moves;
+            for (auto it = order.rbegin(); it != order.rend(); ++it) {
+                const auto& entry = models_[*it];
+                if (tried.count(*it) || !entry.automatic || !entry.compute_automatic || entry.kind == Kind::Denoiser ||
+                    entry.memory.split || entry.memory.compute_backends.size() != 1 || !budgets_.count(device_of(entry)))
+                    continue;
+                auto target = target_of(*it);
+                if (!target.empty())
+                    moves.emplace_back(*it, std::move(target));
+            }
+            if (moves.empty())
+                break;
+            auto chosen = std::find_if(moves.begin(), moves.end(), [&](const auto& move) { return fits_after(move.first, move.second); });
+            if (chosen == moves.end())
+                chosen = moves.begin();
+            tried.insert(chosen->first);
+            move_model(chosen->first, device_names_.at(chosen->second));
         }
     }
 
@@ -320,13 +354,14 @@ namespace sd::dgl {
         for (const auto& call : graph_.resources) {
             if (call.expression != expression)
                 continue;
-            const bool known = origins_.count(expression) != 0;
-            const auto index = add_model(call, value);
+            const auto origin   = origins_.find(expression);
+            const size_t before = origin == origins_.end() ? SIZE_MAX : origin->second;
+            const auto index    = add_model(call, value);
             if (index == SIZE_MAX)
                 break;
             auto current       = model_from_value(value).model_weights->memory();
             auto& entry        = models_[index];
-            const bool changed = !known || current.params_bytes != entry.memory.params_bytes ||
+            const bool changed = before != index || current.params_bytes != entry.memory.params_bytes ||
                                  current.compute_backends != entry.memory.compute_backends;
             entry.memory       = std::move(current);
             if (changed) {

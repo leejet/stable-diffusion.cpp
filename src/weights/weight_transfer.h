@@ -2,6 +2,7 @@
 #define __SD_WEIGHTS_WEIGHT_TRANSFER_H__
 
 #include <map>
+#include <set>
 #include <vector>
 
 #include "ggml-backend.h"
@@ -40,6 +41,7 @@ namespace sd::weights {
 
     private:
         std::map<ggml_backend_t, ggml_backend_t> queues_;
+        std::set<ggml_backend_t> failed_;
     };
 }
 

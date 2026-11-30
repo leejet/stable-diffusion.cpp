@@ -462,7 +462,10 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
     }
     store_.release_compute_staging_blocks(false, &staging_states);
 
-    for (TensorState* state : affected_storage_states) {
+    // A target whose staging block another weight still pins keeps its staged copy.
+    auto active_states = affected_storage_states;
+    active_states.insert(target_states.begin(), target_states.end());
+    for (TensorState* state : active_states) {
         if (state == nullptr) {
             continue;
         }
@@ -480,15 +483,7 @@ bool ModelManager::unregister_tensor_states(const std::unordered_set<TensorState
             store_.erase_params_storage_block(block);
         }
     }
-    for (auto& block : store_.storage_blocks()) {
-        if (block->shared) {
-            auto& states = block->states;
-            states.erase(std::remove_if(states.begin(), states.end(), [&](auto* state) {
-                             return target_states.count(state) != 0;
-                         }),
-                         states.end());
-        }
-    }
+    store_.leave_shared_blocks(target_states);
 
     resolved_tensor_states_.clear();
     if (keep_registration) {
@@ -588,7 +583,26 @@ bool ModelManager::load_all_params_eagerly(const Resource& resource) {
             state->loaded() || state->staged())
             continue;
         ++candidates;
-        if (state->split_buffer_type || state->tensor->view_src || !state->compute_backend) {
+        if (state->split_buffer_type) {
+            // The row split is not known yet, so every participant must have room for the whole weight.
+            const auto buft = params_buffer_type_for(*state);
+            if (!buft)
+                return false;
+            const size_t bytes = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, state->tensor), ggml_backend_buft_get_alignment(buft));
+            const auto devices = split_devices_for({state.get()});
+            const bool fits    = !devices.empty() && std::all_of(devices.begin(), devices.end(), [&](const auto& device) {
+                return check_capacity({device.first, 0, device_bytes[device.first] + bytes + compute_reserve}, {},
+                                      DeviceMemoryCheck::Inspect)
+                    .fits();
+            });
+            if (fits) {
+                for (const auto& device : devices)
+                    device_bytes[device.first] += bytes;
+                placed.push_back(state.get());
+            }
+            continue;
+        }
+        if (state->tensor->view_src || !state->compute_backend) {
             placed.push_back(state.get());
             continue;
         }
@@ -663,7 +677,7 @@ bool ModelManager::validate_param_tensors(const std::vector<ggml_tensor*>& tenso
     return true;
 }
 
-bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states) {
+bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states, bool* capacity_failure) {
     std::vector<TensorState*> need_load;
     need_load.reserve(states.size());
     for (TensorState* state : states) {
@@ -706,7 +720,7 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
         }
     }
 
-    const bool allocated = alloc_params_buffers(need_alloc, states, created_storage_blocks);
+    const bool allocated = alloc_params_buffers(need_alloc, states, created_storage_blocks, capacity_failure);
     need_load.erase(std::remove_if(need_load.begin(), need_load.end(), stages_from_file), need_load.end());
     if (!allocated || !load_tensors(need_load)) {
         for (ParamsStorageBlock* block : created_storage_blocks) {
@@ -904,9 +918,15 @@ void ModelManager::place_first_loads(const DeviceMemoryRequest& request, const s
             const auto buft   = host ? params_buffer_type_for(*state, host) : nullptr;
             const bool ram    = buft && ggml_backend_buft_is_host(buft);
             const size_t size = ram ? GGML_PAD(ggml_backend_buft_get_alloc_size(buft, state->tensor), ggml_backend_buft_get_alignment(buft)) : 0;
-            if (ram && size <= host_left) {
-                host_left -= size;
+            // A compute device without support for the weight's op reads it from RAM, as
+            // params_buffer_type_for() would place it, so it cannot read the model file directly.
+            const bool supported = device_supports_param_op(ggml_backend_get_device(state->compute_backend), state->tensor,
+                                                            state->usage_op, ggml_backend_get_default_buffer_type(state->compute_backend));
+            if (ram && (size <= host_left || !supported)) {
+                host_left -= std::min(size, host_left);
                 store_.move_to(*state, host);
+            } else if (!supported) {
+                continue;
             } else {
                 store_.move_to(*state, state->compute_backend);
                 store_.read_from_file(*state, true);
@@ -1424,7 +1444,8 @@ bool ModelManager::ensure_host_memory(size_t pending, const std::vector<ggml_ten
 
 bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                                         const std::vector<TensorState*>& required_states,
-                                        std::vector<ParamsStorageBlock*>& created_storage_blocks) {
+                                        std::vector<ParamsStorageBlock*>& created_storage_blocks,
+                                        bool* capacity_failure) {
     // Originals of merged weights get blocks of their own: once merged, compute reads only their
     // merged copies, so reclaim can release the whole block without touching weights still read in place.
     std::map<std::tuple<ggml_backend_buffer_type_t, int, Resource*, ModelLoader::FileId, bool>, std::vector<TensorState*>> states_by_buffer_type;
@@ -1529,9 +1550,15 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                 }
                 const size_t reused_bytes = cached_buffer ? chunk_size : 0;
                 for (const auto& [device, limit] : devices) {
-                    if (device && !ensure_device_capacity(
-                                      {device, 0, chunk_size, 0, limit, reused_bytes}, {}, {}, protected_params)) {
-                        LOG_ERROR("model manager cannot fit params buffer on %s", ggml_backend_name(device));
+                    DeviceMemoryRequest request{device, 0, chunk_size, 0, limit, reused_bytes};
+                    request.recoverable = capacity_failure != nullptr;
+                    if (device && !ensure_device_capacity(request, {}, {}, protected_params)) {
+                        if (capacity_failure) {
+                            *capacity_failure = true;
+                            LOG_INFO("model manager cannot fit params buffer on %s", ggml_backend_name(device));
+                        } else {
+                            LOG_ERROR("model manager cannot fit params buffer on %s", ggml_backend_name(device));
+                        }
                         return false;
                     }
                 }

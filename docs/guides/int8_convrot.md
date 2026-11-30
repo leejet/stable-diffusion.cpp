@@ -115,8 +115,11 @@ backend when it supports the operation, with ggml's usual CPU fallback.
 
 Requantizing can drop an adapter's effect entirely. Each row of an INT8 weight
 can only change in steps of its scale, the row's largest magnitude divided by
-127. The original values lie exactly on those steps, so wherever an adapter's
-update is smaller than half a step, rounding restores the original INT8 value.
+127. The original values lie exactly on those steps, so while the row's scale
+stays the same, an update smaller than half a step rounds back to the original
+INT8 value. The scale changes only when the update changes the row's largest
+magnitude; the new scale then moves every value in the row, so small updates
+can shift the result even though each one alone would round away.
 Many adapters, such as distillation LoRAs with small updates, fall below that
 threshold for nearly every weight; immediate mode then produces almost the same
 output as running without the adapter. Larger updates survive only partly. Use

@@ -13,8 +13,12 @@ namespace sd::weights {
         if (device == nullptr || ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU)
             return nullptr;
         ggml_backend_t queue = ggml_backend_dev_init(device, nullptr);
-        if (queue == nullptr)
-            LOG_WARN("model manager failed to create a prefetch backend for %s", ggml_backend_name(compute_backend));
+        if (queue == nullptr) {
+            // Not cached, so a later prefetch retries; warn once per device.
+            if (failed_.insert(compute_backend).second)
+                LOG_WARN("model manager failed to create a prefetch backend for %s", ggml_backend_name(compute_backend));
+            return nullptr;
+        }
         queues_[compute_backend] = queue;
         return queue;
     }
@@ -44,7 +48,8 @@ namespace sd::weights {
         } else if (pending.submitted && pending.queue != nullptr) {
             ggml_backend_synchronize(pending.queue);
         }
-        pending.queue = nullptr;
+        pending.queue     = nullptr;
+        pending.submitted = false;
     }
 
     void WeightTransfer::release() {
@@ -53,5 +58,6 @@ namespace sd::weights {
                 ggml_backend_free(entry.second);
         }
         queues_.clear();
+        failed_.clear();
     }
 }

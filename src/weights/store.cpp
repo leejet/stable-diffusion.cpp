@@ -352,6 +352,23 @@ namespace sd::weights {
         }
     }
 
+    void WeightStore::leave_shared_blocks(const std::unordered_set<TensorState*>& states) {
+        for (auto& block : params_storage_blocks_) {
+            if (!block->shared)
+                continue;
+            auto& members = block->states;
+            members.erase(std::remove_if(members.begin(), members.end(),
+                                         [&](TensorState* state) {
+                                             if (states.count(state) == 0)
+                                                 return false;
+                                             if (state->storage_copy() == block.get())
+                                                 state->unbind_storage();
+                                             return true;
+                                         }),
+                          members.end());
+        }
+    }
+
     ggml_backend_t home_backend(const TensorState& state) {
         return state.residency_mode == ResidencyMode::Disk || !state.preferred_backend ? state.compute_backend : state.preferred_backend;
     }

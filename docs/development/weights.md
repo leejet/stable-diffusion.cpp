@@ -50,7 +50,7 @@ weights, the LoRA layer groups the merge candidates by device, pairs INT8
 weights with their scales and merges, and `commit_merged()` records the version
 on the copies of finished groups. `ensure_copies()` succeeds only when every
 weight passes `ready_for_compute()`; a view is ready when the weight it views is,
-and a staging failure reports whether device memory ran out.
+and a loading or staging failure reports whether device memory ran out.
 `lora_merge_target()` is the one place that decides which weights a resource's
 LoRA version merges into; `pending_merges()` groups the targets still missing
 the current version into units of a weight and its INT8 scale. The normal merge,
@@ -180,7 +180,9 @@ An evicted merged compute copy is saved to a RAM cache in the compute device's
 pinned host memory when it fits. Segment prefetch uploads a current cache
 asynchronously, like an offloaded original, and the uploaded copy keeps the
 cache's LoRA version. An INT8 weight is prefetched from its cache only together
-with its scale; otherwise it stages synchronously.
+with its scale; otherwise it stages synchronously. An upload of an original
+records the original's merged version when it is queued, and activation drops
+the upload when a merge in place changed the original since.
 
 Request options cover the other callers:
 

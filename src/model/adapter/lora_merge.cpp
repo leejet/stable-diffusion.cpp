@@ -86,11 +86,15 @@ namespace sd::lora {
                 ~Recoverable() { lora.set_capacity_failure_recoverable(false); }
             } recoverable{*lora};
             lora->set_capacity_failure_recoverable(true);
+            // Batches take targets in order; a successful batch moves the scan past its targets.
+            auto next = target.tensors.begin();
             while (progress.written.size() < target.tensors.size()) {
                 std::map<std::string, ggml_tensor*> batch;
                 std::map<ggml_tensor*, LoraInt8Weight> int8_weights;
                 size_t bytes = 0;
-                for (const auto& [name, tensor] : target.tensors) {
+                auto end     = next;
+                for (; end != target.tensors.end(); ++end) {
+                    const auto& [name, tensor] = *end;
                     if (progress.written.count(name) != 0)
                         continue;
                     const size_t size = update_bytes(tensor);
@@ -102,9 +106,12 @@ namespace sd::lora {
                     if (int8 != target.int8_weights.end())
                         int8_weights.emplace(int8->first, int8->second);
                 }
+                if (batch.empty())
+                    break;
                 if (lora->apply(batch, *context.model_tensor_names, context.version, context.n_threads, false, int8_weights)) {
                     for (const auto& entry : batch)
                         progress.written.insert(entry.first);
+                    next = end;
                     continue;
                 }
                 capacity_failure = !lora->device_memory_error().empty() ||

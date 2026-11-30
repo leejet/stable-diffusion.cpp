@@ -312,11 +312,11 @@ bool ModelManager::ensure_copies(const std::vector<TensorState*>& states, bool* 
     // Reclaims made for these weights may release some of them (reload bytes in the plan), so
     // loading repeats until a pass leaves every weight in place.
     for (int pass = 0; pass < 3; ++pass) {
-        bool staging_capacity = false;
-        if (!load_tensors_to_params_backend(states) || !stage_tensors_to_compute_backend(states, staging_capacity) ||
-            !ensure_host_capacity(0, states)) {
+        bool load_capacity = false, staging_capacity = false;
+        if (!load_tensors_to_params_backend(states, capacity_failure ? &load_capacity : nullptr) ||
+            !stage_tensors_to_compute_backend(states, staging_capacity) || !ensure_host_capacity(0, states)) {
             if (capacity_failure)
-                *capacity_failure = staging_capacity;
+                *capacity_failure = load_capacity || staging_capacity;
             return false;
         }
         if (std::all_of(states.begin(), states.end(), [&](const TensorState* state) { return ready_for_compute(*state); }))
