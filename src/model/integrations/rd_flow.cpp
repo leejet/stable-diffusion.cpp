@@ -1,5 +1,5 @@
 #include "model/diffusion/rd_flow.hpp"
-#include "conditioning/conditioner.hpp"
+#include "conditioning/llm_conditioner.h"
 #include "model_build_context.h"
 #include "model_definition.h"
 
@@ -9,8 +9,8 @@ static bool build_rd_flow(const sd::model_builders::Context& ctx, const Tokenize
     const auto& weight_manager     = ctx.weight_manager;
     if (ctx.build_conditioner) {
         // Qwen3-VL-4B prompt reader (first 27 layers); raw caption tokens.
-        result.conditioner = std::make_shared<LLMEmbedder>(ctx.backends.runtime_backend(SDBackendModule::TE),
-                                                           tensor_storage_map, version, "", false, weight_manager, tokenizers);
+        result.conditioner = sd::make_llm_conditioner(ctx.backends.runtime_backend(SDBackendModule::TE),
+                                                      tensor_storage_map, version, false, weight_manager, tokenizers);
     }
     if (ctx.build_diffusion) {
         // The checkpoint ships unprefixed names; GGUF/converted files may carry

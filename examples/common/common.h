@@ -163,6 +163,7 @@ struct SDContextParams {
     std::optional<bool> disable_prefetch;
     std::optional<bool> disable_segmented_compute;
     std::optional<bool> eager_load;
+    std::optional<bool> run_once;
     std::optional<bool> batched_cfg;
     std::optional<std::string> backend;
     std::optional<std::string> params_backend;
@@ -180,6 +181,7 @@ struct SDContextParams {
     std::optional<std::string> flash_attn_mode;
     std::optional<std::string> conv_direct_mode;
     std::optional<bool> sage_attn;
+    std::optional<std::string> linear_type;
     std::optional<bool> diffusion_conv_direct;
     std::optional<bool> vae_conv_direct;
     std::optional<bool> taesd_preview_only;

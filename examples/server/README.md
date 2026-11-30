@@ -94,6 +94,8 @@ loading progress alongside sampling and output encoding.
 2. Open **Sample & Guidance** to set **Method**, **Scheduler**, **Steps**, and
    **CFG Scale** when the model guide specifies values different from the recipe
    defaults. Set the output dimensions in **Aspect Ratio & Resolution**.
+   For image generation, **Preset sigmas** displays the step count defined by
+   the preset. Select another scheduler to set your own step count.
 3. Supply inputs for the chosen task. Editing recipes use **Reference Images**;
    IP-Adapter uses **IP-Adapter Image**. For image-to-video, use video generation
    and upload a **Start Frame**; add an **End Frame** only for a compatible
@@ -161,11 +163,11 @@ drag the timeline below it to seek. AVI path previews support MJPEG and
 uncompressed 24-bit RGB video with up to 64 MiB of PCM or 32-bit float audio.
 The speaker button mutes the preview. To adjust volume in an inline preview,
 hover or focus the speaker button to open the volume slider.
-Use a relative path under the server's working directory, such as
-`assets/reference.png` or `output/clip.webm`. Turn off **Media view** in the
-editor toolbar to hide the preview. The server previews files under `input/`,
-`output/`, and `assets/`. Start the server
-with `--no-media-view` to disable file previews at the server.
+The editor previews files under `input/`, `assets/`, and the configured output
+directory (`output/` by default). For example, use `assets/reference.png` or
+`output/clip.webm` with the default configuration. Turn off **Media view** in
+the editor toolbar to hide previews. Start the server with `--no-media-view`
+to disable file previews at the server.
 
 DGL jobs share an execution context for the lifetime of the server. Compatible
 scripts can reuse loaded model components across runs. The context can release
@@ -175,8 +177,14 @@ Scripts are listed and saved in the server's working directory under
 `dgl/` by default. Use `--dgl-dir` to select another directory. Script paths
 are relative to the server's working directory. Model files and their
 dependencies must reside under one of the configured `--model-dir` roots.
-Write results under `output/` in the working directory. For example,
-`image::save("output/result.png", image)` saves a PNG.
+Write results under `output/` by default. For example,
+`image::save("output/result.png", image)` saves a PNG. Use `--output-dir` to
+choose a dedicated directory for DGL writes and previews. For example, start
+the server with `--model-dir ../models --output-dir renders` and use
+`image::save("renders/result.png", image)` to save and preview the PNG.
+Relative paths still resolve from the server's working directory. Absolute
+paths under the configured output directory also work. Writes outside that
+directory are denied.
 
 ## Model management
 
@@ -377,7 +385,7 @@ steps/CFG for the chosen weights.
 Metadata inspection, conversion, standalone upscaling and ADetailer are CLI
 workflows rather than model-loading recipes. ESRGAN and LTX latent upscalers
 are selected through generation upscaling settings with `--hires-upscalers-dir`;
-textual inversion uses the startup `--embd-dir` option.
+textual inversion uses the startup `--embd-dir` option (see `../../docs/embeddings.md` for trigger words and `<embedding:...>` tags).
 
 SVD is not available through the current server pipeline.
 
@@ -459,6 +467,7 @@ configured defaults.
 | `--listen-ip <ip>` | `127.0.0.1` | Server listen address |
 | `--listen-port <port>` | `1234` | Server listen port |
 | `--dgl-dir <path>` | `dgl` | Script directory for the DGL editor |
+| `--output-dir <path>` | `output` | Directory for DGL writes and output previews |
 | `--no-media-view` | Off | Disable the media view endpoint |
 | `--max-pending-jobs <count>` | `64` | Maximum async jobs queued or generating |
 | `--completed-ttl-seconds <seconds>` | `600` | Retention time for completed async jobs |
@@ -497,17 +506,16 @@ Startup fails if an access option is missing its value, a list is empty
 
 | Option | Default | Memory released when idle |
 | --- | --- | --- |
-| `--weight-staging-ttl <seconds>` | `-1` | GPU staging copies of weights backed by RAM, including components placed on CPU by `--params-backend cpu` or auto-fit. The next request uploads the needed weights from RAM. |
 | `--weight-residency-ttl <seconds>` | `-1` | Cached model components, including RAM weights, GPU weights, staging copies, and component caches. The next request loads the needed components from their files. |
 
-Both options also clear idle reusable buffers on supported backends after
-releasing weights.
+The option also clears idle reusable buffers on supported backends after
+releasing weights. GPU copies of weights stored in RAM, on another GPU, or on
+disk are released when each component finishes, so they need no idle timer.
 
-For either option, `-1` disables release, `0` releases as soon as the shared
+`-1` disables release, `0` releases as soon as the shared
 context is idle, and a positive integer sets the idle time in seconds. The
 timer starts when the last job finishes. Running and queued generation or DGL
-jobs defer release. Status and progress requests do not reset the timer. If
-both deadlines are due, the server unloads the model components in one step.
+jobs defer release. Status and progress requests do not reset the timer.
 The configured model and the model catalog remain available after unloading.
 
 ### Logging

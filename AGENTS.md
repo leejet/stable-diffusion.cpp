@@ -60,6 +60,8 @@ Current source layout includes:
   serialization helpers.
 * `src/runtime/` - sampling, denoising, guidance, caching, preprocessing, and
   runtime execution helpers.
+* `src/weights/` - weight residency state and reclaim decisions. See the
+  [weight residency internals](docs/development/weights.md).
 * `src/tokenizers/` - tokenizer implementations.
 * `src/conditioning/` - conditioning and prompt-related implementation.
 * `src/extensions/` - optional feature extensions.

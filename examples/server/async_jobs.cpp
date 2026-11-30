@@ -711,15 +711,23 @@ namespace {
 }
 
 void configure_server_file_access(ServerModels& models, const SDSvrParams& params, const SDContextParams& config) {
-    auto& policy                 = models.file_access;
-    policy                       = {get_model_roots(params), fs::weakly_canonical(fs::current_path()) / "output", {}, {}};
-    models.workspace_file_access = policy;
+    auto& policy = models.file_access;
+    fs::path output_root =
+        params.output_dir.empty()
+            ? fs::weakly_canonical(fs::current_path()) / "output"
+            : fs::weakly_canonical(fs::absolute(fs::u8path(params.output_dir)));
+    if (output_root.has_relative_path() && !output_root.has_filename())
+        output_root = output_root.parent_path();
+    policy = {get_model_roots(params), output_root, {}, {}};
     for (const auto* directory : {&config.lora_model_dir, &config.hires_upscalers_dir})
         if (!directory->empty())
             policy.models.push_back(make_model_root(fs::u8path(*directory), false));
     for (const auto& entry : config.embedding_map)
         policy.configured_files.insert(model_path_key(fs::weakly_canonical(fs::absolute(fs::u8path(entry.second)))));
     add_startup_model_sources(policy, config);
+    // The DGL context gets a copy of the policy: take the snapshot after the
+    // enrichment, or graphs cannot read from --lora-model-dir / --hires-upscalers-dir.
+    models.workspace_file_access = policy;
 
     if (sd_ctx_set_file_access_callback(models.context.get(), allowed_dgl_path, &policy) != SD_STATUS_OK)
         throw std::runtime_error(sd_get_last_error());
@@ -761,8 +769,6 @@ static sd_status_t execute_dgl_job(ServerRuntime& runtime,
 
 void AsyncJobManager::record_context_job_completion(const SDSvrParams& params) {
     const auto now = std::chrono::steady_clock::now();
-    if (params.weight_staging_ttl >= 0)
-        staging_deadline = now + std::chrono::seconds(params.weight_staging_ttl);
     if (params.weight_residency_ttl >= 0)
         residency_deadline = now + std::chrono::seconds(params.weight_residency_ttl);
 }
@@ -772,7 +778,7 @@ static void wait_for_job(ServerRuntime& runtime, std::unique_lock<std::mutex>& l
     using Clock         = std::chrono::steady_clock;
     const auto disabled = Clock::time_point::max();
     while (!manager.stop && manager.queue.empty()) {
-        const auto deadline = std::min(manager.staging_deadline, manager.residency_deadline);
+        const auto deadline = manager.residency_deadline;
         if (deadline == disabled || manager.synchronous_jobs != 0) {
             manager.cv.wait(lock);
             continue;
@@ -784,18 +790,15 @@ static void wait_for_job(ServerRuntime& runtime, std::unique_lock<std::mutex>& l
         }
 
         // Keep job admission serialized with the idle check and the DGL release.
-        const bool unload = now >= manager.residency_deadline;
         auto* ctx         = sd_ctx_get_dgl_ctx(runtime.sd_ctx);
-        const auto status = unload ? sd_dgl_ctx_unload_models(ctx) : sd_dgl_ctx_release_staging(ctx);
+        const auto status = sd_dgl_ctx_unload_models(ctx);
         if (status == SD_STATUS_BUSY) {
             manager.cv.wait_for(lock, std::chrono::milliseconds(100));
             continue;
         }
         if (status != SD_STATUS_OK)
             LOG_WARN("idle weight release failed: %s", sd_dgl_error());
-        if (unload)
-            manager.residency_deadline = disabled;
-        manager.staging_deadline = disabled;
+        manager.residency_deadline = disabled;
     }
 }
 

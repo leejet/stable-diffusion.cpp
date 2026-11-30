@@ -759,6 +759,9 @@ int main(int argc, const char* argv[]) {
         }
     }
 
+    // A single generation run needs no component cache; each model is released after its last use.
+    if (cli_params.mode == VID_GEN || (cli_params.mode == IMG_GEN && gen_params.batch_count.value_or(1) <= 1))
+        ctx_params.run_once = true;
     SDOptPtr sd_ctx_params = ctx_params.to_context_opt();
 
     SDImageVec results;
@@ -823,7 +826,8 @@ int main(int argc, const char* argv[]) {
                                                        ctx_params.n_threads,
                                                        gen_params.upscale_tile_size,
                                                        ctx_params.effective_backend.c_str(),
-                                                       ctx_params.effective_params_backend.c_str()));
+                                                       ctx_params.effective_params_backend.c_str(),
+                                                       ctx_params.linear_type));
 
         if (upscaler_ctx == nullptr) {
             LOG_ERROR("sd_upscaler_create failed");
