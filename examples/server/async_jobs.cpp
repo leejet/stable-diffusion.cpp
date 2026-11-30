@@ -376,7 +376,8 @@ static bool prepare_native_job(ServerRuntime& runtime, AsyncGenerationJob& job, 
     const SDMode mode = job.kind == AsyncJobKind::VidGen ? VID_GEN : IMG_GEN;
     if (job.model) {
         auto model = std::move(job.model);
-        return set_current_model(runtime, std::move(*model), mode, error_message);
+        return set_current_model(runtime, std::move(*model), mode, error_message) &&
+               decode_native_job_control_video(runtime, job, error_message);
     }
     auto body = std::move(job.request_body);
     if (job.model_revision == runtime.models->revision)
