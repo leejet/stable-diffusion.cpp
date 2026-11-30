@@ -430,8 +430,11 @@ clean builds. Editing a header used by the PCH rebuilds the PCH and the
 C++ files that use it. To disable it, add `-DSD_BUILD_PCH=OFF` to your
 configure command.
 
-To measure the effect on a clean build, use `-DGGML_CCACHE=OFF` and omit
-compiler launchers for both builds.
+To compare uncached clean builds, pass `-DGGML_CCACHE=OFF`,
+`-DCMAKE_C_COMPILER_LAUNCHER=`, and `-DCMAKE_CXX_COMPILER_LAUNCHER=` in both
+configure commands. For CUDA builds, also pass `-DCMAKE_CUDA_COMPILER_LAUNCHER=`.
+The empty values override any compiler launchers saved in a reused build
+directory.
 
 ### MSVC compilation parallelism
 
