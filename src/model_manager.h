@@ -27,6 +27,14 @@ namespace sd::lora {
     struct MergeContext;
 }
 
+// Limits which resident weights a reclaim may copy away. Declared outside ModelManager: clang
+// rejects `= {}` default arguments of a nested type with default member initializers.
+struct ReclaimScope {
+    // A first load keeps resident weights of these resources and those needed sooner.
+    const std::unordered_set<sd::weights::ResourceId>* keep_resources = nullptr;
+    size_t keep_next_use                                              = 0;
+};
+
 class ModelManager : public DeviceResidencyManager {
 public:
     using ResidencyMode = sd::weights::ResidencyMode;
@@ -169,12 +177,6 @@ private:
     // Disk residency keeps no copy above the model file, so its weights load on the compute device.
     static ggml_backend_t home_backend(const TensorState& state) { return sd::weights::home_backend(state); }
     void place_first_loads(const DeviceMemoryRequest& request, const std::vector<TensorState*>& states);
-    // Limits which resident weights a reclaim may copy away.
-    struct ReclaimScope {
-        // A first load keeps resident weights of these resources and those needed sooner.
-        const std::unordered_set<sd::weights::ResourceId>* keep_resources = nullptr;
-        size_t keep_next_use                                              = 0;
-    };
     // Reclaim actions on one device. Required weights may be reclaimed when they must load again
     // afterwards; other protected weights stay, except LoRA originals that only feed merges.
     static sd::weights::Request make_reclaim_request(ggml_backend_t backend,
