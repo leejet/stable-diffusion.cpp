@@ -364,6 +364,13 @@ static void add_generation_specs(std::vector<ParamSpec>& specs) {
     img.choice("control_type", &sd::ImageConfig::control_type, str_to_sd_control_type, SD_CONTROL_TYPE_COUNT);
     img.image("mask_image", &sd::ImageConfig::mask_image);
     img.integer("qwen_image_layers", &sd::ImageConfig::qwen_image_layers, 0, INT32_MAX);
+    // RD Flow 64 only.
+    img.string("rd_flow_palette", &sd::ImageConfig::rd_flow_palette);
+    img.string("rd_flow_background", &sd::ImageConfig::rd_flow_background);
+    img.number("rd_flow_shift", &sd::ImageConfig::rd_flow_shift, 0.01, 100);
+    img.number("rd_flow_merge", &sd::ImageConfig::rd_flow_merge, 0, 1);
+    img.number("rd_flow_palette_at", &sd::ImageConfig::rd_flow_palette_at, 0, 1);
+    img.integer("rd_flow_max_colours", &sd::ImageConfig::rd_flow_max_colours, 1, 256);
 
     vid.frames("control_frames", &sd::VideoConfig::control_frames, &sd::VideoConfig::control_frames_size);
     vid.image("end_image", &sd::VideoConfig::end_image);

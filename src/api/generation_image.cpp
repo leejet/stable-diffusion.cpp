@@ -171,6 +171,29 @@ namespace sd::api {
         request.fields["negative_condition"] = "controlled_negative";
     }
 
+    // RD Flow 64 draws a fixed 64 x 64 sprite from noise; unsupported inputs are
+    // refused and the sampler knobs are passed through to rd_flow::sample.
+    static void rd_flow_program(GenerationTemplate& request) {
+        const auto& image = request.image;
+        if (image.init_image.data)
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 draws from noise; init_image is not supported");
+        if (bound_tensor(request.options, "mask_image"))
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support mask_image");
+        if (image.control_image.data)
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support control_image");
+        if (image.hires.enabled && text(image.hires.upscaler) != "none")
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support hires fix; draw at 64 x 64 and scale separately");
+        const auto background = text(image.rd_flow_background);
+        if (background != "transparent" && background != "opaque")
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "rd_flow_background must be \"transparent\" or \"opaque\"");
+        request.values["rd_flow_palette"]     = text(image.rd_flow_palette);
+        request.values["rd_flow_background"]  = background;
+        request.values["rd_flow_shift"]       = image.rd_flow_shift;
+        request.values["rd_flow_merge"]       = image.rd_flow_merge;
+        request.values["rd_flow_palette_at"]  = image.rd_flow_palette_at;
+        request.values["rd_flow_max_colours"] = image.rd_flow_max_colours;
+    }
+
     void prepare_image_program(GenerationTemplate& request) {
         const auto version            = request.definition.version;
         const auto& settings          = request.context.model.config.context;
@@ -187,9 +210,16 @@ namespace sd::api {
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "sample.guidance.img_cfg is not supported by this model with these inputs");
         if (version != VERSION_QWEN_IMAGE_LAYERED && request.options && scalar_values(request.options).contains("qwen_image_layers"))
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "qwen_image_layers requires Qwen Image Layered");
+        if (!sd_version_is_rd_flow(version) && request.options) {
+            const auto provided = scalar_values(request.options);
+            for (const char* key : {"rd_flow_palette", "rd_flow_background", "rd_flow_shift", "rd_flow_merge", "rd_flow_palette_at", "rd_flow_max_colours"}) {
+                if (provided.contains(key))
+                    throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow sampler options require RD Flow 64");
+            }
+        }
         const bool image_guidance = (inpaint || sd_version_is_control(version) || (sd_version_is_unet_edit(version) && refs) || reference_guidance) && std::isfinite(image_scale) && image_scale != 1.f;
         request.flags             = {
-            {"has_init", bool(request.image.init_image.data)}, {"has_mask", mask}, {"mask_stage", mask || inpaint}, {"references", refs}, {"unet_edit", sd_version_is_unet_edit(version)}, {"inpaint_model", inpaint}, {"flux_fill", version == VERSION_FLUX_FILL}, {"flex", version == VERSION_FLEX_2}, {"control_image", control}, {"native_control", native_control}, {"controlnet", control && !native_control}, {"z_control", control && sd_version_is_z_image(version)}, {"image_guidance", image_guidance}, {"minit2i", sd_version_is_minit2i(version)}, {"ming", version == VERSION_MING_IMAGE}, {"ideogram", sd_version_is_ideogram4(version)}, {"separate_negative_model", false}, {"sdxl_zero", sd_version_is_sdxl(version) && text(request.image.negative_prompt).empty() && prediction != EDM_V_PRED}, {"layered", version == VERSION_QWEN_IMAGE_LAYERED}, {"ph3", version == VERSION_P_H3_IMAGE}, {"h3_reference_noise", version == VERSION_MINIMAX_H3_IMAGE && refs}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
+            {"has_init", bool(request.image.init_image.data)}, {"has_mask", mask}, {"mask_stage", mask || inpaint}, {"references", refs}, {"unet_edit", sd_version_is_unet_edit(version)}, {"inpaint_model", inpaint}, {"flux_fill", version == VERSION_FLUX_FILL}, {"flex", version == VERSION_FLEX_2}, {"control_image", control}, {"native_control", native_control}, {"controlnet", control && !native_control}, {"z_control", control && sd_version_is_z_image(version)}, {"image_guidance", image_guidance}, {"minit2i", sd_version_is_minit2i(version)}, {"rd_flow", sd_version_is_rd_flow(version)}, {"ming", version == VERSION_MING_IMAGE}, {"ideogram", sd_version_is_ideogram4(version)}, {"separate_negative_model", false}, {"sdxl_zero", sd_version_is_sdxl(version) && text(request.image.negative_prompt).empty() && prediction != EDM_V_PRED}, {"layered", version == VERSION_QWEN_IMAGE_LAYERED}, {"ph3", version == VERSION_P_H3_IMAGE}, {"h3_reference_noise", version == VERSION_MINIMAX_H3_IMAGE && refs}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
         request.fields["predictor_core"]          = request.fields["predictor_options"];
         request.flags["raw_reference"]            = version == VERSION_SD1_PIX2PIX;
         request.flags["reference_image_guidance"] = reference_guidance && image_guidance;
@@ -221,10 +251,13 @@ namespace sd::api {
             request.fields["negative_model"]         = "negative_model";
             request.fields["schedule_predictor"]     = "pos";
         }
-        if (sd_version_is_pid(version) || sd_version_is_minit2i(version) || version == VERSION_IRIS) {
+        if (sd_version_is_pid(version) || sd_version_is_minit2i(version) || version == VERSION_IRIS ||
+            sd_version_is_rd_flow(version)) {
             request.fields["entry"] = "image_pixel";
             if (sd_version_is_pid(version) && !refs)
                 throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "PiD requires a reference image");
+            if (sd_version_is_rd_flow(version))
+                rd_flow_program(request);
         }
         request.fields["unconditional_prompt_options"] = request.fields["negative_prompt_options"];
         image_references(request);

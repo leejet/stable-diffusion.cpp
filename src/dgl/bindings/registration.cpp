@@ -19,6 +19,7 @@
 #include "dgl/bindings/postprocess.h"
 #include "dgl/bindings/predictor.h"
 #include "dgl/bindings/preview.h"
+#include "dgl/bindings/rd_flow.h"
 #include "dgl/bindings/regions.h"
 #include "dgl/bindings/relay_vsr.h"
 #include "dgl/bindings/rng.h"
@@ -638,6 +639,20 @@ namespace sd::dgl {
         sampling_arguments.insert(sampling_arguments.begin() + 2, required("semantic_sigmas", Kind::Tensor));
         registry["sefi::sample"]          = make_operation(std::move(sampling_arguments), {Kind::Tensor}, sample_sefi_tensor);
         registry["sefi::sample"].sampling = true;
+
+        // RD Flow 64 owns its schedule and its palette, so the shared solver and
+        // make_sigmas do not apply; the loop lives in ops::rd_flow_sample.
+        registry["rd_flow::sample"] = make_operation(
+            {required("start", Kind::Tensor), required("predict", Kind::Predictor), integer("steps", 1, 200, 16),
+             number("guidance", 0, 100, 4.0), number("interval_lo", 0, 1, 0.0), number("interval_hi", 0, 1, 0.9),
+             number("shift", 0.01, 100, 3.0), number("palette_at", 0, 1, 0.6), number("pointer_from", 0, 1, 0.35),
+             number("commit_from", 0, 1, 0.55), number("commit_thresh", 0, 1, 0.9), integer("max_colours", 1, 256, 64),
+             number("merge", 0, 1, 0.05), choice("background", {"transparent", "opaque"}, "transparent"),
+             integer("source", 0, 15, 6), optional("palette", Kind::String, "")},
+            {{Kind::Dict},
+             {{"image", {Kind::Tensor}}, {"palette", {Kind::Tensor}}, {"tokens", {Kind::Tensor}}}},
+            sample_rd_flow_tensor);
+        registry["rd_flow::sample"].sampling = true;
     }
 
     static void register_latent_operations(Registry& registry) {

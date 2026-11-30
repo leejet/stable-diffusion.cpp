@@ -84,6 +84,12 @@ namespace sd {
         batch_count       = 1;
         control_strength  = 0.9f;
         qwen_image_layers = 3;
+        rd_flow_palette    = "";
+        rd_flow_background = "transparent";
+        rd_flow_shift      = 3.0f;
+        rd_flow_merge      = 0.05f;
+        rd_flow_palette_at = 0.6f;
+        rd_flow_max_colours = 64;
         circular_x        = false;
         circular_y        = false;
         vae_tiling_params = {false, false, 0, 0, 0.5f, 0.0f, 0.0f, nullptr};

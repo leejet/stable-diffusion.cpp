@@ -94,6 +94,7 @@ struct LLMEmbedder : public Conditioner {
                    sd_version_is_krea2(version) ||
                    sd_version_is_minimax_h3(version) ||
                    sd_version_is_mage_flow(version) ||
+                   sd_version_is_rd_flow(version) ||
                    version == VERSION_IRIS) {
             arch = LLM::LLMArch::QWEN3_VL;
         } else if (sd_version_is_z_image(version) || sd_version_is_z_image_l2p(version) || version == VERSION_OVIS_IMAGE || version == VERSION_FLUX2_KLEIN) {
@@ -1334,6 +1335,58 @@ struct LLMEmbedder : public Conditioner {
             prompt_attn_range.second = static_cast<int>(prompt.size());
 
             prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        } else if (sd_version_is_rd_flow(version)) {
+            // Raw caption tokens, no chat template, Qwen3-VL cut at 27 layers through
+            // the final norm. Ref: rdflow/text.py.
+            constexpr int rd_flow_max_length = 512;  // TEXT_LEN
+            prompt                           = conditioner_params.text;
+            prompt_attn_range                = {0, 0};
+            prompt_template_encode_start_idx = 0;
+            out_layers                       = {static_cast<int>(llm->config.num_layers + 1)};  // final-norm tap
+
+            sd::Tensor<float> mask;
+            auto hidden_states = encode_prompt(n_threads,
+                                               prompt,
+                                               prompt_attn_range,
+                                               0,
+                                               0,
+                                               image_embeds,
+                                               out_layers,
+                                               0,
+                                               false,
+                                               rd_flow_max_length,
+                                               {},
+                                               {},
+                                               "",
+                                               &mask);
+            if (hidden_states.empty()) {
+                return {};
+            }
+            // Second RMS norm (no weight) over the hidden dim, then zero padded tokens.
+            const int64_t hidden = hidden_states.shape()[0];
+            const int64_t len    = hidden_states.shape()[1];
+            for (int64_t t = 0; t < len; ++t) {
+                float* row    = &hidden_states[t * hidden];
+                const bool on = mask.empty() ? true : mask[t] != 0.f;
+                if (!on) {
+                    std::fill(row, row + hidden, 0.f);
+                    continue;
+                }
+                double sq = 0.0;
+                for (int64_t i = 0; i < hidden; ++i)
+                    sq += double(row[i]) * double(row[i]);
+                const float inv = 1.0f / std::sqrt(float(sq / double(hidden)) + 1e-6f);
+                for (int64_t i = 0; i < hidden; ++i)
+                    row[i] *= inv;
+            }
+
+            int64_t t1 = ggml_time_ms();
+            LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
+
+            SDCondition result;
+            result.c_crossattn = std::move(hidden_states);  // [2560, L]
+            result.c_vector    = mask.empty() ? sd::Tensor<float>::full({len}, 1.f) : std::move(mask);  // token key-padding mask
+            return result;
         } else if (sd_version_is_pid(version)) {
             prompt                            = system_prefix("");
             constexpr int pixeldit_max_length = 300;

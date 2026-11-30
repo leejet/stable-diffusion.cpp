@@ -1126,6 +1126,16 @@ ArgOptions SDGenerationParams::get_options() {
          0,
          &control_type},
         {"",
+         "--rd-flow-palette",
+         "RD Flow 64: draw with every pixel locked to a palette; comma-separated #rrggbb colours, or a palette file (.hex, .txt, .gpl, .pal)",
+         0,
+         &rd_flow_palette},
+        {"",
+         "--rd-flow-background",
+         "RD Flow 64: \"transparent\" sprite (default) or \"opaque\" full-frame picture",
+         0,
+         &rd_flow_background},
+        {"",
          "--extra-sample-args",
          "extra sampler/scheduler/guidance args, key=value list. CFG supports guidance_schedule; APG supports apg_eta, apg_momentum, apg_norm_threshold, apg_norm_threshold_smoothing; lcm supports noise_clip_std, noise_scale_start, noise_scale_end; flux supports base_shift, max_shift; ltx2 supports max_shift, base_shift, stretch, terminal; euler_ge supports gamma; beta scheduler supports alpha, beta; logit_normal supports mu, std, logsnr_min, logsnr_max, resolution_aware; llada_image supports uniform; lms supports lms_max_order, lms_shift, lms_divisions; noise-injecting samplers support noise_sampler with value iid (default except for dpm++2m_sde_bt) or brownian_tree; brownian_tree_rng supports cpu (default), cuda, std_default or sampler_rng",
          (int)',',
@@ -1167,6 +1177,10 @@ ArgOptions SDGenerationParams::get_options() {
          "--qwen-image-layers",
          "number of Qwen Image Layered layers; latent/output count is layers + 1 (default: 3)",
          &qwen_image_layers},
+        {"",
+         "--rd-flow-max-colours",
+         "RD Flow 64: maximum palette size (default: 64)",
+         &rd_flow_max_colours},
         {"",
          "--video-frames",
          "video frames; unset uses the library default",
@@ -1250,6 +1264,18 @@ ArgOptions SDGenerationParams::get_options() {
          "--hires-denoising-strength",
          "highres fix second pass denoising strength (default: 0.7)",
          &hires_denoising_strength},
+        {"",
+         "--rd-flow-shift",
+         "RD Flow 64: schedule shift; higher spends more steps on the noisy end (default: 3)",
+         &rd_flow_shift},
+        {"",
+         "--rd-flow-merge",
+         "RD Flow 64: OKLab distance below which extracted colours merge (default: 0.05)",
+         &rd_flow_merge},
+        {"",
+         "--rd-flow-palette-at",
+         "RD Flow 64: t where the drawing's palette is extracted (default: 0.6)",
+         &rd_flow_palette_at},
     };
 
     options.bool_options = {
@@ -2040,6 +2066,12 @@ bool SDGenerationParams::from_json_str(
     load_if_exists("height", height);
     load_if_exists("batch_count", batch_count);
     load_if_exists("qwen_image_layers", qwen_image_layers);
+    load_if_exists("rd_flow_palette", rd_flow_palette);
+    load_if_exists("rd_flow_background", rd_flow_background);
+    load_if_exists("rd_flow_shift", rd_flow_shift);
+    load_if_exists("rd_flow_merge", rd_flow_merge);
+    load_if_exists("rd_flow_palette_at", rd_flow_palette_at);
+    load_if_exists("rd_flow_max_colours", rd_flow_max_colours);
     load_if_exists("video_frames", video_frames);
     load_if_exists("fps", fps);
     load_if_exists("upscale_repeats", upscale_repeats);
@@ -2535,6 +2567,12 @@ SDOptPtr SDGenerationParams::to_image_opt() {
     opt.set_int("seed", seed);
     opt.set_int("batch_count", batch_count);
     opt.set_int("qwen_image_layers", qwen_image_layers);
+    opt.set_string("rd_flow_palette", rd_flow_palette);
+    opt.set_string("rd_flow_background", rd_flow_background);
+    opt.set_float("rd_flow_shift", rd_flow_shift);
+    opt.set_float("rd_flow_merge", rd_flow_merge);
+    opt.set_float("rd_flow_palette_at", rd_flow_palette_at);
+    opt.set_int("rd_flow_max_colours", rd_flow_max_colours);
     opt.set_image("control_image", control_image.get());
     opt.set_float("control_strength", control_strength);
     opt.set_string("control_type", control_type);
@@ -2710,6 +2748,12 @@ std::string SDGenerationParams::to_string() const {
         << "  height: " << height << ",\n"
         << "  batch_count: " << batch_count << ",\n"
         << "  qwen_image_layers: " << qwen_image_layers << ",\n"
+        << "  rd_flow_palette: \"" << rd_flow_palette << "\",\n"
+        << "  rd_flow_background: \"" << rd_flow_background << "\",\n"
+        << "  rd_flow_shift: " << rd_flow_shift << ",\n"
+        << "  rd_flow_merge: " << rd_flow_merge << ",\n"
+        << "  rd_flow_palette_at: " << rd_flow_palette_at << ",\n"
+        << "  rd_flow_max_colours: " << rd_flow_max_colours << ",\n"
         << "  init_image_path: \"" << init_image_path << "\",\n"
         << "  end_image_path: \"" << end_image_path << "\",\n"
         << "  mask_image_path: \"" << mask_image_path << "\",\n"

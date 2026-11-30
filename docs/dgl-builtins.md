@@ -75,6 +75,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `pulid::apply` | `condition: dict`, `pulid: pulid`, `embedding: tensor`, `strength?: number = 1`, `start_sigma?: number`, `end_sigma?: number` | same type as `condition`<br>`pulid: pulid_bindings` |
 | `pulid::load` (resource) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `linear_type?: string = "auto"` | `pulid` |
 | `pulid::load_embedding` | `path: string` | `tensor` |
+| `rd_flow::sample` | `start: tensor`, `predict: predictor`, `steps?: int = 16`, `guidance?: number = 4.0`, `interval_lo?: number = 0.0`, `interval_hi?: number = 0.9`, `shift?: number = 3.0`, `palette_at?: number = 0.6`, `pointer_from?: number = 0.35`, `commit_from?: number = 0.55`, `commit_thresh?: number = 0.9`, `max_colours?: int = 64`, `merge?: number = 0.05`, `background?: string = "transparent"`, `source?: int = 6`, `palette?: string = ""` | `dict`<br>`image: tensor`<br>`palette: tensor`<br>`tokens: tensor` |
 | `regions::crop` | `image: tensor`, `regions: dict` | `list<tensor>` |
 | `regions::from_boxes` | `width: int`, `height: int`, `boxes: any` | `dict`<br>`boxes: tensor`<br>`height: int`<br>`width: int` |
 | `regions::paste` | `background: tensor`, `foregrounds: list<tensor>`, `regions: dict` | `tensor` |
@@ -213,3 +214,4 @@ Pass the ID as the component loader's `family` argument. The default is `"auto"`
 | `minimax_h3_image` | MiniMax-H3-Image |
 | `relayvsr` | RelayVSR |
 | `seedvr2` | SeedVR2 |
+| `rd_flow_64` | RD Flow 64 |

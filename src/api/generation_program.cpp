@@ -226,8 +226,12 @@ namespace sd::api {
         const auto vae_version = definition.traits.vae_format_override && !components.tae ? sd::vae::version_for_format(settings.vae_format, definition.version) : definition.version;
         const int scale        = sd_version_is_pid(definition.version) ? 1 : sd::vae::spatial_scale(vae_version);
         const int multiple     = scale * definition.geometry.diffusion_down_factor;
-        values["width"]        = sd_version_is_minit2i(definition.version) ? 512 : sd::align_image_dimension(image.width, multiple);
-        values["height"]       = sd_version_is_minit2i(definition.version) ? 512 : sd::align_image_dimension(image.height, multiple);
+        // Both draw in pixel space at one fixed size rather than adapting to the
+        // requested canvas.
+        values["width"]        = sd_version_is_minit2i(definition.version) ? 512
+                                 : sd_version_is_rd_flow(definition.version) ? 64 : sd::align_image_dimension(image.width, multiple);
+        values["height"]       = sd_version_is_minit2i(definition.version) ? 512
+                                 : sd_version_is_rd_flow(definition.version) ? 64 : sd::align_image_dimension(image.height, multiple);
         const auto axes        = tiling_options(image.vae_tiling_params, image.circular_x, image.circular_y);
         auto schedule_options  = nlohmann::json::object();
         if (std::isfinite(image.sample_params.flow_shift))

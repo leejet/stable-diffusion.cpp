@@ -74,6 +74,7 @@ enum SDVersion {
     VERSION_MINIMAX_H3_IMAGE,
     VERSION_RELAY_VSR,
     VERSION_SEEDVR2,
+    VERSION_RD_FLOW_64,
     VERSION_COUNT,
 };
 
@@ -256,6 +257,10 @@ static inline bool sd_version_is_lens(SDVersion version) {
         return true;
     }
     return false;
+}
+
+static inline bool sd_version_is_rd_flow(SDVersion version) {
+    return version == VERSION_RD_FLOW_64;
 }
 
 static inline bool sd_version_is_minit2i(SDVersion version) {

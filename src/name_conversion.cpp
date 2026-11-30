@@ -1923,6 +1923,29 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
         }
     }
 
+    if (sd_version_is_rd_flow(version)) {
+        // The checkpoint strips the "model."/language_model wrapper from the trimmed
+        // prompt reader; restore the prefix the LLM runner expects.
+        static const std::vector<std::string> rd_flow_te_prefixes = {
+            "text_encoders.llm.",
+            "text_encoders.llm.model.",
+            "text_encoders.llm.model.language_model.",
+            "text_encoders.llm.language_model.model.",
+            "text_encoders.llm.model.text_model.",
+        };
+        for (const auto& from : rd_flow_te_prefixes) {
+            if (!starts_with(name, from)) {
+                continue;
+            }
+            const std::string rest = name.substr(from.size());
+            if (starts_with(rest, "layers.") || starts_with(rest, "embed_tokens.") ||
+                starts_with(rest, "norm.")) {
+                name = "text_encoders.llm.model." + rest;
+                break;
+            }
+        }
+    }
+
     if (version == VERSION_FIBO2 || version == VERSION_QWEN_IMAGE_2_1 || version == VERSION_MOSS_IMAGE ||
         version == VERSION_IRIS || sd_version_is_flux3(version) || sd_version_is_lingbot_video(version) ||
         sd_version_is_ideogram4(version) || sd_version_is_sefi_image(version) || sd_version_is_boogu_image(version) ||

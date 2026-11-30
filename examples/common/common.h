@@ -219,6 +219,12 @@ struct SDGenerationParams {
     std::optional<int> height;
     std::optional<int> batch_count;
     std::optional<int> qwen_image_layers;
+    std::optional<std::string> rd_flow_palette;
+    std::optional<std::string> rd_flow_background;
+    std::optional<float> rd_flow_shift;
+    std::optional<float> rd_flow_merge;
+    std::optional<float> rd_flow_palette_at;
+    std::optional<int> rd_flow_max_colours;
     std::optional<int64_t> seed;
     std::optional<float> strength;
     std::optional<float> control_strength;

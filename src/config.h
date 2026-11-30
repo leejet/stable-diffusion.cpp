@@ -164,6 +164,13 @@ namespace sd {
         sd::CacheConfig cache{};
         HiresConfig hires{};
         int qwen_image_layers{};
+        // RD Flow 64 only.
+        const char* rd_flow_palette{};
+        const char* rd_flow_background{};
+        float rd_flow_shift{};
+        float rd_flow_merge{};
+        float rd_flow_palette_at{};
+        int rd_flow_max_colours{};
         bool circular_x{};
         bool circular_y{};
         enum sd_control_type_t control_type {};
