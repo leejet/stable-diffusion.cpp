@@ -428,7 +428,8 @@ By default, the stable-diffusion C++ library precompiles the JSON header
 and the project `.hpp` headers in the library source list to speed up
 clean builds. Editing a header used by the PCH rebuilds the PCH and the
 C++ files that use it. To disable it, add `-DSD_BUILD_PCH=OFF` to your
-configure command.
+configure command. SYCL builds skip the PCH because oneAPI 2025.x cannot
+bundle it with `-fsycl`.
 
 To compare uncached clean builds, pass `-DGGML_CCACHE=OFF`,
 `-DCMAKE_C_COMPILER_LAUNCHER=`, and `-DCMAKE_CXX_COMPILER_LAUNCHER=` in both
