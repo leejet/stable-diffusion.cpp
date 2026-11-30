@@ -3,19 +3,17 @@
 
 #include <string>
 
-class ModelLoader;
+#include "model.h"
 
 namespace sd::upscaling {
     enum class Architecture { Unknown,
                               ESRGAN,
-                              MoSR,
-                              KandinskyImageSR };
+                              MoSR };
     struct Description {
         Architecture architecture = Architecture::Unknown;
         int scale                 = 0;
     };
-    Description describe(const ModelLoader& loader);
-    bool load_weights(ModelLoader& loader, const std::string& path);
+    Description describe(const String2TensorStorage& tensors);
     int probe_scale(const std::string& path);
 }
 

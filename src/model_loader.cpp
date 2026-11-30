@@ -18,7 +18,6 @@
 
 #include "core/file_access.h"
 #include "core/util.h"
-#include "json.hpp"
 #include "model_io/gguf_io.h"
 #include "model_io/safetensors_io.h"
 #include "model_io/torch_legacy_io.h"
@@ -207,10 +206,9 @@ bool ModelLoader::parse_file(const std::string& file_path, const std::string& pr
     }
     parsed_dependencies_.push_back(stamp);
     if (is_directory(file_path)) {
-        const auto root                          = std::filesystem::u8path(file_path);
-        const std::string diffusers_index_path   = (root / "model_index.json").u8string();
-        const std::string diffusers_unet_path    = (root / "unet/diffusion_pytorch_model.safetensors").u8string();
-        const std::string safetensors_index_path = (root / "model.safetensors.index.json").u8string();
+        const std::string diffusers_index_path   = path_join(file_path, "model_index.json");
+        const std::string diffusers_unet_path    = path_join(file_path, "unet/diffusion_pytorch_model.safetensors");
+        const std::string safetensors_index_path = path_join(file_path, "model.safetensors.index.json");
         bool has_index, has_unet, has_shard_index;
         if (!inspect_optional_file(diffusers_index_path, has_index) ||
             !inspect_optional_file(diffusers_unet_path, has_unet) ||
@@ -219,26 +217,6 @@ bool ModelLoader::parse_file(const std::string& file_path, const std::string& pr
         if (!has_index && !has_unet && has_shard_index) {
             LOG_VERBOSE("parse '%s' using root safetensors index, prefix = '%s'", file_path.c_str(), prefix.c_str());
             return parse_file(safetensors_index_path, prefix);
-        }
-        if (!has_unet) {
-            const auto config_path = (root / "transformer/config.json").u8string();
-            bool has_config;
-            if (!inspect_optional_file(config_path, has_config))
-                return false;
-            if (has_config) {
-                std::ifstream input(std::filesystem::u8path(config_path));
-                auto config = nlohmann::json::parse(input, nullptr, false);
-                if (config.is_object() && config.value("_class_name", "") == "KandinskyImageSRBakedTransformer3DModel") {
-                    auto transformer = (root / "transformer/diffusion_pytorch_model.safetensors").u8string();
-                    bool sharded;
-                    if (!inspect_optional_file(transformer + ".index.json", sharded) ||
-                        !parse_file(sharded ? transformer + ".index.json" : transformer, prefix) ||
-                        !parse_file((root / "vae/diffusion_pytorch_model.safetensors").u8string(), prefix + "vae."))
-                        return false;
-                    metadata_["kandinsky_imagesr_config"] = config.dump();
-                    return true;
-                }
-            }
         }
         LOG_VERBOSE("parse '%s' using diffusers format, prefix = '%s'", file_path.c_str(), prefix.c_str());
         return init_from_diffusers_file(file_path, prefix);
@@ -463,6 +441,9 @@ SDVersion ModelLoader::get_sd_version() const {
         if ((tensor_storage_map.count(prefix + "positive_conditioning") || tensor_storage_map.count(prefix + "prompt_embeds")) &&
             (tensor_storage_map.count(prefix + "lq_proj_in.conv1.weight") || tensor_storage_map.count(prefix + "lq_proj.conv1.weight")))
             return VERSION_RELAY_VSR;
+        if (tensor_storage_map.count(prefix + "time_embed_table") &&
+            tensor_storage_map.count(prefix + "visual_transformer_blocks.0.visual_modulation_table"))
+            return VERSION_KANDINSKY_IMAGESR;
         if (prefix != "wan." && tensor_storage_map.count(prefix + "vid_in.proj.weight") &&
             tensor_storage_map.count(prefix + "blocks.0.attn.rope.rope.freqs") &&
             tensor_storage_map.count(prefix + "positive_conditioning"))

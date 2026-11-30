@@ -1,66 +1,36 @@
 # Kandinsky ImageSR 2.0
 
-Kandinsky ImageSR performs 2× and 4× super-resolution on RGB images. Both scales use the same weights. The default is 4×.
+Kandinsky ImageSR upscales an RGB image by 2× or 4× through DGL. Both scales use the same transformer and FLUX VAE.
 
 ## Model files
 
-| Component | Weights and downloads | CLI option | Requirement |
+| Component | Weights and downloads | DGL parameter | Requirement |
 | --- | --- | --- | --- |
-| ImageSR transformer | [Transformer files](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/tree/main/transformer) | `--upscale-model` | Keep the configuration, shard index and all shards under `transformer/`. |
-| FLUX VAE | [VAE files](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/tree/main/vae) | Same bundle directory | Keep the supplied VAE under `vae/`. |
+| Kandinsky ImageSR transformer | [transformer/diffusion_pytorch_model.safetensors](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/resolve/8c24b59ae1c5a1e7f7f211cbc184e2a3aa6ebd50/transformer/diffusion_pytorch_model.safetensors) | `dit_path` passed to `load_dit` | Baked transformer, shared by both scales |
+| FLUX VAE | [vae/diffusion_pytorch_model.safetensors](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/resolve/8c24b59ae1c5a1e7f7f211cbc184e2a3aa6ebd50/vae/diffusion_pytorch_model.safetensors) | `vae_path` passed to `load_vae` | Matching FLUX VAE |
 
-From the repository root, download both components with the Hugging Face CLI.
-
-```sh
-hf download kandinskylab/Kandinsky-ImageSR-2.0 --include 'transformer/*' 'vae/*' --local-dir models/Kandinsky-ImageSR-2.0
-```
+The files share a name. Keep them in separate `transformer/` and `vae/` directories.
 
 ## Usage
 
-Run the following examples from the build directory with an RGB image named `input.png`.
-
 ### DGL
 
-| Task | Script |
+| Example | Description |
 | --- | --- |
-| Upscale an image at 2× | [Kandinsky ImageSR upscaling](../dgl/kandinsky_imagesr/upscale.dgl) |
+| [Upscale an image](../dgl/kandinsky_imagesr/upscale.dgl) | Set `upscale_4x = false` for 2× (default) or `true` for 4×. |
 
-Set `factor = 4` in the script for 4× output.
+Set the model paths, `input_path` and `output_path` in the script's `var` block. Run from the build directory. Relative paths resolve from that directory.
 
-**Windows PowerShell**
+**Windows (PowerShell)**
 
 ```powershell
 .\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\kandinsky_imagesr\upscale.dgl
 ```
 
-**Linux / macOS**
+**Linux/macOS**
 
 ```sh
 ./bin/sd-cli -M dgl --script ../docs/dgl/kandinsky_imagesr/upscale.dgl
 ```
 
-### Legacy CLI
-
-**Windows PowerShell**
-
-```powershell
-.\bin\Release\sd-cli.exe -M upscale --upscale-model ..\models\Kandinsky-ImageSR-2.0 `
-    -i input.png --upscale-factor 2 -o output.png
-```
-
-**Linux / macOS**
-
-```sh
-./bin/sd-cli -M upscale --upscale-model ../models/Kandinsky-ImageSR-2.0 \
-    -i input.png --upscale-factor 2 -o output.png
-```
-
-### API
-
-For the [C API](../guides/c_api.md), pass the bundle directory as `model_path` and set the integer `factor` on the per-run options before calling `sd_upscale`.
-
-For [server hires upscaling](../../examples/server/api.md), place the bundle directly under `--hires-upscalers-dir` and use its directory name in `hires.upscaler`. The hires pass selects 2× when it covers both target dimensions and 4× for larger targets.
-
-## Notes and limitations
-
-ImageSR processes overlapping tiles with a fixed output tile size of 1024×1024. Standalone output dimensions are exactly the input dimensions multiplied by the selected scale, including for small and non-square inputs.
+The script enlarges each source tile to 1024×1024, takes the VAE posterior mode and applies one Euler step at the checkpoint's calibrated timestep (0.15 for 2× or 0.244 for 4×). It blends overlapping tiles and crops edge padding to give exactly the requested output dimensions. The full-resolution RGB accumulator must fit the DGL limit of 1 GiB per tensor.
