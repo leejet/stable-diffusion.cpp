@@ -295,10 +295,18 @@ values; set them in a [DGL](#dgl) program if you need them.
   fewer and by less).
 - The prompt reader takes the caption as raw tokens, capped at 512 of them: a
   longer caption is cut from the end, with no chat template and no re-ordering.
-- On CPU, one seed reproduces exactly. On the Vulkan backend it does not: two
-  identical runs at the same seed differ in about 410 of the 4096 pixels (the
-  palette assignments move), and the drawings are equally good. The samples above
-  are all CPU runs, so the commands reproduce them.
+- One seed reproduces exactly, on CPU and on Vulkan alike: repeated runs at one
+  seed give pixel-identical sprites. What can differ between two otherwise
+  identical runs is which kernels were chosen, not what they compute. On CPU the
+  attention and convolution paths follow fixed rules, so CPU reproduces by
+  construction. On Vulkan, `--flash-attn auto` and `--conv-direct auto` time
+  both paths and take the faster one by a 5% margin, and fall back to off when
+  the probe cannot run at all (under 128 MiB free VRAM at model load). A run
+  that lands on the other path draws a different picture rather than a slightly
+  altered one: on a GPU, `--flash-attn on` against `off` moves every
+  pixel at 16 steps, and a few hundred to a few thousand at 1 to 8 steps. Pin
+  `--flash-attn` and `--conv-direct` when a run has to match a saved sample.
+  The samples above are all CPU runs, so the commands reproduce them.
 - `--prompt-file` passes the file through as written, trailing newline included,
   and that one extra token changes the drawing (199 of 4096 pixels on the flask
   caption above). An inline `--prompt` and the same text without the newline are
