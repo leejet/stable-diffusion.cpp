@@ -5,7 +5,8 @@
 #include <list>
 #include <tuple>
 
-#include "conditioning/conditioner.hpp"
+#include "conditioning/conditioner.h"
+#include "conditioning/textual_inversion.h"
 
 class ConditioningCache {
     struct Entry {
