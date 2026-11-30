@@ -6,11 +6,6 @@ var {
 
 {% include "video_helpers" %}
 
-fn h3_guide_pixels(clip, width, height, start, size) {
-    pixels = tensor::crop(image::to_f32(clip, channels = 3), axes = [0, 1], start = start, size = size)
-    return tensor::interpolate(pixels, size = [width, height], axes = [0, 1], mode = "lanczos")
-}
-
 fn main({{inputs}}) {
     base_model = load_dit(model_path{{model_options}})
     base_text = load_text_encoder(text_path{{text_options}})

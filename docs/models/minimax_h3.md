@@ -131,6 +131,7 @@ Select optional components when required by your checkpoint or task.
 | [Text to audio/video](../dgl/minimax_h3/minimax-h3-text-to-av.dgl) | Generate video and its soundtrack together. |
 | [First/last-frame conditioning](../dgl/minimax_h3/minimax-h3-first-last-frame.dgl) | Guide the video with endpoint images. |
 | [Reference to audio/video](../dgl/minimax_h3/minimax-h3-reference-to-av.dgl) | Use image, video and audio references. |
+| [Reference with frame-indexed guides](../dgl/minimax_h3/minimax-h3-reference-guides.dgl) | Combine a reference with first/last-frame guides and audio anchored at a frame. |
 | [Interpolated latent hires](../dgl/minimax_h3/minimax-h3-latent-hires.dgl) | Resize the draft latent, then run a second sampling pass. |
 | [Learned latent hires](../dgl/minimax_h3/minimax-h3-learned-hires.dgl) | Use a learned latent upscaler between sampling passes. |
 
@@ -331,24 +332,10 @@ generation.
 Reference inputs are presented to Qwen3-VL in image, video, then audio order.
 Videos are sampled at 2 fps for the Qwen presentation while their full 24 fps
 latents condition the diffusion transformer. Paired video and audio references
-share the same timeline.
-
-Use repeatable `--guide-image PATH@FRAME` and `--guide-audio WAV@FRAME` to
-anchor guides on the target timeline, including in Ref2VA requests. For example,
-`--ref-image actor.png --guide-image board.png@0 --guide-audio line.wav@24 --guide-image ending.png@-1`
-anchors the dialogue at one second. Negative indices count from the aligned
-frame count. `--init-img` and `--end-img` anchor the first and last frames.
-
-A visual guide accepts one image or a 24 fps frame directory. Clips shorter
-than five frames use their first image. Longer clips use the largest prefix of
-`17k + 5` frames and must fit at the specified index. Audio guides require
-audio VAE encoder weights and are cropped to the remaining target duration.
-Frame-indexed guides do not receive prompt tags. Without Ref2VA references,
-`--init-img` and `--end-img` retain their legacy Qwen3-VL picture tags.
-
-C API and `sdcpp` requests pair `guide_videos` and `guide_audios` with
-`guide_video_indices` and `guide_audio_indices`, respectively. Use a
-single-frame video for an image. A C API video guide can include its own soundtrack.
+share the same timeline. Ref2VA cannot be combined with `--init-img` or
+`--end-img` in one request. To combine references with guides anchored at
+output frames, use the
+[frame-indexed guide DGL program](../dgl/minimax_h3/minimax-h3-reference-guides.dgl).
 
 Reference images preserve their aspect ratio and are downscaled only when
 their pixel area exceeds the generation canvas. Each axis is then snapped to
@@ -491,7 +478,7 @@ Notes for this mode:
 - `--hires-sigmas` can replace `--hires-denoising-strength` when the second
   stage should resume from an explicit sigma schedule, which is how most
   two-stage H3 workflows split the sampler.
-- Visual guide conditioning (`--guide-image`, `--init-img`, `--end-img`) is not available together
+- Keyframe conditioning (`--init-img` / `--end-img`) is not available together
   with hires yet: those latents are encoded at the first stage resolution and
   would have to be re-encoded for the hires canvas. Use T2VA or Ref2VA.
 - The second stage runs at the larger latent, so it is the memory-hungry half;
