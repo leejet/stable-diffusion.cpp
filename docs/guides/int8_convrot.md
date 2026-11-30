@@ -111,9 +111,16 @@ Immediate mode merges an adapter into INT8 tensorwise weights on first use.
 For convrot weights, sd.cpp rotates the adapter update before adding it to the
 dequantized weights. It then recalculates the weight
 scales and requantizes the result to INT8. The merge runs on the selected
-backend when it supports the operation, with ggml's usual CPU fallback. The
-additional quantization step can change the output compared with runtime
-application.
+backend when it supports the operation, with ggml's usual CPU fallback.
+
+Requantizing can drop an adapter's effect entirely. Each row of an INT8 weight
+can only change in steps of its scale, the row's largest magnitude divided by
+127. The original values lie exactly on those steps, so wherever an adapter's
+update is smaller than half a step, rounding restores the original INT8 value.
+Many adapters, such as distillation LoRAs with small updates, fall below that
+threshold for nearly every weight; immediate mode then produces almost the same
+output as running without the adapter. Larger updates survive only partly. Use
+`--lora-apply-mode at_runtime` when the adapter must match its intended effect.
 
 The shared CUDA/HIP/MUSA convrot activation paths support H64 and H256.
 

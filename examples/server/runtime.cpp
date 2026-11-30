@@ -331,11 +331,6 @@ ArgOptions SDSvrParams::get_options() {
 
     options.manual_options = {
         {"-h", "--help", "show this help message and exit", on_help_arg},
-        {"", "--weight-staging-ttl",
-         "idle seconds before releasing GPU staging copies of RAM weights (-1 disabled, 0 immediate; default: -1)",
-         [this](int argc, const char** argv, int index) {
-             return parse_weight_ttl(argc, argv, index, weight_staging_ttl);
-         }},
         {"", "--weight-residency-ttl",
          "idle seconds before unloading model components from RAM and VRAM (-1 disabled, 0 immediate; default: -1)",
          [this](int argc, const char** argv, int index) {
@@ -397,7 +392,6 @@ std::string SDSvrParams::to_string() const {
         << "  listen_port: \"" << listen_port << "\",\n"
         << "  max_pending_jobs: " << max_pending_jobs << ",\n"
         << "  completed_ttl_seconds: " << completed_ttl_seconds << ",\n"
-        << "  weight_staging_ttl: " << weight_staging_ttl << ",\n"
         << "  weight_residency_ttl: " << weight_residency_ttl << ",\n"
         << "  serve_html_path: \"" << serve_html_path << "\",\n"
         << "  dgl_dir: \"" << dgl_dir << "\",\n"
