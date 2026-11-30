@@ -291,6 +291,8 @@ file(GLOB SD_LIB_SOURCES CONFIGURE_DEPENDS
     "src/tokenizers/*.cpp"
     "src/tokenizers/vocab/*.h"
     "src/tokenizers/vocab/*.cpp"
+    "src/weights/*.h"
+    "src/weights/*.cpp"
 )
 
 find_program(GIT_EXE NAMES git git.exe NO_CMAKE_FIND_ROOT_PATH)

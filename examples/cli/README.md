@@ -51,6 +51,9 @@ DGL mode accepts the same logging options and sends logs to stderr.
 Weight loading displays a progress bar with transfer speed; sampling displays
 its step progress. Context progress callbacks remain active during loading.
 `--run-once on|off` controls model release after last use and defaults to `on`.
+Image and video generation release each model after its last use as well,
+except for image batches (`-b` greater than 1), which keep models loaded across
+the batch.
 
 `--flash-attn on|off|auto` defaults to `auto`, selecting flash attention for each
 compute backend during context creation. See [Backend selection](../../docs/guides/backend.md#flash-attention---flash-attn-onoffauto)
