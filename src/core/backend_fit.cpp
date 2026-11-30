@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <fstream>
 #include <map>
+#include <set>
 #include <vector>
 
 #if defined(_WIN32)
@@ -139,9 +140,23 @@ namespace sd::backend_fit {
         return SIZE_MAX;
     }
 
+    // Backends of one card share its memory, so the tightest --max-vram cap applies to all of them.
+    static std::vector<Device> physical_budgets(const sd::ggml_graph_cut::MaxVramAssignment& budgets, const AvailableVRAM& available_vram) {
+        auto devices = enumerate_gpu_devices(budgets, available_vram);
+        std::map<std::string, int64_t> tightest;
+        for (const auto& device : devices) {
+            const auto added = tightest.emplace(physical_device_key(device.device), device.budget_bytes);
+            if (!added.second)
+                added.first->second = std::min(added.first->second, device.budget_bytes);
+        }
+        for (auto& device : devices)
+            device.budget_bytes = tightest.at(physical_device_key(device.device));
+        return devices;
+    }
+
     std::string select_default_backend(const sd::ggml_graph_cut::MaxVramAssignment& budgets, const AvailableVRAM& available_vram) {
         const auto fallback = sd_backend_resolve_name("");
-        const auto devices  = enumerate_gpu_devices(budgets, available_vram);
+        const auto devices  = physical_budgets(budgets, available_vram);
         const auto selected = select_main_device(devices);
         return selected == SIZE_MAX ? fallback : devices[selected].name;
     }
@@ -157,17 +172,10 @@ namespace sd::backend_fit {
 
     std::vector<DeviceBudget> gpu_device_budgets(const sd::ggml_graph_cut::MaxVramAssignment& budgets, const AvailableVRAM& available_vram) {
         std::vector<DeviceBudget> result;
-        std::map<std::string, size_t> seen;
-        for (const auto& device : enumerate_gpu_devices(budgets, available_vram)) {
-            const size_t bytes = static_cast<size_t>(std::max<int64_t>(device.budget_bytes, 0));
-            const auto added   = seen.emplace(physical_device_key(device.device), result.size());
-            if (added.second) {
-                result.push_back({device.device, device.name, bytes});
-            } else {
-                // Backends of one card share its memory, so the tightest --max-vram cap applies to all.
-                auto& budget = result[added.first->second].bytes;
-                budget       = std::min(budget, bytes);
-            }
+        std::set<std::string> seen;
+        for (const auto& device : physical_budgets(budgets, available_vram)) {
+            if (seen.insert(physical_device_key(device.device)).second)
+                result.push_back({device.device, device.name, static_cast<size_t>(std::max<int64_t>(device.budget_bytes, 0))});
         }
         return result;
     }

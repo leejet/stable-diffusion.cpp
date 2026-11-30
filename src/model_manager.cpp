@@ -591,8 +591,8 @@ bool ModelManager::load_all_params_eagerly(const Resource& resource) {
             const size_t bytes = GGML_PAD(ggml_backend_buft_get_alloc_size(buft, state->tensor), ggml_backend_buft_get_alignment(buft));
             const auto devices = split_devices_for({state.get()});
             const bool fits    = !devices.empty() && std::all_of(devices.begin(), devices.end(), [&](const auto& device) {
-                return check_capacity({device.first, 0, device_bytes[device.first] + bytes + compute_reserve}, {},
-                                      DeviceMemoryCheck::Inspect)
+                return check_capacity({device.first, 0, device_bytes[device.first] + bytes + compute_reserve, 0, device.second}, {},
+                                         DeviceMemoryCheck::Inspect)
                     .fits();
             });
             if (fits) {
@@ -1571,6 +1571,8 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
             if (buffer == nullptr) {
                 LOG_ERROR("model manager alloc params backend buffer failed, size = %.2fMB",
                           chunk_size / (1024.0 * 1024.0));
+                if (capacity_failure && !ggml_backend_buft_is_host(params_buft))
+                    *capacity_failure = true;
                 return false;
             }
             ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
