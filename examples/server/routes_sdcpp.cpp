@@ -420,6 +420,10 @@ static bool parse_vid_gen_request(const json& body,
         error_message = "invalid generation parameters";
         return false;
     }
+    if (!request.gen_params.decode_control_video(runtime.sd_ctx)) {
+        error_message = "invalid control_video";
+        return false;
+    }
 
     auto& params                   = request.gen_params;
     auto merge_shared_sample_input = [&](const char* key, auto member) {

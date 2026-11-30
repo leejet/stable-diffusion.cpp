@@ -2015,6 +2015,20 @@ static bool resolve_model_file_from_dir(const std::string& model_name,
     return false;
 }
 
+// The model aligns the frame count (Wan turns 6 into 9), so decode up to the count it generates.
+bool SDGenerationParams::decode_control_video(const sd_ctx_t* ctx) {
+    if (control_video.empty()) {
+        return true;
+    }
+    const int frames = sd_ctx_get_video_frame_count(ctx, video_frames.value_or(6));
+    if (frames <= 0 || !decode_base64_video(control_video, fps.value_or(16), size_t(frames), control_frames, nullptr)) {
+        LOG_ERROR("invalid control_video");
+        return false;
+    }
+    control_video.clear();
+    return true;
+}
+
 bool SDGenerationParams::parse_prompt_images_json(const std::string& json_str) {
     auto images = json::parse(json_str, nullptr, false);
     if (!images.is_object()) {
@@ -2212,12 +2226,11 @@ bool SDGenerationParams::from_json_str(
         return false;
     }
     if (j.contains("control_video") && !j.at("control_video").is_null()) {
-        if (!j.at("control_video").is_string() ||
-            !decode_base64_video(j.at("control_video").get<std::string>(), fps.value_or(16),
-                                 size_t(std::max(video_frames.value_or(6), 0)), control_frames, nullptr)) {
+        if (!j.at("control_video").is_string() || j.at("control_video").get_ref<const std::string&>().empty()) {
             LOG_ERROR("invalid control_video");
             return false;
         }
+        control_video = j.at("control_video").get<std::string>();
     }
 
     return true;
