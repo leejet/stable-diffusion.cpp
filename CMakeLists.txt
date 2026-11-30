@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.12)
+cmake_minimum_required(VERSION 3.16)
 project("stable-diffusion")
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -91,6 +91,7 @@ endif()
 # general
 #option(SD_BUILD_TESTS                "sd: build tests"    ${SD_STANDALONE})
 option(SD_BUILD_EXAMPLES             "sd: build examples" ${SD_STANDALONE})
+option(SD_BUILD_PCH                  "sd: use a C++ precompiled header for the library" ON)
 option(SD_WEBP                       "sd: enable WebP image I/O support" ${SD_WEBP_DEFAULT})
 option(SD_USE_SYSTEM_WEBP            "sd: link against system libwebp" OFF)
 option(SD_WEBM                       "sd: enable WebM video I/O support" ${SD_WEBM_DEFAULT})
@@ -122,9 +123,6 @@ endif()
 
 if(SD_METAL)
     if(NOT SD_USE_UPSTREAM_GGML)
-        if(CMAKE_VERSION VERSION_LESS 3.16)
-            message(FATAL_ERROR "SD_METAL with SD_USE_UPSTREAM_GGML=OFF requires CMake 3.16 or later for OBJC and OBJCXX support")
-        endif()
         enable_language(OBJC OBJCXX)
     endif()
     message("-- Use Metal as backend stable-diffusion")
@@ -291,7 +289,17 @@ file(GLOB SD_LIB_SOURCES CONFIGURE_DEPENDS
     "src/tokenizers/*.cpp"
     "src/tokenizers/vocab/*.h"
     "src/tokenizers/vocab/*.cpp"
+    "src/weights/*.h"
+    "src/weights/*.cpp"
 )
+
+if(CMAKE_GENERATOR MATCHES "^Ninja")
+    # Compile the vocabulary data alongside PCH generation to shorten the build tail.
+    set(SD_VOCAB_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/tokenizers/vocab/vocab.cpp")
+    list(REMOVE_ITEM SD_LIB_SOURCES "${SD_VOCAB_SOURCE}")
+    list(PREPEND SD_LIB_SOURCES "${SD_VOCAB_SOURCE}")
+    set_source_files_properties("${SD_VOCAB_SOURCE}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+endif()
 
 find_program(GIT_EXE NAMES git git.exe NO_CMAKE_FIND_ROOT_PATH)
 if(GIT_EXE)
@@ -463,6 +471,17 @@ target_include_directories(${SD_LIB} PUBLIC include)
 target_include_directories(${SD_LIB} PRIVATE src src/core "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_include_directories(${SD_LIB} PUBLIC thirdparty)
 target_compile_features(${SD_LIB} PUBLIC c_std_11 cxx_std_17)
+# oneAPI 2025.x cannot bundle precompiled headers when -fsycl is enabled.
+if(SD_BUILD_PCH AND NOT SD_SYCL)
+    set(SD_PCH_HEADERS ${SD_LIB_SOURCES})
+    list(FILTER SD_PCH_HEADERS INCLUDE REGEX "[.]hpp$")
+    list(FILTER SD_PCH_HEADERS EXCLUDE REGEX "/tokenizers/vocab/")
+    list(TRANSFORM SD_PCH_HEADERS PREPEND "$<$<COMPILE_LANGUAGE:CXX>:")
+    list(TRANSFORM SD_PCH_HEADERS APPEND ">")
+    target_precompile_headers(${SD_LIB} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:<json.hpp$<ANGLE-R>>"
+        ${SD_PCH_HEADERS})
+endif()
 set_target_properties(${SD_LIB} PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)

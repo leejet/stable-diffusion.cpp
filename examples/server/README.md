@@ -94,6 +94,8 @@ loading progress alongside sampling and output encoding.
 2. Open **Sample & Guidance** to set **Method**, **Scheduler**, **Steps**, and
    **CFG Scale** when the model guide specifies values different from the recipe
    defaults. Set the output dimensions in **Aspect Ratio & Resolution**.
+   For image generation, **Preset sigmas** displays the step count defined by
+   the preset. Select another scheduler to set your own step count.
 3. Supply inputs for the chosen task. Editing recipes use **Reference Images**;
    IP-Adapter uses **IP-Adapter Image**. For image-to-video, use video generation
    and upload a **Start Frame**; add an **End Frame** only for a compatible
@@ -504,17 +506,16 @@ Startup fails if an access option is missing its value, a list is empty
 
 | Option | Default | Memory released when idle |
 | --- | --- | --- |
-| `--weight-staging-ttl <seconds>` | `-1` | GPU staging copies of weights backed by RAM, including components placed on CPU by `--params-backend cpu` or auto-fit. The next request uploads the needed weights from RAM. |
 | `--weight-residency-ttl <seconds>` | `-1` | Cached model components, including RAM weights, GPU weights, staging copies, and component caches. The next request loads the needed components from their files. |
 
-Both options also clear idle reusable buffers on supported backends after
-releasing weights.
+The option also clears idle reusable buffers on supported backends after
+releasing weights. GPU copies of weights stored in RAM, on another GPU, or on
+disk are released when each component finishes, so they need no idle timer.
 
-For either option, `-1` disables release, `0` releases as soon as the shared
+`-1` disables release, `0` releases as soon as the shared
 context is idle, and a positive integer sets the idle time in seconds. The
 timer starts when the last job finishes. Running and queued generation or DGL
-jobs defer release. Status and progress requests do not reset the timer. If
-both deadlines are due, the server unloads the model components in one step.
+jobs defer release. Status and progress requests do not reset the timer.
 The configured model and the model catalog remain available after unloading.
 
 ### Logging
