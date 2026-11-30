@@ -365,9 +365,6 @@ namespace sd::dgl {
                                  current.compute_backends != entry.memory.compute_backends;
             entry.memory       = std::move(current);
             if (changed) {
-                // A deferred automatic model enters the plan only now, so placement runs again.
-                update_budgets();
-                place_models();
                 update_priorities();
                 LOG_DEBUG("updated the remaining plan for %s", entry.name.c_str());
             }
