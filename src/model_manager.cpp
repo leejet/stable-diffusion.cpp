@@ -592,7 +592,7 @@ bool ModelManager::load_all_params_eagerly(const Resource& resource) {
             const auto devices = split_devices_for({state.get()});
             const bool fits    = !devices.empty() && std::all_of(devices.begin(), devices.end(), [&](const auto& device) {
                 return check_capacity({device.first, 0, device_bytes[device.first] + bytes + compute_reserve, 0, device.second}, {},
-                                         DeviceMemoryCheck::Inspect)
+                                      DeviceMemoryCheck::Inspect)
                     .fits();
             });
             if (fits) {
