@@ -5,6 +5,7 @@
 #include "dgl/tensor.h"
 
 namespace sd::dgl::ops {
+    constexpr size_t wav_container_overhead = 64 * 1024;
     class MediaInput;
     struct AudioReadResult {
         std::shared_ptr<sd_tensor_t> samples;

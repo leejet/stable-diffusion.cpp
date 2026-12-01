@@ -72,12 +72,13 @@ std::vector<std::string> media_output_formats(const char* kind) {
 }
 
 std::optional<std::string> read_media_metadata(const std::string& path, const std::string& format, bool raw, bool brief, bool structural) {
-    const auto source = "fn main() { return media::read_metadata(" + nlohmann::json(path).dump() +
+    const auto input  = media_path_input(path.c_str());
+    const auto source = std::string("fn main(path) { return media::read_metadata(path") +
                         ", format=" + nlohmann::json(format).dump() +
                         ", raw=" + (raw ? "true" : "false") +
                         ", brief=" + (brief ? "true" : "false") +
                         ", structural=" + (structural ? "true" : "false") + ") }";
-    const auto result = run_media(source);
+    const auto result = run_media(source, &input, 1);
     if (!result)
         return std::nullopt;
     const char* text = nullptr;
@@ -121,11 +122,10 @@ bool write_image_to_file(const std::string& path, const uint8_t* image, int widt
     const auto tensor = image_tensor({uint32_t(width), uint32_t(height), uint32_t(channels), const_cast<uint8_t*>(image)});
     if (!tensor)
         return false;
-    const auto input  = tensor_input("pixels", tensor.get());
-    const auto source = "fn main(pixels) { image::save(" + nlohmann::json(path).dump() +
-                        ", pixels, metadata=" + nlohmann::json(parameters).dump() +
+    const sd_dgl_input_t inputs[] = {tensor_input("pixels", tensor.get()), media_path_input(path.c_str())};
+    const auto source             = "fn main(pixels,path) { image::save(path, pixels, metadata=" + nlohmann::json(parameters).dump() +
                         ", quality=" + std::to_string(std::clamp(quality, 1, 100)) + ") }";
-    return bool(run_media(source, &input, 1));
+    return bool(run_media(source, inputs, 2));
 }
 
 static uint8_t* image_pixels(const MediaResult& result, int& width, int& height, int& channels, int expected_width, int expected_height, bool promote_gray) {
@@ -181,9 +181,10 @@ static uint8_t* image_pixels(const MediaResult& result, int& width, int& height,
 }
 
 uint8_t* load_image_from_file(const char* path, int& width, int& height, int& out_channel, int expected_width, int expected_height, int expected_channel) {
-    const auto source = "fn main() { return { image=image::load(" + nlohmann::json(path).dump() +
-                        ", channels=" + std::to_string(expected_channel) + ", strict_channels=true) } }";
-    return image_pixels(run_media(source), width, height, out_channel, expected_width, expected_height, expected_channel == 0);
+    const auto input  = media_path_input(path);
+    const auto source = "fn main(path) { return { image=image::load(path, channels=" +
+                        std::to_string(expected_channel) + ", strict_channels=true) } }";
+    return image_pixels(run_media(source, &input, 1), width, height, out_channel, expected_width, expected_height, expected_channel == 0);
 }
 
 bool load_sd_image_from_file(SDImage* image, const char* path, int expected_width, int expected_height, int expected_channel) {
@@ -202,10 +203,10 @@ uint8_t* load_image_from_memory(const char* bytes, size_t size, int& width, int&
     return image_pixels(run_media(source, &input, 1), width, height, out_channel, expected_width, expected_height, expected_channel == 0);
 }
 
-static MediaResult write_video(const char* filename, const std::string& format, const SDImage* images, int count, int fps, int quality, const SDAudio* audio, const std::string& parameters) {
+static MediaResult write_video(const char* filename, const std::string& format, const SDImage* images, int count, int fps, int quality, const SDAudio* audio, const std::string& parameters, const sd_tensor_t* packed_frames) {
     if (!images || count < 1 || (images[0].channel != 1 && images[0].channel != 3 && images[0].channel != 4))
         return MediaResult(nullptr, sd_dgl_result_free);
-    auto frames = frames_tensor(images, size_t(count));
+    auto frames = packed_frames ? SDTensorPtr(sd_tensor_retain(packed_frames)) : frames_tensor(images, size_t(count));
     if (!frames)
         return MediaResult(nullptr, sd_dgl_result_free);
     const auto channels = sd_tensor_dim(frames.get(), 0);
@@ -228,11 +229,15 @@ static MediaResult write_video(const char* filename, const std::string& format, 
         if (!samples)
             return MediaResult(nullptr, sd_dgl_result_free);
     }
-    const sd_dgl_input_t inputs[] = {tensor_input("frames", frames.get()), tensor_input("samples", samples.get())};
-    std::ostringstream source;
-    source << "fn main(frames" << (samples ? ",samples" : "") << ") { ";
+    std::vector<sd_dgl_input_t> inputs{tensor_input("frames", frames.get())};
+    if (samples)
+        inputs.push_back(tensor_input("samples", samples.get()));
     if (filename)
-        source << "video::save(" << nlohmann::json(filename).dump() << ", ";
+        inputs.push_back(media_path_input(filename));
+    std::ostringstream source;
+    source << "fn main(frames" << (samples ? ",samples" : "") << (filename ? ",path" : "") << ") { ";
+    if (filename)
+        source << "video::save(path, ";
     else
         source << "return video::encode(";
     source << "{ frames=frames, fps_num=" << fps << ", fps_den=1 }";
@@ -242,29 +247,29 @@ static MediaResult write_video(const char* filename, const std::string& format, 
         source << ", format=" << nlohmann::json(format).dump();
     source << ", quality=" << std::clamp(quality, 1, 100) << ", audio_format=\"pcm16\", metadata="
            << nlohmann::json(parameters).dump() << ") }";
-    return run_media(source.str(), inputs, samples ? 2 : 1);
+    return run_media(source.str(), inputs.data(), inputs.size());
 }
 
-std::vector<uint8_t> create_video_from_sd_images_to_vector(const std::string& format, SDImage* images, int count, int fps, int quality, const SDAudio* audio, const std::string& parameters, std::string* mime_type) {
-    return encoded_result(write_video(nullptr, format, images, count, fps, quality, audio, parameters), mime_type);
+std::vector<uint8_t> create_video_from_sd_images_to_vector(const std::string& format, SDImage* images, int count, int fps, int quality, const SDAudio* audio, const std::string& parameters, std::string* mime_type, const sd_tensor_t* packed_frames) {
+    return encoded_result(write_video(nullptr, format, images, count, fps, quality, audio, parameters, packed_frames), mime_type);
 }
 
-int create_video_from_sd_images(const char* filename, SDImage* images, int count, int fps, int quality, const SDAudio* audio, const std::string& parameters) {
+int create_video_from_sd_images(const char* filename, SDImage* images, int count, int fps, int quality, const SDAudio* audio, const std::string& parameters, const sd_tensor_t* packed_frames) {
     auto format = std::filesystem::u8path(filename).extension().u8string();
     std::transform(format.begin(), format.end(), format.begin(), [](unsigned char c) { return char(std::tolower(c)); });
     if (!format.empty())
         format.erase(0, 1);
-    return write_video(filename, format, images, count, fps, quality, audio, parameters) ? 0 : -1;
+    return write_video(filename, format, images, count, fps, quality, audio, parameters, packed_frames) ? 0 : -1;
 }
 
 bool write_wav_to_file(const std::string& path, const float* samples, uint64_t count, uint32_t channels, uint32_t rate) {
     const auto tensor = audio_tensor({rate, channels, count, const_cast<float*>(samples)});
     if (!tensor)
         return false;
-    const auto input  = tensor_input("samples", tensor.get());
-    const auto source = "fn main(samples) { audio::save(" + nlohmann::json(path).dump() +
-                        ", { samples=samples, sample_rate=" + std::to_string(rate) + " }, format=\"pcm16\") }";
-    return bool(run_media(source, &input, 1));
+    const sd_dgl_input_t inputs[] = {tensor_input("samples", tensor.get()), media_path_input(path.c_str())};
+    const auto source             = "fn main(samples,path) { audio::save(path, { samples=samples, sample_rate=" +
+                        std::to_string(rate) + " }, format=\"pcm16\") }";
+    return bool(run_media(source, inputs, 2));
 }
 
 static bool read_audio_result(const MediaResult& result, std::vector<float>& samples, uint32_t& rate, uint32_t& channels) {
@@ -285,8 +290,8 @@ static bool read_audio_result(const MediaResult& result, std::vector<float>& sam
 }
 
 bool load_audio_from_file(const std::string& path, std::vector<float>& samples, uint32_t& rate, uint32_t& channels) {
-    const auto source = "fn main() { return audio::load(" + nlohmann::json(path).dump() + ") }";
-    return read_audio_result(run_media(source), samples, rate, channels);
+    const auto input = media_path_input(path.c_str());
+    return read_audio_result(run_media("fn main(path) { return audio::load(path) }", &input, 1), samples, rate, channels);
 }
 
 bool load_audio_from_memory(const uint8_t* data, size_t size, std::vector<float>& samples, uint32_t& rate, uint32_t& channels) {

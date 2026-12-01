@@ -512,7 +512,8 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
                                                                              job.vid_gen.output_compression,
                                                                              generated_audio,
                                                                              str_params,
-                                                                             &output_media_mime_type);
+                                                                             &output_media_mime_type,
+                                                                             results.video_frames());
     free_sd_audio(generated_audio);
     if (video_bytes.empty()) {
         const auto* detail = sd_dgl_error();

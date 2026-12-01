@@ -1179,9 +1179,10 @@ original unsupported-format error is returned.
 
 FFmpeg exchanges media through pipes. When an MP4 or M4A input in memory
 needs seeking, FFmpeg reads the same bytes by range from a temporary
-loopback HTTP endpoint. Inputs and intermediate output stay off disk.
+loopback HTTP endpoint. Decode intermediates and in-memory output stay off disk.
 MP4 written to memory uses fragmented MP4. When file access permits a direct
-write, `video::save` produces an ordinary MP4 at the requested path.
+write, `video::save` stages the ordinary MP4 beside its destination and publishes
+it after FFmpeg succeeds.
 With a file access callback, the library checks the final path and writes the
 fragmented output itself.
 
@@ -1199,7 +1200,7 @@ Built-in input support includes the following.
 | --- | --- | --- |
 | AVI | 24-bit RGB or MJPEG, PCM or IEEE float audio | Always available |
 | WebP | Static images or one cycle of animation; no audio | `SD_WEBP=ON` |
-| WebM | Independent VP8 keyframes and optional PCM16 audio, as written by this project's CLI | `SD_WEBM=ON` |
+| WebM | Independent VP8 keyframes, including legacy files with PCM16 audio | `SD_WEBM=ON` |
 
 WebP animation decoding handles partial frames, blending and disposal before
 returning full RGB canvases. Transparent pixels are composited onto black.
@@ -1285,8 +1286,9 @@ video::save("upscaled.avi", processed, audio = input.audio)
 AVI defaults to MJPEG with `codec="auto"`. Set `codec="rgb"` for
 uncompressed RGB. Quality ranges from 1 to 100. AVI output supports odd
 dimensions and has a 4 GiB limit. For AVI, `audio_format` selects float32
-or PCM16. The built-in WebM encoder uses independent VP8 frames with optional
-PCM16 audio. Select `codec="vp9"` with WebM for FFmpeg VP9/Opus output.
+or PCM16. The built-in WebM encoder writes silent independent VP8 frames.
+WebM with audio uses FFmpeg and Opus. Select `codec="vp9"` to use the FFmpeg
+encoder for silent WebM as well.
 The FFmpeg MP4 encoder uses H.264/AAC and pads odd dimensions to even values.
 Animated WebP uses the built-in WebP encoder and supports video only.
 
@@ -1722,11 +1724,13 @@ sd_dgl_ctx_free(ctx);
 Keep the context alive until all calls using it return. Free it with
 `sd_dgl_ctx_free` when its cached components are no longer needed.
 
-### Host tensor and byte inputs
+### Host tensor, string and byte inputs
 
 Pass named bindings to `sd_dgl_run` with one `sd_dgl_input_t` per parameter
 of `fn main(...)`. The input kind determines the parameter's DGL type at
-compile time. Each tensor binding retains its tensor handle. Byte bindings
+compile time. Each tensor binding retains its tensor handle. A string binding
+copies a NUL-terminated string. Use string bindings for native path bytes
+when the path cannot be written as a UTF-8 source literal. Byte bindings
 copy the buffers into DGL-owned storage, including embedded zero bytes.
 A null byte pointer is valid for an empty buffer. Use `sd_dgl_check` for
 standalone scripts or scripts with tensor parameters.

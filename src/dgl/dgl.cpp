@@ -89,6 +89,11 @@ namespace {
                         throw Error(SD_STATUS_INVALID_ARGUMENT, "nonempty byte input requires data");
                     kind = Kind::Bytes;
                     break;
+                case SD_DGL_INPUT_STRING:
+                    if (!input.value.string)
+                        throw Error(SD_STATUS_INVALID_ARGUMENT, "string input requires a string");
+                    kind = Kind::String;
+                    break;
                 default:
                     throw Error(SD_STATUS_INVALID_ARGUMENT, "unknown input kind");
             }
@@ -105,6 +110,8 @@ namespace {
             if (input.kind == SD_DGL_INPUT_TENSOR) {
                 auto retained = std::shared_ptr<sd_tensor_t>(sd_tensor_retain(input.value.tensor), sd_tensor_free);
                 bound.emplace(input.name, Value::object(std::move(retained)));
+            } else if (input.kind == SD_DGL_INPUT_STRING) {
+                bound.emplace(input.name, Value::literal(input.value.string));
             } else {
                 const auto bytes = input.value.bytes;
                 std::vector<uint8_t> data(bytes.size);

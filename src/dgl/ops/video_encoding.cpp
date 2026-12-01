@@ -13,6 +13,7 @@
 #include "dgl/run_events.h"
 
 #ifdef SD_USE_WEBP
+#include <webp/decode.h>
 #include <webp/mux.h>
 #endif
 
@@ -78,6 +79,8 @@ namespace sd::dgl::ops {
         throw UnsupportedMedia("video::encode WebM requires a build with SD_WEBM=ON");
 #else
         using namespace media_encoding_detail;
+        if (options.audio.samples && options.audio.samples->bytes)
+            throw UnsupportedMedia("WebM audio encoding requires FFmpeg");
         validate_video_frames(frames);
         if (options.fps_num < 1 || options.fps_num > 1000000 || options.fps_den < 1 || options.fps_den > 1000000)
             throw std::runtime_error("WebM frame rate numerator and denominator must be in [1,1000000]");
@@ -87,7 +90,7 @@ namespace sd::dgl::ops {
             throw std::runtime_error("cannot initialize WebM output");
         segment.set_mode(mkvmuxer::Segment::kFile);
         segment.OutputCues(true);
-        segment.GetSegmentInfo()->set_timecode_scale(options.audio.samples && options.audio.samples->bytes ? 10000 : 1000);
+        segment.GetSegmentInfo()->set_timecode_scale(1000);
         segment.GetSegmentInfo()->set_writing_app("stable-diffusion.cpp");
         segment.GetSegmentInfo()->set_muxing_app("stable-diffusion.cpp");
         const auto first = video_frame_view(frames, 0);
@@ -99,45 +102,16 @@ namespace sd::dgl::ops {
         video->set_frame_rate(double(options.fps_num) / options.fps_den);
         const VideoSampling clock{{options.fps_num, options.fps_den}, size_t(frames.shape()[3])};
         video->set_default_duration(uint64_t(clock.time_ns(1)));
-        sd::Audio audio{};
-        uint64_t audio_track = 0;
-        if (options.audio.samples && options.audio.samples->bytes) {
-            audio = audio_view(*options.audio.samples, options.audio.sample_rate);
-            if (options.trim_audio) {
-                const auto samples = static_cast<long double>(clock.time_ns(clock.count)) * audio.sample_rate / 1000000000.0L;
-                if (samples < audio.sample_count)
-                    audio.sample_count = uint64_t(samples);
-            }
-            if (audio.sample_count) {
-                audio_track = segment.AddAudioTrack(int(audio.sample_rate), int(audio.channels), 0);
-                auto* sound = static_cast<mkvmuxer::AudioTrack*>(segment.GetTrackByNumber(audio_track));
-                if (!audio_track || !sound)
-                    throw std::runtime_error("cannot create WebM PCM16 track");
-                sound->set_codec_id("A_PCM/INT/LIT");
-                sound->set_bit_depth(16);
-            }
-        }
         if (!options.metadata.empty()) {
             auto* tag = segment.AddTag();
             if (!tag || !tag->add_simple_tag("COMMENT", options.metadata.c_str()))
                 throw std::runtime_error("cannot write WebM generation metadata");
         }
-        uint64_t sample = 0;
         for (size_t frame = 0; frame < clock.count; ++frame) {
             check_run_cancelled();
             auto packet = vp8_frame(video_frame_view(frames, frame), options.quality);
             if (!segment.AddFrame(packet.data(), packet.size(), track, uint64_t(clock.time_ns(frame)), true))
                 throw std::runtime_error("cannot mux WebM video frame");
-            if (audio_track && sample < audio.sample_count) {
-                const auto next = static_cast<long double>(clock.time_ns(frame + 1)) * audio.sample_rate / 1000000000.0L;
-                const auto end  = next >= audio.sample_count || frame + 1 == clock.count ? audio.sample_count : uint64_t(std::ceil(next));
-                if (end > sample) {
-                    auto pcm = encode_pcm_audio(audio, true, sample, end - sample);
-                    if (!segment.AddFrame(pcm.data(), pcm.size(), audio_track, uint64_t(clock.time_ns(frame)), true))
-                        throw std::runtime_error("cannot mux WebM audio");
-                    sample = end;
-                }
-            }
         }
         const auto duration = uint64_t(clock.time_ns(clock.count));
         segment.set_duration(double(duration) / segment.GetSegmentInfo()->timecode_scale());
@@ -146,6 +120,38 @@ namespace sd::dgl::ops {
         return writer.take_bytes();
 #endif
     }
+
+#ifdef SD_USE_WEBP
+    static std::vector<uint8_t> timed_webp(const WebPData& still, int width, int height, int duration) {
+        if (duration < 2)
+            throw std::runtime_error("cannot represent the animated WebP duration");
+        std::unique_ptr<WebPMux, decltype(&WebPMuxDelete)> mux(WebPMuxNew(), WebPMuxDelete);
+        WebPMuxAnimParams animation{};
+        if (!mux || WebPMuxSetCanvasSize(mux.get(), width, height) != WEBP_MUX_OK ||
+            WebPMuxSetAnimationParams(mux.get(), &animation) != WEBP_MUX_OK)
+            throw std::runtime_error("cannot initialize timed WebP");
+
+        // The muxer collapses a single full-canvas frame to a still image.
+        constexpr int max_frame_duration = (1 << 24) - 1;
+        WebPMuxFrameInfo frame{};
+        frame.bitstream    = still;
+        frame.id           = WEBP_CHUNK_ANMF;
+        frame.blend_method = WEBP_MUX_NO_BLEND;
+        frame.duration     = std::min(max_frame_duration, duration - 1);
+        do {
+            if (WebPMuxPushFrame(mux.get(), &frame, 0) != WEBP_MUX_OK)
+                throw std::runtime_error("cannot write a timed WebP frame");
+            duration -= frame.duration;
+            frame.duration = std::min(max_frame_duration, duration);
+        } while (duration > 0);
+
+        WebPData bytes{};
+        std::unique_ptr<WebPData, decltype(&WebPDataClear)> output(&bytes, WebPDataClear);
+        if (WebPMuxAssemble(mux.get(), &bytes) != WEBP_MUX_OK)
+            throw std::runtime_error("cannot assemble timed WebP");
+        return {bytes.bytes, bytes.bytes + bytes.size};
+    }
+#endif
 
     std::vector<uint8_t> encode_animated_webp(const sd_tensor_t& frames, const VideoSaveOptions& options) {
 #ifdef SD_USE_WEBP
@@ -178,7 +184,8 @@ namespace sd::dgl::ops {
         picture.width        = width;
         picture.height       = height;
         const auto timestamp = [&](size_t index) {
-            const auto millis = std::max<int64_t>(index, (clock.time_ns(index) + 500000) / 1000000);
+            const auto time   = clock.time_ns(index);
+            const auto millis = std::max<int64_t>(index, time / 1000000 + (time % 1000000 >= 500000));
             if (millis > std::numeric_limits<int>::max())
                 throw std::runtime_error("animated WebP duration exceeds limit");
             return int(millis);
@@ -195,10 +202,15 @@ namespace sd::dgl::ops {
         }
         WebPData bytes{};
         std::unique_ptr<WebPData, decltype(&WebPDataClear)> output(&bytes, WebPDataClear);
-        if (!WebPAnimEncoderAdd(encoder.get(), nullptr, timestamp(clock.count), nullptr) ||
+        const int duration = timestamp(clock.count);
+        if (!WebPAnimEncoderAdd(encoder.get(), nullptr, duration, nullptr) ||
             !WebPAnimEncoderAssemble(encoder.get(), &bytes))
             throw std::runtime_error("cannot assemble animated WebP");
-        std::vector<uint8_t> result(bytes.bytes, bytes.bytes + bytes.size);
+        WebPBitstreamFeatures features{};
+        if (WebPGetFeatures(bytes.bytes, bytes.size, &features) != VP8_STATUS_OK)
+            throw std::runtime_error("invalid animated WebP output");
+        auto result = features.has_animation ? std::vector<uint8_t>(bytes.bytes, bytes.bytes + bytes.size)
+                                             : timed_webp(bytes, width, height, duration);
         embed_webp_metadata(result, options.metadata);
         return result;
 #else

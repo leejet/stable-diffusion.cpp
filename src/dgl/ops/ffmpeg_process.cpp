@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -240,8 +241,11 @@ namespace sd::dgl::ops {
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 return false;
             }
-            if (result < 0)
+            if (result < 0) {
+                if (errno == ECHILD)
+                    pid_ = -1;
                 throw std::runtime_error("cannot wait for FFmpeg");
+            }
             pid_      = -1;
             exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
             return true;
@@ -338,9 +342,17 @@ namespace sd::dgl::ops {
         const auto executable = find_ffmpeg(true);
         if (executable.empty())
             return {};
+#if !defined(_WIN32) && !defined(__linux__)
+        // Keep another conversion from spawning during pipe() and F_DUPFD_CLOEXEC.
+        static std::mutex pipe_spawn_mutex;
+        std::unique_lock<std::mutex> pipe_spawn_lock(pipe_spawn_mutex);
+#endif
         ProcessPipe in, out, err;
         FFmpegProcess process;
         process.start(executable, args, in, out, err);
+#if !defined(_WIN32) && !defined(__linux__)
+        pipe_spawn_lock.unlock();
+#endif
         in.reader.reset();
         out.writer.reset();
         err.writer.reset();

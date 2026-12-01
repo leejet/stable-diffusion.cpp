@@ -55,13 +55,20 @@ namespace sd::dgl::ops {
     }
 
     AudioReadResult decode_wav(MediaInput& input, bool streaming) {
-        if (input.size() > media_decode_limit)
-            throw std::runtime_error("WAV file exceeds 256 MiB");
-        const auto* memory    = input.bytes();
-        const auto file_bytes = memory ? std::vector<uint8_t>{} : input.read(0, size_t(input.size()));
-        const auto& bytes     = memory ? *memory : file_bytes;
-        if (bytes.size() < 12 || std::memcmp(bytes.data(), "RIFF", 4) || std::memcmp(bytes.data() + 8, "WAVE", 4))
+        uint8_t header[12]{};
+        if (input.size() >= sizeof(header))
+            input.read(0, header, sizeof(header));
+        if (std::memcmp(header, "RIFF", 4) || std::memcmp(header + 8, "WAVE", 4))
             throw UnsupportedMedia("audio input requires a RIFF WAV file");
+        if (input.size() > media_decode_limit + wav_container_overhead)
+            throw std::runtime_error("WAV container exceeds the media size limit");
+        const auto* memory = input.bytes();
+        std::vector<uint8_t> file_bytes;
+        if (!memory) {
+            file_bytes.resize(size_t(input.size()));
+            input.read(0, file_bytes.data(), file_bytes.size());
+        }
+        const auto& bytes    = memory ? *memory : file_bytes;
         const auto riff_size = audio_u32(bytes.data() + 4);
         if (uint64_t(riff_size) + 8 != bytes.size() && !(streaming && riff_size == UINT32_MAX))
             throw std::runtime_error("invalid WAV size");
@@ -108,10 +115,11 @@ namespace sd::dgl::ops {
         if (!data || !bytes || channels < 1 || channels > 32 || rate < 1000 || rate > 384000 ||
             !supported_pcm_format(encoding, bits) || bytes % (channels * (bits / 8)))
             throw std::runtime_error("invalid PCM/float audio format or samples");
-        size_t samples = bytes / size_t(bits / 8);
-        if (samples > 256 * 1024 * 1024 / sizeof(float))
+        const size_t samples = bytes / size_t(bits / 8);
+        if (samples > media_decode_limit / sizeof(float))
             throw std::runtime_error("decoded WAV exceeds 256 MiB");
-        std::vector<float> decoded(samples);
+        auto tensor   = make_tensor(SD_TENSOR_F32, std::vector<int64_t>{channels, int64_t(samples / channels)});
+        auto* decoded = static_cast<float*>(tensor->mutable_data());
         for (size_t i = 0; i < samples; ++i) {
             const uint8_t* src = data + i * size_t(bits / 8);
             if (encoding == 3 && bits == 64) {
@@ -134,12 +142,8 @@ namespace sd::dgl::ops {
                 decoded[i] = float(double(signed_value) / double(int64_t(1) << (bits - 1)));
             }
         }
-        sd::Audio view{};
-        view.data         = decoded.data();
-        view.channels     = channels;
-        view.sample_count = samples / channels;
-        view.sample_rate  = rate;
-        return copy_audio(view);
+        audio_view(*tensor, rate);
+        return {std::move(tensor), rate};
     }
 
     std::vector<uint8_t> encode_pcm_audio(const sd::Audio& view, bool pcm16, uint64_t first, uint64_t count) {

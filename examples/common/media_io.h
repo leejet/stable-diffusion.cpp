@@ -16,6 +16,13 @@ enum class EncodedImageFormat {
 };
 
 EncodedImageFormat encoded_image_format_from_path(const std::string& path);
+inline sd_dgl_input_t media_path_input(const char* path) {
+    sd_dgl_input_t input{};
+    input.name         = "path";
+    input.kind         = SD_DGL_INPUT_STRING;
+    input.value.string = path;
+    return input;
+}
 std::vector<std::string> media_output_formats(const char* kind);
 std::optional<std::string> read_media_metadata(const std::string& path, const std::string& format, bool raw, bool brief, bool structural);
 
@@ -65,17 +72,19 @@ int create_video_from_sd_images(const char* filename,
                                 SDImage* images,
                                 int num_images,
                                 int fps,
-                                int quality                   = 90,
-                                const SDAudio* audio          = nullptr,
-                                const std::string& parameters = "");
+                                int quality                      = 90,
+                                const SDAudio* audio             = nullptr,
+                                const std::string& parameters    = "",
+                                const sd_tensor_t* packed_frames = nullptr);
 std::vector<uint8_t> create_video_from_sd_images_to_vector(const std::string& output_format,
                                                            SDImage* images,
                                                            int num_images,
                                                            int fps,
-                                                           int quality                   = 90,
-                                                           const SDAudio* audio          = nullptr,
-                                                           const std::string& parameters = "",
-                                                           std::string* mime_type        = nullptr);
+                                                           int quality                      = 90,
+                                                           const SDAudio* audio             = nullptr,
+                                                           const std::string& parameters    = "",
+                                                           std::string* mime_type           = nullptr,
+                                                           const sd_tensor_t* packed_frames = nullptr);
 
 bool write_wav_to_file(const std::string& path,
                        const float* interleaved_samples,

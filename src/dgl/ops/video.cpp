@@ -10,6 +10,7 @@
 
 #include "api/metadata.h"
 #include "core/file_access.h"
+#include "core/temporary_output.h"
 #include "dgl/ops/audio.h"
 #include "dgl/ops/ffmpeg.h"
 #include "dgl/ops/image.h"
@@ -17,6 +18,7 @@
 #include "dgl/ops/media_input.h"
 #include "dgl/ops/video_webm.h"
 #include "dgl/ops/video_webp.h"
+#include "dgl/run_events.h"
 
 namespace sd::dgl::ops {
 
@@ -546,9 +548,12 @@ namespace sd::dgl::ops {
         const auto format = media_path_format(path);
         if (format == "avi")
             write_avi(frames, &path, options);
-        else if (format == "mp4" && !active_file_access.callback)
-            encode_video_with_ffmpeg(frames, options, format, &path);
-        else
+        else if (format == "mp4" && !active_file_access.callback) {
+            const TemporaryOutput temporary(path, ".dgl-mp4-");
+            encode_video_with_ffmpeg(frames, options, format, &temporary.path());
+            check_run_cancelled();
+            std::filesystem::rename(temporary.path(), path);
+        } else
             write_media_file(path, encode_video(frames, options, format));
     }
 

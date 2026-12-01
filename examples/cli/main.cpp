@@ -48,7 +48,7 @@ struct SDCliParams {
 
     std::string preview_method = "none";
     int preview_interval       = 1;
-    std::string preview_path   = "preview.png";
+    std::string preview_path;
     int preview_fps            = 16;
     bool preview_noisy         = false;
     bool color                 = false;
@@ -82,7 +82,7 @@ struct SDCliParams {
              &metadata_format},
             {"",
              "--preview-path",
-             "path to write preview image to (default: ./preview.png). For image generation, the filename can have %03d placeholder for sequential numbering. Multi-frame previews support .avi, .webm, animated .webp, and .mp4 (FFmpeg)",
+             "preview output path (default: preview.png for one frame, preview.avi for multiple frames). Image paths can use %03d for sequential numbering. Multi-frame previews support .avi, .webm, animated .webp, and .mp4 (FFmpeg)",
              0,
              &preview_path},
             {"",
@@ -352,7 +352,7 @@ void step_callback(int step, int frame_count, const sd_tensor_t* const* tensors,
     // is_noisy is set to true if the preview corresponds to noisy latents, false if it's denoised latents
     // unused in this app, it will either be always noisy or always denoised here
     if (frame_count == 1) {
-        fs::path path = fs::u8path(cli_params->preview_path);
+        fs::path path = fs::u8path(cli_params->preview_path.empty() ? "preview.png" : cli_params->preview_path);
         if (encoded_image_format_from_path(path.u8string()) == EncodedImageFormat::UNKNOWN)
             path += ".png";
         if (std::regex_search(path.u8string(), format_specifier_regex))
@@ -367,9 +367,14 @@ void step_callback(int step, int frame_count, const sd_tensor_t* const* tensors,
             LOG_ERROR("save preview image to '%s' failed", path.u8string().c_str());
         }
     } else {
-        int fps = cli_params->preview_method == "proj" ? cli_params->preview_fps / 4 : cli_params->preview_fps;
-        if (create_video_from_sd_images(cli_params->preview_path.c_str(), image, frame_count, fps, cli_params->compression_quality) != 0) {
-            LOG_ERROR("save preview video to '%s' failed", cli_params->preview_path.c_str());
+        const int fps  = cli_params->preview_method == "proj" ? cli_params->preview_fps / 4 : cli_params->preview_fps;
+        auto path      = fs::u8path(cli_params->preview_path.empty() ? "preview.avi" : cli_params->preview_path);
+        auto extension = path.extension().u8string();
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (extension != ".avi" && extension != ".webm" && extension != ".webp" && extension != ".mp4")
+            path.replace_extension(".avi");
+        if (create_video_from_sd_images(path.u8string().c_str(), image, frame_count, fps, cli_params->compression_quality) != 0) {
+            LOG_ERROR("save preview video to '%s' failed", path.u8string().c_str());
         }
     }
 }
@@ -497,7 +502,7 @@ bool save_results(const SDCliParams& cli_params,
         std::string final_ext_lower = ext.u8string();
         std::transform(final_ext_lower.begin(), final_ext_lower.end(), final_ext_lower.begin(), ::tolower);
         const bool mux_audio = generated_audio != nullptr && (final_ext_lower == ".avi" || final_ext_lower == ".webm" || final_ext_lower == ".mp4");
-        if (create_video_from_sd_images(video_path.u8string().c_str(), results.data(), num_results, gen_params.fps.value(), cli_params.compression_quality, mux_audio ? generated_audio : nullptr, params) == 0) {
+        if (create_video_from_sd_images(video_path.u8string().c_str(), results.data(), num_results, gen_params.fps.value(), cli_params.compression_quality, mux_audio ? generated_audio : nullptr, params, results.video_frames()) == 0) {
             LOG_INFO("save result video to '%s'", video_path.u8string().c_str());
             if (generated_audio != nullptr && !mux_audio) {
                 fs::path wav_path = video_path;
@@ -563,19 +568,6 @@ int main(int argc, const char* argv[]) {
         return 1;
     }
 
-    if (cli_params.mode == VID_GEN || gen_params.video_frames > 4) {
-        size_t last_dot_pos   = cli_params.preview_path.find_last_of(".");
-        std::string base_path = cli_params.preview_path;
-        std::string file_ext  = "";
-        if (last_dot_pos != std::string::npos) {  // filename has extension
-            base_path = cli_params.preview_path.substr(0, last_dot_pos);
-            file_ext  = cli_params.preview_path.substr(last_dot_pos);
-            std::transform(file_ext.begin(), file_ext.end(), file_ext.begin(), ::tolower);
-        }
-        if (file_ext == ".png") {
-            cli_params.preview_path = base_path + ".avi";
-        }
-    }
     if (gen_params.fps)
         cli_params.preview_fps = *gen_params.fps;
 
@@ -811,6 +803,7 @@ int main(int argc, const char* argv[]) {
     }
 
     if (ctx_params.esrgan_path.size() > 0 && gen_params.upscale_repeats > 0) {
+        results.release_video_result();
         UpscalerCtxPtr upscaler_ctx(create_sd_upscaler(ctx_params.esrgan_path.c_str(),
                                                        ctx_params.diffusion_conv_direct,
                                                        ctx_params.n_threads,

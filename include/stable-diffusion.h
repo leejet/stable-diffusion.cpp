@@ -108,6 +108,9 @@ SD_API sd_tensor_t* sd_tensor_create(
     const void* data,
     size_t data_size);
 
+// Creates an immutable tensor by copying consecutive equal-sized chunks.
+SD_API sd_tensor_t* sd_tensor_create_from_chunks(sd_tensor_type_t type, size_t rank, const int64_t* shape, const void* const* chunks, size_t chunk_count, size_t chunk_bytes);
+
 // retain returns the same immutable handle with one additional ownership reference.
 SD_API sd_tensor_t* sd_tensor_retain(const sd_tensor_t* tensor);
 SD_API void sd_tensor_free(sd_tensor_t* tensor);
@@ -373,6 +376,7 @@ SD_API sd_status_t sd_dgl_ctx_set_preview_callback(
 typedef enum {
     SD_DGL_INPUT_TENSOR,
     SD_DGL_INPUT_BYTES,
+    SD_DGL_INPUT_STRING,
 } sd_dgl_input_kind_t;
 
 typedef struct {
@@ -384,6 +388,7 @@ typedef struct {
             const void* data;
             size_t size;
         } bytes;
+        const char* string;
     } value;
 } sd_dgl_input_t;
 
@@ -393,7 +398,8 @@ SD_API sd_status_t sd_dgl_check(const char* source, bool allow_tensor_inputs);
 
 // Compiles source once per call, binds inputs and executes in the required context.
 // Supply every main parameter exactly once, or NULL, 0 for no inputs.
-// The run retains tensors and copies byte inputs. Byte inputs can contain NUL.
+// The run retains tensors and copies strings and byte inputs. Strings are
+// NUL-terminated. Byte inputs can contain NUL.
 // On failure, *result_out is NULL. Compare the return value with SD_STATUS_OK.
 SD_API sd_status_t sd_dgl_run(
     sd_dgl_ctx_t* ctx,
