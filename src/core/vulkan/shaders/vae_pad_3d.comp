@@ -1,0 +1,39 @@
+#version 450
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+layout(binding = 0) readonly buffer Input {
+    float input_data[];
+};
+layout(binding = 1) writeonly buffer Output {
+    float output_data[];
+};
+
+layout(push_constant) uniform Parameters {
+    uint width, height, frames;
+    uint out_width, out_height, out_frames;
+    uint left, top, front;
+    uint input_offset, output_offset;
+}
+pc;
+
+void main() {
+    const uint x = gl_GlobalInvocationID.x;
+    const uint y = gl_GlobalInvocationID.y;
+    if (x >= pc.out_width || y >= pc.out_height) {
+        return;
+    }
+    const uint plane     = gl_WorkGroupID.z;
+    const uint frame     = plane % pc.out_frames;
+    const uint out_index = pc.output_offset + (plane * pc.out_height + y) * pc.out_width + x;
+    if (frame < pc.front) {
+        output_data[out_index] = 0.0;
+        return;
+    }
+    uint src_x             = x < pc.left ? 1u : x - pc.left;
+    uint src_y             = y < pc.top ? 1u : y - pc.top;
+    src_x                  = src_x == pc.width ? pc.width - 2 : src_x;
+    src_y                  = src_y == pc.height ? pc.height - 2 : src_y;
+    const uint channel     = plane / pc.out_frames;
+    const uint in_index    = pc.input_offset + ((channel * pc.frames + frame - pc.front) * pc.height + src_y) * pc.width + src_x;
+    output_data[out_index] = input_data[in_index];
+}

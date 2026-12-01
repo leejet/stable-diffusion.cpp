@@ -1,0 +1,76 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef CAST_F16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define OUTPUT_TYPE float16_t
+#else
+#define OUTPUT_TYPE float
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer X {
+    float data_x[];
+};
+layout(binding = 1) readonly buffer PE {
+    float data_pe[];
+};
+layout(binding = 2) writeonly buffer D {
+    OUTPUT_TYPE data_d[];
+};
+
+layout(push_constant) uniform Parameters {
+    uint half_dim, rot_half, heads, tokens, pairs;
+    uint x_stride[4], pe_stride[4];
+    uint x_offset, pe_offset, dst_offset, interleaved;
+    float eps;
+    uint w_offset;
+    float output_scale;
+}
+pc;
+
+shared float subgroup_sums[4];
+
+void main() {
+    const uint lane    = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    const uint head    = gl_WorkGroupID.x * 2 + lane / 64;
+    const uint col     = lane % 64;
+    const bool valid   = head < pc.heads;
+    const uint batches = pc.pairs / (32 * pc.heads * pc.tokens);
+    for (uint batch = gl_WorkGroupID.z; batch < batches; batch += gl_NumWorkGroups.z) {
+        for (uint token = gl_WorkGroupID.y; token < pc.tokens; token += gl_NumWorkGroups.y) {
+            barrier();
+            const uint row = pc.x_offset + head * pc.x_stride[1] + token * pc.x_stride[2] + batch * pc.x_stride[3];
+            const float x  = valid ? data_x[row + col] : 0.0;
+            // Use the native Vulkan RMSNorm reduction for a 64-channel row.
+            const float subtotal = subgroupAdd(x * x);
+            if (subgroupElect()) {
+                subgroup_sums[gl_SubgroupID] = subtotal;
+            }
+            barrier();
+            const uint first = (lane / 64) * (64 / gl_SubgroupSize);
+            float sum        = 0.0;
+            [[unroll]] for (uint i = 0; i < 64 / gl_SubgroupSize; ++i) {
+                sum += subgroup_sums[first + i];
+            }
+            const float scale = inversesqrt(sum / 64.0 + pc.eps);
+            if (valid) {
+                precise float value = scale * x;
+                if (col < 2 * pc.rot_half) {
+                    const uint pair     = col % pc.rot_half;
+                    const uint matrix   = pc.pe_offset + pair * pc.pe_stride[2] + token * pc.pe_stride[3];
+                    const float c       = data_pe[matrix];
+                    const float s       = data_pe[matrix + pc.pe_stride[1]];
+                    const uint partner  = col < pc.rot_half ? col + pc.rot_half : pair;
+                    precise float other = scale * data_x[row + partner];
+                    value               = col < pc.rot_half ? value * c - other * s : other * s + value * c;
+                }
+                const uint out_row                    = ((batch * pc.heads + head) * pc.tokens + token) * 64;
+                data_d[pc.dst_offset + out_row + col] = OUTPUT_TYPE(value);
+            }
+        }
+    }
+}
