@@ -79,7 +79,7 @@ fn main() {
     initial = {pixels = tensor::zeros([width * factor, height * factor, 3, 1]), weights = tensor::zeros([width * factor, height * factor])}
     tiles = tensor::to_list(tensor::arange(0, cols * rows))
     sum = fold(tiles, initial, process = upscale_tile, pixels = pixels, geometry = geometry, predict = predictor(dit, {}),
-               vae = vae, rng = make_rng("std_default", seed = 42), sigmas = tensor::vector([timestep, 0.0]), window = hann_window())
+               vae = vae, rng = make_rng("cuda", seed = 42), sigmas = tensor::vector([timestep, 0.0]), window = hann_window())
     cropped = tensor::crop(tensor::div(sum.pixels, sum.weights), axes = [0, 1], start = [0, 0], size = [shape[0] * factor, shape[1] * factor])
     output = image::to_u8(cropped)
     image::save(output_path, output)
