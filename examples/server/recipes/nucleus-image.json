@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "nucleus-image",
   "name": "Nucleus Image (Sparse MoE)",
-  "description": "First sparse MoE image DiT (17B total, ~2B active). Keep resolution at 768x768 or below on 16 GB GPUs.",
+  "description": "Nucleus-Image text-to-image with the Qwen3-VL-8B-Instruct text encoder and the Qwen-Image VAE.",
   "model_url": "https://huggingface.co/NucleusAI/Nucleus-Image",
   "slots": [
     {
@@ -22,13 +22,12 @@
   ],
   "defaults": {
     "sampling_method": "euler",
-    "scheduler": "discrete",
     "cfg_scale": 4.5,
     "steps": 24,
     "width": 768,
     "height": 768
   },
   "features": [
-    "img2img"
+    "flow_shift"
   ]
 }
