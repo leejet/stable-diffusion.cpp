@@ -1642,13 +1642,15 @@ Allowed `output_format` values:
 - `webm`
 - `webp`
 - `avi`
+- `mp4` with FFmpeg
 
 Output format behavior:
 
-- `output_format` defaults to `webm`
+- `output_format` defaults to the first available video format
 - `webp` means animated WebP
 - `avi` means MJPG AVI
-- `webm` requires the server to be built with WebM support; otherwise the request returns `400`
+- `webm` uses built-in WebM support when available and otherwise requires FFmpeg
+- `mp4` uses FFmpeg and returns fragmented H.264/AAC MP4
 
 ### Result Payload
 
@@ -1669,6 +1671,7 @@ Expected MIME types:
 | `webm` | `video/webm` |
 | `webp` | `image/webp` |
 | `avi` | `video/x-msvideo` |
+| `mp4` | `video/mp4` |
 
 ### Optional Field Handling
 
@@ -1837,7 +1840,9 @@ finish first. A terminal job returns its current status.
 The existing job result has `type`, `outputs` and `media`. `outputs` retains
 the flat tensor descriptions. `media` recognizes a root `{data, mime_type}`
 dict or such dicts in the root's named fields. `data` must be DGL `bytes`, and
-the supported MIME types are `image/png`, `video/webm` and `video/x-msvideo`.
+the supported MIME types are `image/png`, `image/jpeg`, `image/webp`,
+`video/webm`, `video/x-msvideo`, `video/mp4`, `audio/wav`, `audio/flac`,
+`audio/mpeg` and `audio/mp4`.
 Bare bytes, U8 tensors and more deeply nested dicts are not inferred as media.
 The name of a root media dict is `result`.
 
@@ -1861,8 +1866,8 @@ remaining budget has no `b64_json`; it instead contains
 `error: {code: "inline_too_large", message: "..."}`. Other media and tensor
 outputs remain available, and any file already written by `media::save`
 remains intact. Encoder failures fail the script through the ordinary DGL
-execution error path. WebM encoding rejects nonempty audio instead of silently
-removing it. Use AVI encoding for a PCM16 soundtrack.
+execution error path. AVI supports PCM16 audio. FFmpeg supports H.264/AAC
+MP4 and VP9/Opus WebM. See [DGL media input and output](../../docs/dgl.md#media-input-and-output).
 
 ## Actual generation parameters
 

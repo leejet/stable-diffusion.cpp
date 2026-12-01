@@ -32,12 +32,13 @@ upscaling use explicit DGL workflows. Their former native CLI options and the
 `--ref-video` accepts a frame directory or a video file. Directories retain
 filename order and 24 fps; files are decoded through DGL `video::load` at
 24 fps. Supported embedded audio is retained unless a matching
-`--ref-video-audio` WAV overrides it. `--control-video` accepts the same inputs;
-files are sampled at the generation `--fps` (default 16), without audio, and
-`--video-frames` limits decoding after resampling. Existing VACE frame padding
-is unchanged. File formats are AVI, static/animated WebP, and this project's
-independent-frame VP8 WebM. VP9 and Opus are unsupported; see
-[DGL media I/O](../../docs/dgl.md) for codec and build requirements.
+`--ref-video-audio` file overrides it. `--control-video` accepts the same inputs.
+Files are sampled at the generation `--fps` (default 16), without audio.
+`--video-frames` limits decoding after resampling. The built-in codecs read
+AVI, static or animated WebP, and independent-frame VP8 WebM. With FFmpeg,
+the CLI can also read H.264 MP4 and VP9/Opus WebM, and write MP4.
+See [DGL media input and output](../../docs/dgl.md#media-input-and-output)
+for codec and build requirements and the `SD_FFMPEG_PATH` override.
 
 Logging defaults to `info`. Use `--log-level <level>` to select `debug`, `verbose`,
 `info`, `warn`, or `error` (from most to least detailed). Each level includes

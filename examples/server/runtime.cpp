@@ -1,5 +1,7 @@
 #include "runtime.h"
 
+#include "common/media_io.h"
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
@@ -127,26 +129,18 @@ std::string normalize_output_format(std::string output_format) {
 }
 
 std::vector<std::string> supported_img_output_formats(bool allow_webp) {
-    std::vector<std::string> formats = {"png", "jpeg"};
-#ifdef SD_USE_WEBP
-    if (allow_webp) {
-        formats.push_back("webp");
-    }
-#else
-    (void)allow_webp;
-#endif
+    auto formats = media_output_formats("image");
+    if (!allow_webp)
+        formats.erase(std::remove(formats.begin(), formats.end(), "webp"), formats.end());
+    if (formats.empty())
+        return {"png", "jpeg"};
     return formats;
 }
 
 std::vector<std::string> supported_vid_output_formats() {
-    std::vector<std::string> formats;
-#ifdef SD_USE_WEBM
-    formats.push_back("webm");
-#endif
-#ifdef SD_USE_WEBP
-    formats.push_back("webp");
-#endif
-    formats.push_back("avi");
+    auto formats = media_output_formats("video");
+    if (formats.empty())
+        return {"avi"};
     return formats;
 }
 
@@ -198,40 +192,11 @@ bool assign_output_options(VidGenJobRequest& request,
     request.output_format      = normalize_output_format(std::move(output_format));
     request.output_compression = std::clamp(output_compression, 0, 100);
 
-    if (request.output_format == "avi") {
+    const auto formats = supported_vid_output_formats();
+    if (std::find(formats.begin(), formats.end(), request.output_format) != formats.end())
         return true;
-    }
-
-    if (request.output_format == "webm") {
-#ifdef SD_USE_WEBM
-        return true;
-#else
-        error_message = valid_vid_output_formats_message();
-        return false;
-#endif
-    }
-
-    if (request.output_format == "webp") {
-#ifdef SD_USE_WEBP
-        return true;
-#else
-        error_message = valid_vid_output_formats_message();
-        return false;
-#endif
-    }
-
     error_message = valid_vid_output_formats_message();
     return false;
-}
-
-std::string video_mime_type(const std::string& output_format) {
-    if (output_format == "webm") {
-        return "video/webm";
-    }
-    if (output_format == "webp") {
-        return "image/webp";
-    }
-    return "video/x-msvideo";
 }
 
 bool runtime_supports_generation_mode(const ServerRuntime& runtime, SDMode mode) {
