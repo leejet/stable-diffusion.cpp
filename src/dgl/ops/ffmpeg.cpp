@@ -2,219 +2,88 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <cctype>
-#include <charconv>
 #include <cstring>
+#include <fstream>
+#include <memory>
 #include <random>
-#include <string_view>
-#include <thread>
 
 #include "core/file_access.h"
 #include "dgl/ops/ffmpeg_process.h"
-#include "httplib.h"
+#include "dgl/run_events.h"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <sddl.h>
+#else
+#include <cerrno>
+#include <sys/stat.h>
+#endif
 
 namespace sd::dgl::ops {
-    class MediaSocket {
-        socket_t socket_;
+    class TemporaryMediaInput {
+        std::filesystem::path directory_;
+        std::filesystem::path path_;
 
     public:
-        explicit MediaSocket(socket_t sock)
-            : socket_(sock) {}
-        MediaSocket(const MediaSocket&)            = delete;
-        MediaSocket& operator=(const MediaSocket&) = delete;
-        ~MediaSocket() {
-            if (socket_ != INVALID_SOCKET)
-                httplib::detail::close_socket(socket_);
-        }
-        socket_t get() const { return socket_; }
-    };
-
-    class SeekableMediaInput {
-        MediaInput& input_;
-        MediaSocket server_;
-        std::atomic<bool> stopping_{false};
-        std::thread listener_;
-        std::string route_;
-        std::string url_;
-
-        static void close_on_exec(socket_t socket) noexcept {
-#ifndef _WIN32
-            if (socket != INVALID_SOCKET)
-                fcntl(socket, F_SETFD, FD_CLOEXEC);
-#endif
-        }
-
-        static socket_t create_socket() {
-#ifdef _WIN32
-            return WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
-#elif defined(__linux__)
-            return ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-#else
-            const auto socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-            close_on_exec(socket);
-            return socket;
-#endif
-        }
-
-        bool send_all(socket_t socket, std::string_view bytes) const {
-#ifdef MSG_NOSIGNAL
-            constexpr int flags = MSG_NOSIGNAL;
-#else
-            constexpr int flags = 0;
-#endif
-            while (!bytes.empty() && !stopping_) {
-                const auto count = httplib::detail::send_socket(socket, bytes.data(), bytes.size(), flags);
-                if (count <= 0)
-                    return false;
-                bytes.remove_prefix(size_t(count));
-            }
-            return bytes.empty();
-        }
-
-        static bool number(std::string_view text, uint64_t& result) {
-            if (text.empty())
-                return false;
-            const auto end    = text.data() + text.size();
-            const auto parsed = std::from_chars(text.data(), end, result);
-            return parsed.ec == std::errc{} && parsed.ptr == end;
-        }
-
-        void serve(socket_t socket) {
-            if (!httplib::detail::set_socket_opt_time(socket, SOL_SOCKET, SO_RCVTIMEO, 2, 0) ||
-                !httplib::detail::set_socket_opt_time(socket, SOL_SOCKET, SO_SNDTIMEO, 2, 0))
-                return;
-#ifdef SO_NOSIGPIPE
-            if (!httplib::detail::set_socket_opt(socket, SOL_SOCKET, SO_NOSIGPIPE, 1))
-                return;
-#endif
-            std::array<char, 8192> request;
-            size_t size = 0;
-            std::string_view headers;
-            while (size < request.size() && !stopping_) {
-                const auto count = httplib::detail::read_socket(socket, request.data() + size, request.size() - size, 0);
-                if (count <= 0)
-                    return;
-                size += size_t(count);
-                const auto text = std::string_view(request.data(), size);
-                const auto end  = text.find("\r\n\r\n");
-                if (end != std::string_view::npos) {
-                    headers = text.substr(0, end + 2);
-                    break;
-                }
-            }
-            const auto newline = headers.find("\r\n");
-            if (newline == std::string_view::npos)
-                return;
-            const auto line   = headers.substr(0, newline);
-            const bool head   = line.substr(0, 5) == "HEAD ";
-            const auto prefix = (head ? "HEAD " : "GET ") + route_ + " HTTP/1.";
-            if (line != prefix + "1" && line != prefix + "0") {
-                send_all(socket, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                return;
-            }
-            headers.remove_prefix(newline + 2);
-            const auto total = input_.size();
-            uint64_t first = 0, end = total;
-            bool partial = false;
-            while (!headers.empty()) {
-                const auto next = headers.find("\r\n");
-                if (next == std::string_view::npos)
-                    return;
-                const auto header = headers.substr(0, next);
-                headers.remove_prefix(next + 2);
-                const auto colon = header.find(':');
-                if (colon != 5 || !std::equal(header.begin(), header.begin() + 5, "range",
-                                              [](unsigned char a, char b) { return std::tolower(a) == b; }))
-                    continue;
-                auto range       = header.substr(colon + 1);
-                const auto start = range.find_first_not_of(" \t");
-                if (start != std::string_view::npos)
-                    range.remove_prefix(start);
-                if (range.substr(0, 6) != "bytes=")
-                    return;
-                range.remove_prefix(6);
-                const auto dash = range.find('-');
-                uint64_t last   = 0;
-                if (partial || dash == std::string_view::npos || !number(range.substr(0, dash), first) || first >= total ||
-                    (dash + 1 < range.size() && (!number(range.substr(dash + 1), last) || last < first))) {
-                    send_all(socket, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" +
-                                         std::to_string(total) + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    return;
-                }
-                if (dash + 1 < range.size() && last < total)
-                    end = last + 1;
-                partial = true;
-            }
-
-            auto response = std::string(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
-            response += "Connection: close\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
-                        std::to_string(end - first) + "\r\n";
-            if (partial)
-                response += "Content-Range: bytes " + std::to_string(first) + "-" + std::to_string(end - 1) + "/" + std::to_string(total) + "\r\n";
-            if (!send_all(socket, response + "\r\n") || head)
-                return;
-            std::array<char, 65536> buffer;
-            while (first < end && !stopping_) {
-                const auto count = size_t(std::min<uint64_t>(end - first, buffer.size()));
-                input_.read(first, buffer.data(), count);
-                if (!send_all(socket, std::string_view(buffer.data(), count)))
-                    return;
-                first += count;
-            }
-        }
-
-        void listen() noexcept {
-            while (!stopping_) {
-                const auto ready = httplib::detail::select_read(server_.get(), 0, 50000);
-                if (ready < 0)
-                    return;
-                if (!ready || stopping_)
-                    continue;
-#ifdef __linux__
-                const MediaSocket client(::accept4(server_.get(), nullptr, nullptr, SOCK_CLOEXEC));
-#else
-                const MediaSocket client(::accept(server_.get(), nullptr, nullptr));
-                close_on_exec(client.get());
-#endif
-                if (client.get() != INVALID_SOCKET) {
-                    try {
-                        serve(client.get());
-                    } catch (const std::exception&) {
-                        // End this request if the input or response could not be read.
-                    }
-                }
-            }
-        }
-
-    public:
-        explicit SeekableMediaInput(MediaInput& input)
-            : input_(input), server_(create_socket()) {
-            if (server_.get() == INVALID_SOCKET)
-                throw std::runtime_error("cannot create a seekable input socket for FFmpeg");
+        TemporaryMediaInput() {
+            const auto parent = std::filesystem::absolute(std::filesystem::temp_directory_path());
             std::random_device random;
-            route_ = "/media";
-            for (int i = 0; i < 8; ++i)
-                route_ += '-' + std::to_string(random());
-            sockaddr_in address{};
-            address.sin_family      = AF_INET;
-            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            if (::bind(server_.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) ||
-                ::listen(server_.get(), 2))
-                throw std::runtime_error("cannot bind a seekable input for FFmpeg");
-            socklen_t length = sizeof(address);
-            if (::getsockname(server_.get(), reinterpret_cast<sockaddr*>(&address), &length))
-                throw std::runtime_error("cannot get the seekable FFmpeg input port");
-            url_      = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + route_;
-            listener_ = std::thread([this] { listen(); });
+#ifdef _WIN32
+            // Restrict access to the owner and inherit that rule on the media file.
+            PSECURITY_DESCRIPTOR descriptor = nullptr;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;OICI;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+                throw std::runtime_error("cannot configure FFmpeg temporary input permissions");
+            const std::unique_ptr<void, decltype(&LocalFree)> security(descriptor, LocalFree);
+            SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+#endif
+            for (int attempt = 0; attempt < 32; ++attempt) {
+                directory_ = parent / (".dgl-ffmpeg-" + std::to_string(random()) + "-" + std::to_string(random()));
+                path_ = directory_ / "input.mov";
+#ifdef _WIN32
+                if (CreateDirectoryW(directory_.c_str(), &attributes))
+                    return;
+                if (GetLastError() != ERROR_ALREADY_EXISTS)
+                    break;
+#else
+                if (mkdir(directory_.c_str(), S_IRWXU) == 0)
+                    return;
+                if (errno != EEXIST)
+                    break;
+#endif
+            }
+            throw std::runtime_error("cannot create a private FFmpeg temporary input directory");
         }
 
-        ~SeekableMediaInput() {
-            stopping_ = true;
-            listener_.join();
+        TemporaryMediaInput(const TemporaryMediaInput&) = delete;
+        TemporaryMediaInput& operator=(const TemporaryMediaInput&) = delete;
+        ~TemporaryMediaInput() {
+            std::error_code ignored;
+            std::filesystem::remove(path_, ignored);
+            std::filesystem::remove(directory_, ignored);
         }
 
-        const std::string& url() const { return url_; }
+        const std::filesystem::path& path() const { return path_; }
+
+        void write(MediaInput& input) const {
+            std::ofstream file(path_, std::ios::binary);
+            if (!file)
+                throw std::runtime_error("cannot open FFmpeg temporary input");
+            std::array<char, 65536> buffer;
+            for (uint64_t offset = 0; offset < input.size();) {
+                check_run_cancelled();
+                const auto count = size_t(std::min<uint64_t>(input.size() - offset, buffer.size()));
+                input.read(offset, buffer.data(), count);
+                if (!file.write(buffer.data(), std::streamsize(count)))
+                    throw std::runtime_error("cannot write FFmpeg temporary input");
+                offset += count;
+            }
+            file.close();
+            if (!file)
+                throw std::runtime_error("cannot finish FFmpeg temporary input");
+        }
     };
 
     static uint64_t box_size(const uint8_t* data, size_t size) {
@@ -261,29 +130,27 @@ namespace sd::dgl::ops {
             return {};
         auto args = ffmpeg_args();
         args.insert(args.end(), {"-format_whitelist", "aac,aiff,avi,flac,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,mp3,mpeg,mpegts,ogg,wav,webp,webp_pipe"});
-        std::unique_ptr<SeekableMediaInput> seekable;
-        std::vector<uint8_t> file_bytes;
-        const std::vector<uint8_t>* bytes = nullptr;
+        const auto run = [&](const std::vector<uint8_t>& data) {
+            args.insert(args.end(), output_args.begin(), output_args.end());
+            check_run_cancelled();
+            return run_ffmpeg(args, data, limit);
+        };
         if (!input.path().empty() && !active_file_access.callback) {
             args.insert(args.end(), {"-protocol_whitelist", "file", "-i", std::filesystem::absolute(input.path())});
-        } else {
-            if (is_mov(input)) {
-                seekable = std::make_unique<SeekableMediaInput>(input);
-                args.insert(args.end(), {"-protocol_whitelist", "http,tcp", "-f", "mov", "-enable_drefs", "0", "-http_proxy", "", "-i", seekable->url()});
-            } else {
-                bytes = input.bytes();
-                if (!bytes) {
-                    if (input.size() > media_decode_limit)
-                        throw std::runtime_error("FFmpeg input exceeds 256 MiB");
-                    file_bytes = input.read(0, size_t(input.size()));
-                    bytes      = &file_bytes;
-                }
-                args.insert(args.end(), {"-protocol_whitelist", "pipe", "-i", "pipe:0"});
-            }
+            return run({});
         }
-        args.insert(args.end(), output_args.begin(), output_args.end());
-        const std::vector<uint8_t> empty;
-        return run_ffmpeg(args, bytes ? *bytes : empty, limit);
+        if (is_mov(input)) {
+            const TemporaryMediaInput temporary;
+            temporary.write(input);
+            args.insert(args.end(), {"-protocol_whitelist", "file", "-f", "mov", "-enable_drefs", "0", "-i", temporary.path()});
+            return run({});
+        }
+        args.insert(args.end(), {"-protocol_whitelist", "pipe", "-i", "pipe:0"});
+        if (const auto* bytes = input.bytes())
+            return run(*bytes);
+        if (input.size() > media_decode_limit)
+            throw std::runtime_error("FFmpeg input exceeds 256 MiB");
+        return run(input.read(0, size_t(input.size())));
     }
 
     AudioReadResult decode_audio(MediaInput& input) {

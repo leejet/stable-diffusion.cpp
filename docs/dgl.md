@@ -1177,12 +1177,13 @@ executable or leave it unset to search `PATH`. An unusable explicit path
 produces a configuration error. If no default executable is available, the
 original unsupported-format error is returned.
 
-FFmpeg exchanges media through pipes. When an MP4 or M4A input in memory
-needs seeking, FFmpeg reads the same bytes by range from a temporary
-loopback HTTP endpoint. Decode intermediates and in-memory output stay off disk.
-MP4 written to memory uses fragmented MP4. When file access permits a direct
-write, `video::save` stages the ordinary MP4 beside its destination and publishes
-it after FFmpeg succeeds.
+FFmpeg reads local files directly when no file access callback is configured.
+Seekable MP4, MOV and M4A inputs supplied as bytes or through a file access
+callback use a file in a private temporary directory. The library removes it
+after the conversion, including on failure or cancellation. Other inputs and
+in-memory output use pipes. MP4 written to memory uses fragmented MP4. When
+file access permits a direct write, `video::save` stages the ordinary MP4 beside
+its destination and publishes it after FFmpeg succeeds.
 With a file access callback, the library checks the final path and writes the
 fragmented output itself.
 
