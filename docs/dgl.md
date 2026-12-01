@@ -1562,6 +1562,13 @@ Each block has a `kind` of `image`, `video`, `audio` or `video_audio`.
 `image` and `video` require a `video` index into `ref_latents`; `audio` requires
 an `audio` index into `ref_audios`; `video_audio` requires both. Indices are
 zero-based nonnegative integers, and list order determines reference order.
+Set a block's optional `frame_index` to anchor it to a zero-based output frame.
+Blocks without this field precede the output timeline. Keep `frame_index`
+below the aligned output frame count; it is not validated. The
+[frame-indexed guide program](dgl/minimax_h3/minimax-h3-reference-guides.dgl)
+combines an image reference with first and last frame guides and an audio guide.
+It slices the audio latent, 5 latents per 3 output frames, to the duration
+left after its anchor frame.
 If `ref_latents` is empty, video indices refer to the condition's `ref_images`.
 The explicit argument overrides the condition field, including an empty list.
 Malformed blocks or out-of-range indices fail when constructing the predictor,
