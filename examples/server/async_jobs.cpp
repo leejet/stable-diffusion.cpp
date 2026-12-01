@@ -511,15 +511,16 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
                                                                              output_fps,
                                                                              job.vid_gen.output_compression,
                                                                              generated_audio,
-                                                                             str_params);
+                                                                             str_params,
+                                                                             &output_media_mime_type);
     free_sd_audio(generated_audio);
     if (video_bytes.empty()) {
-        error_message = "failed to encode generated video container";
+        const auto* detail = sd_dgl_error();
+        error_message      = detail && *detail ? detail : "failed to encode generated video container";
         return false;
     }
 
     output_media_b64       = base64_encode(video_bytes);
-    output_media_mime_type = video_mime_type(job.vid_gen.output_format);
     output_frame_count     = num_results;
     return true;
 }
@@ -557,7 +558,9 @@ static json describe_dgl_media(const sd_dgl_result_t* result) {
             sd_dgl_value_get_bytes(data, &bytes, &size) != SD_STATUS_OK)
             throw std::runtime_error(sd_get_last_error());
         const std::string mime_type(mime_text, mime_size);
-        if (mime_type != "image/png" && mime_type != "video/webm" && mime_type != "video/x-msvideo")
+        if (mime_type != "image/png" && mime_type != "image/jpeg" && mime_type != "image/webp" &&
+            mime_type != "video/webm" && mime_type != "video/x-msvideo" && mime_type != "video/mp4" &&
+            mime_type != "audio/wav" && mime_type != "audio/flac" && mime_type != "audio/mpeg" && mime_type != "audio/mp4")
             return;
         json item = {{"name", name}, {"mime_type", mime_type}};
         if (size > remaining) {

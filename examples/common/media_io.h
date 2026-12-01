@@ -2,6 +2,7 @@
 #define __MEDIA_IO_H__
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,8 @@ enum class EncodedImageFormat {
 };
 
 EncodedImageFormat encoded_image_format_from_path(const std::string& path);
+std::vector<std::string> media_output_formats(const char* kind);
+std::optional<std::string> read_media_metadata(const std::string& path, const std::string& format, bool raw, bool brief, bool structural);
 
 // parameters is the executed DGL source; empty disables generation metadata.
 std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format,
@@ -50,55 +53,13 @@ bool load_sd_image_from_file(SDImage* image,
                              int expected_channel = 3);
 
 uint8_t* load_image_from_memory(const char* image_bytes,
-                                int len,
+                                size_t size,
                                 int& width,
                                 int& height,
                                 int& out_channel,
                                 int expected_width   = 0,
                                 int expected_height  = 0,
                                 int expected_channel = 3);
-
-int create_mjpg_avi_from_sd_images(const char* filename,
-                                   SDImage* images,
-                                   int num_images,
-                                   int fps,
-                                   int quality                   = 90,
-                                   const SDAudio* audio          = nullptr,
-                                   const std::string& parameters = "");
-std::vector<uint8_t> create_mjpg_avi_from_sd_images_to_vector(SDImage* images,
-                                                              int num_images,
-                                                              int fps,
-                                                              int quality                   = 90,
-                                                              const SDAudio* audio          = nullptr,
-                                                              const std::string& parameters = "");
-
-#ifdef SD_USE_WEBP
-int create_animated_webp_from_sd_images(const char* filename,
-                                        SDImage* images,
-                                        int num_images,
-                                        int fps,
-                                        int quality = 90);
-std::vector<uint8_t> create_animated_webp_from_sd_images_to_vector(SDImage* images,
-                                                                   int num_images,
-                                                                   int fps,
-                                                                   int quality = 90);
-#endif
-
-#ifdef SD_USE_WEBM
-int create_webm_from_sd_images(const char* filename,
-                               SDImage* images,
-                               int num_images,
-                               int fps,
-                               int quality                   = 90,
-                               const SDAudio* audio          = nullptr,
-                               const std::string& parameters = "");
-std::vector<uint8_t> create_webm_from_sd_images_to_vector(SDImage* images,
-                                                          int num_images,
-                                                          int fps,
-                                                          int quality                   = 90,
-                                                          const SDAudio* audio          = nullptr,
-                                                          const std::string& parameters = "");
-#endif
 
 int create_video_from_sd_images(const char* filename,
                                 SDImage* images,
@@ -113,7 +74,8 @@ std::vector<uint8_t> create_video_from_sd_images_to_vector(const std::string& ou
                                                            int fps,
                                                            int quality                   = 90,
                                                            const SDAudio* audio          = nullptr,
-                                                           const std::string& parameters = "");
+                                                           const std::string& parameters = "",
+                                                           std::string* mime_type        = nullptr);
 
 bool write_wav_to_file(const std::string& path,
                        const float* interleaved_samples,
@@ -121,16 +83,16 @@ bool write_wav_to_file(const std::string& path,
                        uint32_t channels,
                        uint32_t sample_rate);
 
-bool load_wav_from_file(const std::string& path,
-                        std::vector<float>& interleaved_samples,
-                        uint32_t& sample_rate,
-                        uint32_t& channels);
-
-/** Decodes a WAV buffer (PCM 8/16/24/32 or IEEE float 32/64) into interleaved samples. */
-bool load_wav_from_memory(const uint8_t* data,
-                          size_t size,
+bool load_audio_from_file(const std::string& path,
                           std::vector<float>& interleaved_samples,
                           uint32_t& sample_rate,
                           uint32_t& channels);
+
+/** Decodes audio into interleaved samples. */
+bool load_audio_from_memory(const uint8_t* data,
+                            size_t size,
+                            std::vector<float>& interleaved_samples,
+                            uint32_t& sample_rate,
+                            uint32_t& channels);
 
 #endif  // __MEDIA_IO_H__

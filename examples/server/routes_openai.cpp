@@ -160,7 +160,7 @@ static bool build_openai_edit_request(const httplib::Request& req,
         int resolved_channel = 0;
         uint8_t* raw_pixels  = load_image_from_memory(
             reinterpret_cast<const char*>(bytes.data()),
-            static_cast<int>(bytes.size()),
+            bytes.size(),
             img_w, img_h, resolved_channel,
             0, 0,
             0);
@@ -181,7 +181,7 @@ static bool build_openai_edit_request(const httplib::Request& req,
 
         uint8_t* mask_raw = load_image_from_memory(
             reinterpret_cast<const char*>(mask_bytes.data()),
-            static_cast<int>(mask_bytes.size()),
+            mask_bytes.size(),
             mask_w, mask_h, mask_channel,
             0, 0, 1);
         request.gen_params.mask_image.reset({(uint32_t)mask_w, (uint32_t)mask_h, 1, mask_raw});

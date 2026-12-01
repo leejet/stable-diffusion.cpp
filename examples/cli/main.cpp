@@ -67,7 +67,7 @@ struct SDCliParams {
         options.string_options = {
             {"-o",
              "--output",
-             "path to write result image to. you can use printf-style %d format specifiers for image sequences (default: ./output.png) (eg. output_%03d.png). Single-file video outputs support .avi, .webm, and animated .webp",
+             "path to write result image to. you can use printf-style %d format specifiers for image sequences (default: ./output.png) (eg. output_%03d.png). Single-file video outputs support .avi, .webm, animated .webp, and .mp4 (FFmpeg)",
              0,
              &output_path},
             {"",
@@ -82,7 +82,7 @@ struct SDCliParams {
              &metadata_format},
             {"",
              "--preview-path",
-             "path to write preview image to (default: ./preview.png). For image generation, the filename can have %03d placeholder for sequential numbering. Multi-frame previews support .avi, .webm, and animated .webp",
+             "path to write preview image to (default: ./preview.png). For image generation, the filename can have %03d placeholder for sequential numbering. Multi-frame previews support .avi, .webm, animated .webp, and .mp4 (FFmpeg)",
              0,
              &preview_path},
             {"",
@@ -386,7 +386,7 @@ static fs::path get_video_audio_sidecar_path(const SDCliParams& cli_params) {
             output_format == EncodedImageFormat::PNG ||
             output_format == EncodedImageFormat::WEBP ||
             ext_lower == ".avi" ||
-            ext_lower == ".webm") {
+            ext_lower == ".webm" || ext_lower == ".mp4") {
             base_path.replace_extension();
         }
     }
@@ -429,7 +429,7 @@ bool save_results(const SDCliParams& cli_params,
             output_format == EncodedImageFormat::PNG ||
             output_format == EncodedImageFormat::WEBP ||
             ext_lower == ".avi" ||
-            ext_lower == ".webm") {
+            ext_lower == ".webm" || ext_lower == ".mp4") {
             base_path.replace_extension();
         }
     }
@@ -486,7 +486,7 @@ bool save_results(const SDCliParams& cli_params,
     }
 
     if (cli_params.mode == VID_GEN && num_results > 1) {
-        if (ext_lower != ".avi" && ext_lower != ".webp" && ext_lower != ".webm")
+        if (ext_lower != ".avi" && ext_lower != ".webp" && ext_lower != ".webm" && ext_lower != ".mp4")
             ext = ".avi";
         std::string params = gen_params.embed_image_metadata
                                  ? video_info
@@ -496,7 +496,7 @@ bool save_results(const SDCliParams& cli_params,
         video_path += ext;
         std::string final_ext_lower = ext.u8string();
         std::transform(final_ext_lower.begin(), final_ext_lower.end(), final_ext_lower.begin(), ::tolower);
-        const bool mux_audio = generated_audio != nullptr && (final_ext_lower == ".avi" || final_ext_lower == ".webm");
+        const bool mux_audio = generated_audio != nullptr && (final_ext_lower == ".avi" || final_ext_lower == ".webm" || final_ext_lower == ".mp4");
         if (create_video_from_sd_images(video_path.u8string().c_str(), results.data(), num_results, gen_params.fps.value(), cli_params.compression_quality, mux_audio ? generated_audio : nullptr, params) == 0) {
             LOG_INFO("save result video to '%s'", video_path.u8string().c_str());
             if (generated_audio != nullptr && !mux_audio) {
@@ -550,21 +550,11 @@ int main(int argc, const char* argv[]) {
     }
 
     if (cli_params.mode == METADATA) {
-        uint32_t flags = 0;
-        if (cli_params.metadata_format == "json")
-            flags |= SD_METADATA_READ_JSON;
-        if (cli_params.metadata_raw)
-            flags |= SD_METADATA_READ_RAW;
-        if (cli_params.metadata_brief)
-            flags |= SD_METADATA_READ_BRIEF;
-        if (cli_params.metadata_all)
-            flags |= SD_METADATA_READ_STRUCTURAL;
-        const auto* output = sd_read_metadata(cli_params.image_path.c_str(), flags);
-        if (!output) {
-            LOG_ERROR("%s", sd_get_last_error());
+        const auto output = read_media_metadata(cli_params.image_path, cli_params.metadata_format,
+                                                cli_params.metadata_raw, cli_params.metadata_brief, cli_params.metadata_all);
+        if (!output)
             return 1;
-        }
-        print_utf8(stdout, output);
+        print_utf8(stdout, output->c_str());
         return 0;
     }
 
@@ -674,8 +664,8 @@ int main(int argc, const char* argv[]) {
         std::vector<float> samples;
         uint32_t sample_rate = 0;
         uint32_t channels    = 0;
-        if (!load_wav_from_file(path, samples, sample_rate, channels)) {
-            LOG_ERROR("load WAV audio from '%s' failed", path.c_str());
+        if (!load_audio_from_file(path, samples, sample_rate, channels)) {
+            LOG_ERROR("load audio from '%s' failed", path.c_str());
             return false;
         }
         audio.reset(std::move(samples), sample_rate, channels);

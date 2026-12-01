@@ -119,8 +119,8 @@ bool load_reference_video_inputs(const std::vector<std::string>& paths, const st
         if (external_audio) {
             std::vector<float> samples;
             uint32_t rate = 0, channels = 0;
-            if (!load_wav_from_file(audio_paths[i], samples, rate, channels)) {
-                LOG_ERROR("load WAV audio from '%s' failed", audio_paths[i].c_str());
+            if (!load_audio_from_file(audio_paths[i], samples, rate, channels)) {
+                LOG_ERROR("load audio from '%s' failed", audio_paths[i].c_str());
                 return false;
             }
             const int64_t shape[] = {channels, int64_t(samples.size() / channels)};

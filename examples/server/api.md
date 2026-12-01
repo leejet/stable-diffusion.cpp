@@ -1642,13 +1642,15 @@ Allowed `output_format` values:
 - `webm`
 - `webp`
 - `avi`
+- `mp4` with FFmpeg
 
 Output format behavior:
 
-- `output_format` defaults to `webm`
+- `output_format` defaults to the first available video format
 - `webp` means animated WebP
 - `avi` means MJPG AVI
-- `webm` requires the server to be built with WebM support; otherwise the request returns `400`
+- `webm` uses built-in WebM support when available and otherwise requires FFmpeg
+- `mp4` uses FFmpeg and returns fragmented H.264/AAC MP4
 
 ### Result Payload
 
@@ -1669,6 +1671,7 @@ Expected MIME types:
 | `webm` | `video/webm` |
 | `webp` | `image/webp` |
 | `avi` | `video/x-msvideo` |
+| `mp4` | `video/mp4` |
 
 ### Optional Field Handling
 
@@ -1861,8 +1864,8 @@ remaining budget has no `b64_json`; it instead contains
 `error: {code: "inline_too_large", message: "..."}`. Other media and tensor
 outputs remain available, and any file already written by `media::save`
 remains intact. Encoder failures fail the script through the ordinary DGL
-execution error path. WebM encoding rejects nonempty audio instead of silently
-removing it. Use AVI encoding for a PCM16 soundtrack.
+execution error path. AVI and built-in WebM support PCM16 audio. FFmpeg
+supports H.264/AAC MP4 and VP9/Opus WebM. See [DGL media input and output](../../docs/dgl.md#media-input-and-output).
 
 ## Actual generation parameters
 

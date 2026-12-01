@@ -147,7 +147,6 @@ bool assign_output_options(VidGenJobRequest& request,
                            std::string output_format,
                            int output_compression,
                            std::string& error_message);
-std::string video_mime_type(const std::string& output_format);
 bool runtime_supports_generation_mode(const ServerRuntime& runtime, SDMode mode);
 bool has_current_model(const ServerRuntime& runtime);
 void configure_server_file_access(ServerModels& models, const SDSvrParams& params, const SDContextParams& config);
