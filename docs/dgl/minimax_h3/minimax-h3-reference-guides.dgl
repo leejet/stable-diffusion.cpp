@@ -99,7 +99,7 @@ fn main() {
 
     # The model places 5 audio latents per 3 output frames. Keep the part that fits after the anchor frame.
     guide_audio_full = audio_vae_encode(audio_vae, guide_sound.samples, sample_rate = guide_sound.sample_rate)
-    guide_audio = guide_audio_full[:audio_shape[0] - math::round(guide_audio_frame * 5 / 3)]
+    guide_audio = guide_audio_full[:audio_shape[0] - math::ceil_div(guide_audio_frame * 5, 3)]
 
     reference_original = image::to_f32(reference, channels = 3)
     reference_area = math::min(width * height, tensor::shape(reference_original)[0] * tensor::shape(reference_original)[1])
