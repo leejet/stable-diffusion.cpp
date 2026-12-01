@@ -165,6 +165,18 @@ namespace sd::dgl::ops {
         const int channels = int(shape[0]), width = int(shape[1]), height = int(shape[2]);
         const size_t stride = size_t(width) * channels, frame_size = stride * height;
         const VideoSampling clock{{options.fps_num, options.fps_den}, size_t(shape[3])};
+        const auto timestamp = [&](size_t index) {
+            const auto time   = clock.time_ns(index);
+            const auto millis = time / 1000000 + (time % 1000000 >= 500000);
+            if (millis > std::numeric_limits<int>::max())
+                throw std::runtime_error("animated WebP duration exceeds limit");
+            return int(millis);
+        };
+        const int duration = timestamp(clock.count);
+        // With a sub-millisecond period, each rounded step is at most 1 ms.
+        if (size_t(duration) < clock.count)
+            throw std::runtime_error("animated WebP frame rate cannot be represented with millisecond timestamps");
+
         WebPConfig config{};
         if (!WebPConfigInit(&config))
             throw std::runtime_error("cannot initialize WebP configuration");
@@ -180,16 +192,9 @@ namespace sd::dgl::ops {
         if (!WebPPictureInit(&picture))
             throw std::runtime_error("cannot initialize WebP frame");
         std::unique_ptr<WebPPicture, decltype(&WebPPictureFree)> frame(&picture, WebPPictureFree);
-        picture.use_argb     = 1;
-        picture.width        = width;
-        picture.height       = height;
-        const auto timestamp = [&](size_t index) {
-            const auto time   = clock.time_ns(index);
-            const auto millis = std::max<int64_t>(index, time / 1000000 + (time % 1000000 >= 500000));
-            if (millis > std::numeric_limits<int>::max())
-                throw std::runtime_error("animated WebP duration exceeds limit");
-            return int(millis);
-        };
+        picture.use_argb = 1;
+        picture.width    = width;
+        picture.height   = height;
         for (size_t index = 0; index < clock.count; ++index) {
             check_run_cancelled();
             const auto* data = pixels + index * frame_size;
@@ -202,7 +207,6 @@ namespace sd::dgl::ops {
         }
         WebPData bytes{};
         std::unique_ptr<WebPData, decltype(&WebPDataClear)> output(&bytes, WebPDataClear);
-        const int duration = timestamp(clock.count);
         if (!WebPAnimEncoderAdd(encoder.get(), nullptr, duration, nullptr) ||
             !WebPAnimEncoderAssemble(encoder.get(), &bytes))
             throw std::runtime_error("cannot assemble animated WebP");

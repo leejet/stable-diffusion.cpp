@@ -1292,6 +1292,8 @@ WebM with audio uses FFmpeg and Opus. Select `codec="vp9"` to use the FFmpeg
 encoder for silent WebM as well.
 The FFmpeg MP4 encoder uses H.264/AAC and pads odd dimensions to even values.
 Animated WebP uses the built-in WebP encoder and supports video only.
+Frame boundaries are rounded to the nearest millisecond. Encoding fails if
+this leaves any frame with zero duration.
 
 ### Audio files
 
@@ -1730,9 +1732,10 @@ Keep the context alive until all calls using it return. Free it with
 Pass named bindings to `sd_dgl_run` with one `sd_dgl_input_t` per parameter
 of `fn main(...)`. The input kind determines the parameter's DGL type at
 compile time. Each tensor binding retains its tensor handle. A string binding
-copies a NUL-terminated string. Use string bindings for native path bytes
-when the path cannot be written as a UTF-8 source literal. Byte bindings
-copy the buffers into DGL-owned storage, including embedded zero bytes.
+copies a NUL-terminated string. On Windows, pass file paths as UTF-8. On POSIX
+systems, string bindings can carry native path bytes, including paths that
+cannot be written as UTF-8 source literals. Byte bindings copy the buffers
+into DGL-owned storage, including embedded zero bytes.
 A null byte pointer is valid for an empty buffer. Use `sd_dgl_check` for
 standalone scripts or scripts with tensor parameters.
 
