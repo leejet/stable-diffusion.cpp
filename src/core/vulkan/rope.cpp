@@ -169,8 +169,8 @@ namespace sd_vulkan_rope {
     }
     static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* bytes, void*) {
         const auto* output = nodes[count - 1];
-        // RoPE outputs and owning casts cannot reuse allocator input storage.
-        *bytes = output->data || output->view_src ? ggml_nbytes(output) : 0;
+        // The allocator can reuse input storage for a terminal copy, including an owning cast.
+        *bytes = output->op == GGML_OP_CPY || output->data || output->view_src ? ggml_nbytes(output) : 0;
         return GGML_STATUS_SUCCESS;
     }
     static void destroy(void*, void*) {}
