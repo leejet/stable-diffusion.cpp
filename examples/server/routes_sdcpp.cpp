@@ -468,8 +468,11 @@ bool parse_native_job_request(const json& body, ServerRuntime& runtime, AsyncGen
     return job.model || decode_native_job_control_video(runtime, job, error_message);
 }
 
-bool decode_native_job_control_video(ServerRuntime& runtime, AsyncGenerationJob& job, std::string& error_message) {
-    if (job.kind == AsyncJobKind::VidGen && !job.vid_gen.gen_params.decode_control_video(runtime.sd_ctx)) {
+bool decode_native_job_control_video(ServerRuntime& runtime,
+                                     AsyncGenerationJob& job,
+                                     std::string& error_message,
+                                     const sd_ctx_opt_t* model_options) {
+    if (job.kind == AsyncJobKind::VidGen && !job.vid_gen.gen_params.decode_control_video(runtime.sd_ctx, model_options)) {
         error_message = "invalid control_video";
         return false;
     }
