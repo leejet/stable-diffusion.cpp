@@ -1224,20 +1224,6 @@ std::vector<std::pair<std::string, float>> split_quotation_attention(
     return result;
 }
 
-bool sd_device_memory(size_t index, size_t* free_bytes, size_t* total_bytes) {
-    if (free_bytes == nullptr || total_bytes == nullptr) {
-        return false;
-    }
-    if (ggml_backend_dev_count() == 0) {
-        ggml_backend_load_all();
-    }
-    if (index >= ggml_backend_dev_count()) {
-        return false;
-    }
-    ggml_backend_dev_memory(ggml_backend_dev_get(index), free_bytes, total_bytes);
-    return true;
-}
-
 size_t sd_list_devices(char* buffer, size_t buffer_size) {
     if (ggml_backend_dev_count() == 0) {
         // dynamic-backend builds discover their backend modules at runtime
