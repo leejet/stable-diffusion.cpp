@@ -203,9 +203,9 @@ authorize extra roots, including the target of a linked model directory.
 ./bin/sd-server --model-dir ../models --autodl on --allow-download-dir ../models
 ```
 
-Automatic downloads are available for local same-origin requests and requests
-authenticated with a server API key. The job reports download progress before
-loading models.
+Automatic downloads are available to requests authenticated with a server API
+key and to loopback requests that send a same-origin `Origin` header. The job
+reports download progress before loading models.
 The [download concurrency and proxy settings](../cli/README.md#automatic-dgl-model-downloads)
 also apply to the server.
 

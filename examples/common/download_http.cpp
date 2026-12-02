@@ -293,6 +293,7 @@ namespace sd::download {
 
     enum class RangeStatus { complete,
                              retryable,
+                             ignored,
                              unauthorized,
                              failed };
 
@@ -300,6 +301,24 @@ namespace sd::download {
         RangeStatus status = RangeStatus::complete;
         std::string detail;
     };
+
+    static bool retryable_http_status(int status) {
+        return status == 408 || status == 429 || (status >= 500 && status < 600);
+    }
+
+    static bool retryable_transport_error(httplib::Error error) {
+        switch (error) {
+            case httplib::Error::Connection:
+            case httplib::Error::ConnectionTimeout:
+            case httplib::Error::ProxyConnection:
+            case httplib::Error::Read:
+            case httplib::Error::Write:
+            case httplib::Error::SSLConnection:
+                return true;
+            default:
+                return false;
+        }
+    }
 
     static RangeResult range_failure(int status, bool accepted, httplib::Error error, int64_t received, int64_t length) {
         if (status == 206) {
@@ -313,25 +332,14 @@ namespace sd::download {
         if (status != 0) {
             auto detail = "HTTP " + std::to_string(status);
             if (status == 200)
-                return {RangeStatus::retryable, "HTTP 200 instead of HTTP 206"};
+                return {RangeStatus::ignored, "HTTP 200 instead of HTTP 206"};
             if (status == 401 || status == 403)
                 return {RangeStatus::unauthorized, std::move(detail)};
-            if (status == 408 || status == 412 || status == 416 || status == 429 ||
-                (status >= 500 && status < 600) || is_redirect(status))
+            if (retryable_http_status(status) || status == 412 || status == 416 || is_redirect(status))
                 return {RangeStatus::retryable, std::move(detail)};
             return {RangeStatus::failed, std::move(detail)};
         }
-        switch (error) {
-            case httplib::Error::Connection:
-            case httplib::Error::ConnectionTimeout:
-            case httplib::Error::ProxyConnection:
-            case httplib::Error::Read:
-            case httplib::Error::Write:
-            case httplib::Error::SSLConnection:
-                return {RangeStatus::retryable, httplib::to_string(error)};
-            default:
-                return {RangeStatus::failed, httplib::to_string(error)};
-        }
+        return {retryable_transport_error(error) ? RangeStatus::retryable : RangeStatus::failed, httplib::to_string(error)};
     }
 
     static RangeResult download_ranges(const Url& url, StagedFile& file, DownloadRanges& ranges, int threads, const std::string& etag, uint64_t& transferred, const FileEvents& events) {
@@ -377,7 +385,8 @@ namespace sd::download {
                             if (cancelled())
                                 return false;
                             status   = res.status;
-                            accepted = status == 206 && identity_encoding(res) && res.get_header_value("Content-Range") == expected;
+                            accepted = status == 206 && identity_encoding(res) &&
+                                       ascii_lowercase(res.get_header_value("Content-Range")) == expected;
                             return accepted;
                         },
                         [&](const char* data, size_t length) {
@@ -390,7 +399,7 @@ namespace sd::download {
                             position = offset;
                             ranges.footer.received[index] += int64_t(length);
                             completed += int64_t(length);
-                            transferred += length;
+                            transferred += std::min<uint64_t>(length, std::numeric_limits<uint64_t>::max() - transferred);
                             if (completed - checkpoint_at >= checkpoint_interval) {
                                 ranges.save(file, position);
                                 checkpoint_at = completed;
@@ -474,6 +483,7 @@ namespace sd::download {
         uint64_t transferred      = 0;
         bool retried_checkpoint   = false;
         bool refreshed_url        = false;
+        bool sequential_only      = false;
         const auto report         = [&](int64_t completed, int64_t total) { events.progress(completed, total, transferred); };
         const auto retry_download = [&](std::string_view action, const std::string& detail) {
             if (retries == max_retries || cancelled())
@@ -503,13 +513,14 @@ namespace sd::download {
             std::unique_ptr<StagedFile> file;
             std::optional<DownloadRanges> ranges;
             Digest digest(nullptr, &EVP_MD_CTX_free);
-            int64_t completed     = 0;
-            int64_t total         = 0;
-            int64_t resumed       = 0;
-            int64_t checkpoint_at = 0;
-            bool has_length       = false;
-            bool fetch_ranges     = false;
-            auto last_progress    = std::chrono::steady_clock::now();
+            int64_t completed      = 0;
+            int64_t total          = 0;
+            int64_t resumed        = 0;
+            int64_t checkpoint_at  = 0;
+            bool has_length        = false;
+            bool fetch_ranges      = false;
+            bool advertised_ranges = false;
+            auto last_progress     = std::chrono::steady_clock::now();
 
             const auto response = client.Get(
                 url.target.substr(0, url.target.find('?')), {{"Accept-Encoding", "identity"}},
@@ -527,10 +538,11 @@ namespace sd::download {
                         throw std::runtime_error("download is too large");
                     total                    = int64_t(length_hint);
                     const auto accept_ranges = ascii_lowercase(headers.get_header_value("Accept-Ranges"));
-                    if (has_length && total > 0 &&
+                    advertised_ranges        = accept_ranges == "bytes";
+                    if (!sequential_only && has_length && total > 0 &&
                         total <= std::numeric_limits<int64_t>::max() - static_cast<int64_t>(sizeof(DownloadRanges::Footer)) &&
                         (accept_ranges.empty() || accept_ranges == "bytes")) {
-                        const int range_threads = accept_ranges == "bytes"
+                        const int range_threads = advertised_ranges
                                                       ? static_cast<int>(std::clamp<int64_t>(total / min_range_size, 1, threads))
                                                       : 1;
                         const auto validator    = headers.get_header_value("ETag");
@@ -561,7 +573,7 @@ namespace sd::download {
                         !file->write(data, size) || EVP_DigestUpdate(digest.get(), data, size) != 1)
                         throw std::runtime_error("cannot write or hash downloaded data");
                     completed += int64_t(size);
-                    transferred += size;
+                    transferred += std::min<uint64_t>(size, std::numeric_limits<uint64_t>::max() - transferred);
                     if (ranges) {
                         ranges->footer.received[0] = completed;
                         if (completed - checkpoint_at >= checkpoint_interval) {
@@ -590,8 +602,13 @@ namespace sd::download {
                 events.log("HTTP " + std::to_string(status) + " for " + destination + " -> " + log_url(url));
                 continue;
             }
-            if (!response && status == 0)
-                throw std::runtime_error("HTTPS request to " + url.host + " failed: " + httplib::to_string(response.error()));
+            if (!response && status == 0) {
+                const auto detail = httplib::to_string(response.error());
+                if (retryable_transport_error(response.error()) &&
+                    retry_download("Retrying HTTPS download", detail))
+                    continue;
+                throw std::runtime_error("HTTPS request to " + url.host + " failed: " + detail);
+            }
             if (response)
                 status = response->status;
             if ((status == 401 || status == 403) && can_refresh_url &&
@@ -599,8 +616,12 @@ namespace sd::download {
                 refresh_url();
                 continue;
             }
-            if (status != 200)
-                throw std::runtime_error("HTTP " + std::to_string(status) + " from " + url.host);
+            if (status != 200) {
+                const auto detail = "HTTP " + std::to_string(status);
+                if (retryable_http_status(status) && retry_download("Retrying HTTPS download", detail))
+                    continue;
+                throw std::runtime_error(detail + " from " + url.host);
+            }
             if (fetch_ranges) {
                 if (resumed > 0)
                     events.log("Resuming " + destination + " from " + std::to_string(resumed) + " saved bytes");
@@ -609,13 +630,20 @@ namespace sd::download {
                 report(resumed, total);
                 auto result  = download_ranges(url, *file, *ranges, threads, etag, transferred, events);
                 bool refresh = false;
-                while (result.status == RangeStatus::retryable || result.status == RangeStatus::unauthorized) {
+                bool restart = false;
+                while (result.status == RangeStatus::retryable || result.status == RangeStatus::ignored || result.status == RangeStatus::unauthorized) {
                     refresh = result.status == RangeStatus::unauthorized && can_refresh_url;
-                    if (!retry_download(refresh ? "Refreshing download URL" : "Retrying remaining HTTPS ranges", result.detail)) {
+                    // A single-stream checkpoint can test Range support even when the origin never advertised it.
+                    restart           = result.status == RangeStatus::ignored && !advertised_ranges && ranges->count() == 1;
+                    const auto action = refresh   ? "Refreshing download URL"
+                                        : restart ? "Restarting sequential download"
+                                                  : "Retrying remaining HTTPS ranges";
+                    if (!retry_download(action, result.detail)) {
                         refresh = false;
+                        restart = false;
                         break;
                     }
-                    if (cancelled() || refresh)
+                    if (cancelled() || refresh || restart)
                         break;
                     report(ranges->completed(), total);
                     result = download_ranges(url, *file, *ranges, threads, etag, transferred, events);
@@ -628,6 +656,11 @@ namespace sd::download {
                     refresh_url();
                     continue;
                 }
+                if (restart) {
+                    file->discard_checkpoint();
+                    sequential_only = true;
+                    continue;
+                }
                 if (result.status != RangeStatus::complete)
                     throw std::runtime_error("incomplete HTTPS ranges from " + url.host + " after " +
                                              std::to_string(retries) + " retries: " + result.detail);
@@ -636,8 +669,16 @@ namespace sd::download {
                 if (!hash_download(*file, total, digest.get(), events))
                     return false;
             } else {
-                if (!response || !file || (has_length && completed != total))
-                    throw std::runtime_error("incomplete HTTPS response from " + url.host);
+                if (!response || !file || (has_length && completed != total)) {
+                    std::string detail = "received " + std::to_string(completed) + " bytes";
+                    if (!response)
+                        detail += " (" + httplib::to_string(response.error()) + ")";
+                    if (file && (response || retryable_transport_error(response.error())) &&
+                        retry_download("Retrying HTTPS download", detail))
+                        continue;
+                    throw std::runtime_error("incomplete HTTPS response from " + url.host + " after " +
+                                             std::to_string(retries) + " retries: " + detail);
+                }
                 report(completed, has_length ? total : completed);
                 events.log("Received " + destination + ". Checking SHA-256.");
             }

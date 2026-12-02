@@ -1825,8 +1825,8 @@ Failed jobs report `error.code` and `error.message`. When execution reports
 from the runtime.
 
 Scripts share the component cache and execution settings used for generation.
-With `--autodl on`, local same-origin and API-key-authenticated DGL jobs can
-download missing declared models. The job reports
+With `--autodl on`, API-key-authenticated DGL jobs and loopback jobs with a
+same-origin `Origin` header can download missing declared models. The job reports
 `progress.stage = "downloading"` with aggregate download progress, including
 bytes reused from checkpoints, and a total once the sizes of all pending files
 are known. Its detail shows the file name for a single download or the number

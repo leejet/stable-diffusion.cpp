@@ -232,7 +232,7 @@ namespace sd::download {
                 throw std::runtime_error("unsafe download cache permissions");
 
             temporary = checkpoint;
-            fd        = openat(cache, temporary.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666);
+            fd        = openat(cache, temporary.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
             if (fd < 0)
                 throw file_error("cannot open download checkpoint");
             if (fstat(fd, &status) < 0) {
@@ -264,7 +264,7 @@ namespace sd::download {
         }
         if (fd < 0) {
             temporary = temporary_name();
-            fd        = openat(temporary_dir(), temporary.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+            fd = openat(temporary_dir(), temporary.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
             if (fd < 0)
                 throw file_error("cannot create temporary download file");
             owned = true;
@@ -315,10 +315,18 @@ namespace sd::download {
     void StagedFile::publish() {
         if (std::fflush(file_->stream) != 0)
             throw file_error("cannot flush download");
+        const int fd = fileno(file_->stream);
+        struct stat staged {};
+        if (fstat(fd, &staged) < 0)
+            throw file_error("cannot inspect staged download");
+        // Checkpoints created by older builds may still have shared write permissions.
+        constexpr mode_t shared_write = S_IWGRP | S_IWOTH;
+        if ((staged.st_mode & shared_write) != 0 && fchmod(fd, (staged.st_mode & 0777) & ~shared_write) < 0)
+            throw file_error("cannot restrict download permissions");
         const auto name = file_->target.filename();
         if (linkat(file_->temporary_dir(), file_->temporary.c_str(), file_->parent, name.c_str(), 0) < 0) {
             const auto error = file_error("cannot publish download");
-            struct stat status{};
+            struct stat status {};
             if (errno != EEXIST || fstatat(file_->parent, name.c_str(), &status, AT_SYMLINK_NOFOLLOW) < 0 ||
                 !S_ISREG(status.st_mode))
                 throw error;
