@@ -77,6 +77,7 @@ API and command-line option may change frequently.***
     - [Ming-Image Design](./docs/models/ming_image.md)
     - [PixArt](./docs/models/pixart.md)
     - [Iris-3B](./docs/models/iris.md)
+    - [Nucleus-Image](./docs/models/nucleus_image.md)
   - [Image Edit Models](./docs/guides/edit.md)
     - [FLUX.1-Kontext-dev](./docs/models/kontext.md)
     - [Qwen Image Edit series](./docs/models/qwen_image_edit.md)
