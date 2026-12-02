@@ -1542,10 +1542,14 @@ frames: a raw base64 string or a data URL such as `data:video/webm;base64,...`.
 The server reads the same formats as `video::load`: AVI with RGB or MJPEG
 frames, animated WebP, and WebM whose VP8 frames are all keyframes.
 
-- `control_video` is sampled at `fps` (default 16) and keeps at most
-  `video_frames` frames. It replaces `control_frames`.
+- `control_video` is sampled at `fps` (default 16) and keeps at most the
+  frame count the model generates for `video_frames` (default 6) after its
+  alignment; Wan, for example, aligns 6 to 9. It replaces `control_frames`,
+  which is then not read.
 - A `ref_videos` file is sampled at 24 fps. Its PCM soundtrack is used when
-  `ref_video_audios` has no entry at the same index.
+  `ref_video_audios` has no entry at the same index, and a soundtrack in
+  another format, such as MP3, fails the request. A WAV in `ref_video_audios`
+  at that index is used instead, and the file's soundtrack is not decoded.
 - A file that cannot be decoded fails the request.
 
 If omitted or null:
