@@ -6,6 +6,7 @@ add_executable(${TARGET}
     ../common/media_io.cpp
     main.cpp
     dgl.cpp
+    dgl_args.cpp
     media_input.cpp
 )
 if(APPLE)

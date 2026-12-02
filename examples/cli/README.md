@@ -49,6 +49,21 @@ before execution at debug level (`--log-level debug`).
 
 Run a [DGL program](../../docs/dgl.md) with `sd-cli -M dgl --script program.dgl`.
 DGL mode accepts the same logging options and sends logs to stderr.
+
+Use `--dgl-arg NAME=VALUE` to override a variable declared in the script's
+`var` block for one invocation. Repeat the option for different variables.
+
+```sh
+sd-cli -M dgl --script workflow.dgl --dgl-arg seed=123 --dgl-arg 'prompt=a mountain lake' --dgl-arg 'size=[768,1024]'
+```
+
+Strings use the text passed by the shell, so `--dgl-arg prompt=` sets an empty
+string. Other values use DGL literal syntax and must match the default's type.
+For example, use `7.0` for a floating-point value and `'{width=768, height=1024}'`
+for a dictionary. Lists and dictionaries are replaced in full. Unknown and
+duplicate variable names are errors. `--check` validates the script with the
+same overrides used for execution.
+
 Weight loading displays a progress bar with transfer speed; sampling displays
 its step progress. Context progress callbacks remain active during loading.
 `--run-once on|off` controls model release after last use and defaults to `on`.
