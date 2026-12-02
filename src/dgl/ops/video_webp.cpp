@@ -1,8 +1,10 @@
 #include "dgl/ops/video_webp.h"
 
 #include <cstring>
+#include <fstream>
 #include <limits>
 
+#include "dgl/ops/media_input.h"
 #include "dgl/ops/tensor.h"
 #include "dgl/ops/video_timing.h"
 
@@ -10,14 +12,11 @@
 #include <webp/demux.h>
 
 namespace sd::dgl::ops {
-    VideoReadResult load_webp(VideoSource& source, size_t max_frames, int64_t fps_num, int64_t fps_den) {
-        if (!source.size())
-            throw std::runtime_error("cannot read WebP input");
-        if (source.size() > std::numeric_limits<size_t>::max())
-            throw std::runtime_error("WebP input is too large");
-        std::vector<uint8_t> bytes(size_t(source.size()), 0);
-        if (!source.read(0, bytes.size(), bytes.data()))
-            throw std::runtime_error("truncated WebP input");
+    VideoReadResult decode_webp(MediaInput& input, size_t max_frames, int64_t fps_num, int64_t fps_den) {
+        if (input.size() > media_decode_limit)
+            throw std::runtime_error("WebP input exceeds 256 MiB");
+        const auto file_bytes = input.bytes() ? std::vector<uint8_t>{} : input.read(0, size_t(input.size()));
+        const auto& bytes     = input.bytes() ? *input.bytes() : file_bytes;
         WebPBitstreamFeatures features{};
         if (WebPGetFeatures(bytes.data(), bytes.size(), &features) != VP8_STATUS_OK ||
             features.width < 1 || features.width > 16384 || features.height < 1 || features.height > 16384)
@@ -86,8 +85,8 @@ namespace sd::dgl::ops {
 }
 #else
 namespace sd::dgl::ops {
-    VideoReadResult load_webp(VideoSource&, size_t, int64_t, int64_t) {
-        throw std::runtime_error("WebP video input requires a build with SD_WEBP=ON");
+    VideoReadResult decode_webp(MediaInput&, size_t, int64_t, int64_t) {
+        throw UnsupportedMedia("WebP video input requires a build with SD_WEBP=ON");
     }
 }
 #endif

@@ -1,0 +1,31 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer Projection {
+    float projection[];
+};
+layout(binding = 1) readonly buffer Bias {
+    float bias[];
+};
+layout(binding = 2) writeonly buffer Output {
+    float output_data[];
+};
+
+layout(push_constant) uniform Parameters {
+    uint columns;
+    uint projection_offset, bias_offset, output_offset;
+}
+pc;
+
+void main() {
+    const uint col = gl_GlobalInvocationID.x;
+    if (col >= pc.columns) {
+        return;
+    }
+    const uint row                            = gl_WorkGroupID.y * pc.columns;
+    const uint i                              = pc.projection_offset + 2 * row + col;
+    const uint b                              = pc.bias_offset + col;
+    precise float gate                        = projection[i] + bias[b];
+    precise float up                          = projection[i + pc.columns] + bias[b + pc.columns];
+    output_data[pc.output_offset + row + col] = gate / (1.0 + exp(-gate)) * up;
+}

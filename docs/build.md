@@ -64,19 +64,12 @@ tree for the compatibility layer's private headers.
 ## WebP and WebM Support
 
 WebP and WebM support are enabled by default. The library links `libwebp`,
-`libwebpdemux` and `libwebm` so DGL `video::load` works through the C API as
-well as CLI and server. WebP input supports static images and animation;
-WebM input supports this project's independent VP8 frames and PCM16 audio.
-No libvpx dependency is required. See [DGL media I/O](dgl.md) for frame-rate
-and codec restrictions.
-
-The CLI and server also use `libwebp` for WebP images. CLI WebM output reuses
-`libwebp` to encode each frame as VP8 before muxing with `libwebm`. System WebP
-packages must provide the decoder, demuxer and muxer libraries.
-
-DGL `video::encode` supports silent WebM and AVI with PCM16 audio. Requesting
-WebM audio reports an unsupported-encoder error; use `format="avi"` to include
-an audio track.
+`libwebpdemux`, the WebP muxer and `libwebm`. These codecs are shared by
+DGL, the CLI and the server. The built-in WebM reader handles independent VP8
+frames, including older files with PCM16 audio. The built-in writer produces
+silent VP8 WebM. WebM with audio uses FFmpeg with Opus. AVI supports PCM16 audio.
+See [DGL media input and output](dgl.md#media-input-and-output) for format and
+codec details.
 
 If you do not want WebP/WebM support, you can disable them at configure time:
 
@@ -428,7 +421,8 @@ By default, the stable-diffusion C++ library precompiles the JSON header
 and the project `.hpp` headers in the library source list to speed up
 clean builds. Editing a header used by the PCH rebuilds the PCH and the
 C++ files that use it. To disable it, add `-DSD_BUILD_PCH=OFF` to your
-configure command.
+configure command. SYCL builds skip the PCH because oneAPI 2025.x cannot
+bundle it with `-fsycl`.
 
 To compare uncached clean builds, pass `-DGGML_CCACHE=OFF`,
 `-DCMAKE_C_COMPILER_LAUNCHER=`, and `-DCMAKE_CXX_COMPILER_LAUNCHER=` in both

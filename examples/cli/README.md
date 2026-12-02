@@ -32,12 +32,13 @@ upscaling use explicit DGL workflows. Their former native CLI options and the
 `--ref-video` accepts a frame directory or a video file. Directories retain
 filename order and 24 fps; files are decoded through DGL `video::load` at
 24 fps. Supported embedded audio is retained unless a matching
-`--ref-video-audio` WAV overrides it. `--control-video` accepts the same inputs;
-files are sampled at the generation `--fps` (default 16), without audio, and
-`--video-frames` limits decoding after resampling. Existing VACE frame padding
-is unchanged. File formats are AVI, static/animated WebP, and this project's
-independent-frame VP8 WebM. VP9 and Opus are unsupported; see
-[DGL media I/O](../../docs/dgl.md) for codec and build requirements.
+`--ref-video-audio` file overrides it. `--control-video` accepts the same inputs.
+Files are sampled at the generation `--fps` (default 16), without audio.
+`--video-frames` limits decoding after resampling. The built-in codecs read
+AVI, static or animated WebP, and independent-frame VP8 WebM. With FFmpeg,
+the CLI can also read H.264 MP4 and VP9/Opus WebM, and write MP4.
+See [DGL media input and output](../../docs/dgl.md#media-input-and-output)
+for codec and build requirements and the `SD_FFMPEG_PATH` override.
 
 Logging defaults to `info`. Use `--log-level <level>` to select `debug`, `verbose`,
 `info`, `warn`, or `error` (from most to least detailed). Each level includes
@@ -48,6 +49,21 @@ before execution at debug level (`--log-level debug`).
 
 Run a [DGL program](../../docs/dgl.md) with `sd-cli -M dgl --script program.dgl`.
 DGL mode accepts the same logging options and sends logs to stderr.
+
+Use `--dgl-arg NAME=VALUE` to override a variable declared in the script's
+`var` block for one invocation. Repeat the option for different variables.
+
+```sh
+sd-cli -M dgl --script workflow.dgl --dgl-arg seed=123 --dgl-arg 'prompt=a mountain lake' --dgl-arg 'size=[768,1024]'
+```
+
+Strings use the text passed by the shell, so `--dgl-arg prompt=` sets an empty
+string. Other values use DGL literal syntax and must match the default's type.
+For example, use `7.0` for a floating-point value and `'{width=768, height=1024}'`
+for a dictionary. Lists and dictionaries are replaced in full. Unknown and
+duplicate variable names are errors. `--check` validates the script with the
+same overrides used for execution.
+
 Weight loading displays a progress bar with transfer speed; sampling displays
 its step progress. Context progress callbacks remain active during loading.
 `--run-once on|off` controls model release after last use and defaults to `on`.

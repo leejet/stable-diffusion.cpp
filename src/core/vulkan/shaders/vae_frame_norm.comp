@@ -1,0 +1,74 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : enable
+
+#define BLOCK_SIZE 512
+layout(local_size_x = BLOCK_SIZE) in;
+layout(binding = 0) readonly buffer Input {
+    float src[];
+};
+layout(binding = 1) readonly buffer Weight {
+    float weight[];
+};
+layout(binding = 2) readonly buffer Bias {
+    float bias[];
+};
+layout(binding = 3) writeonly buffer Output {
+    float dst[];
+};
+layout(push_constant) uniform Parameters {
+    uint spatial, frames, groups, group_channels;
+    float eps;
+    uint input_offset, weight_offset, bias_offset, output_offset;
+}
+p;
+
+shared float partials[BLOCK_SIZE];
+
+float block_sum(float value) {
+    const uint tid = gl_LocalInvocationID.x;
+    partials[tid]  = value;
+    barrier();
+    [[unroll]] for (uint step = BLOCK_SIZE / 2; step > 0; step >>= 1) {
+        if (tid < step)
+            partials[tid] += partials[tid + step];
+        barrier();
+    }
+    const float total = partials[0];
+    barrier();
+    return total;
+}
+
+void main() {
+    const uint tid           = gl_LocalInvocationID.x;
+    const uint first_channel = (gl_WorkGroupID.x % p.groups) * p.group_channels;
+    const uint plane_stride  = p.frames * p.spatial;
+    const uint base          = ((gl_WorkGroupID.x / p.groups) * p.groups * p.group_channels + first_channel) * plane_stride + gl_WorkGroupID.y * p.spatial;
+    const uint group_size    = p.spatial * p.group_channels;
+
+    // Traverse each frame's group in the native GroupNorm reduction order.
+    float sum = 0.0;
+    for (uint channel = 0; channel < p.group_channels; ++channel)
+        for (uint pixel = tid; pixel < p.spatial; pixel += BLOCK_SIZE)
+            sum += src[p.input_offset + base + channel * plane_stride + pixel];
+    const float mean = block_sum(sum) / group_size;
+
+    float squares = 0.0;
+    for (uint channel = 0; channel < p.group_channels; ++channel) {
+        for (uint pixel = tid; pixel < p.spatial; pixel += BLOCK_SIZE) {
+            const float centered = src[p.input_offset + base + channel * plane_stride + pixel] - mean;
+            // Match the native GroupNorm's contracted variance accumulation.
+            squares = fma(centered, centered, squares);
+        }
+    }
+    const float scale = inversesqrt(block_sum(squares) / group_size + p.eps);
+    for (uint channel = 0; channel < p.group_channels; ++channel) {
+        const float gain   = weight[p.weight_offset + first_channel + channel];
+        const float offset = bias[p.bias_offset + first_channel + channel];
+        for (uint pixel = tid; pixel < p.spatial; pixel += BLOCK_SIZE) {
+            const uint index             = base + channel * plane_stride + pixel;
+            const float normalized       = (src[p.input_offset + index] - mean) * scale;
+            precise float value          = normalized * gain + offset;
+            dst[p.output_offset + index] = value / (1.0 + exp(-value));
+        }
+    }
+}
