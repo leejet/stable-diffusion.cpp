@@ -2218,15 +2218,16 @@ bool SDGenerationParams::from_json_str(
         !load_image("ip_adapter_image", 3, ip_adapter_image)) {
         return false;
     }
+    const bool has_control_video = j.contains("control_video") && !j.at("control_video").is_null();
     if (!parse_image_array_json_field(j, "ref_images", 0, ref_images) ||
-        !parse_image_array_json_field(j, "control_frames", 3, control_frames) ||
+        (!has_control_video && !parse_image_array_json_field(j, "control_frames", 3, control_frames)) ||
         !parse_audio_array_json_field(j, "ref_audios", ref_audios) ||
         !parse_audio_array_json_field(j, "ref_video_audios", ref_video_audios) ||
         !parse_video_array_json_field(j, "ref_videos", ref_video_audios.size(), ref_videos, ref_video_file_audios)) {
         LOG_ERROR("invalid input image/audio/video array");
         return false;
     }
-    if (j.contains("control_video") && !j.at("control_video").is_null()) {
+    if (has_control_video) {
         if (!j.at("control_video").is_string() || j.at("control_video").get_ref<const std::string&>().empty()) {
             LOG_ERROR("invalid control_video");
             return false;
