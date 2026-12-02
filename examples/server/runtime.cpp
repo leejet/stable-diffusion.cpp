@@ -309,6 +309,7 @@ ArgOptions SDSvrParams::get_options() {
              return 1;
          }},
     };
+    download.add_options(options);
     add_log_options(options, log_level);
     return options;
 }

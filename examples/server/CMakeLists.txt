@@ -64,6 +64,7 @@ endif()
 
 add_executable(${TARGET}
     ../common/common.cpp
+    ../common/dgl_model_sources.cpp
     ../common/log.cpp
     ../common/media_io.cpp
     main.cpp
@@ -106,6 +107,7 @@ target_include_directories(${TARGET} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 install(TARGETS ${TARGET} RUNTIME)
 target_link_libraries(${TARGET} PRIVATE stable-diffusion ${CMAKE_THREAD_LIBS_INIT})
+sd_add_download(${TARGET})
 
 # due to httplib; it contains a pragma for MSVC, but other things need explicit flags
 if(WIN32 AND NOT MSVC)

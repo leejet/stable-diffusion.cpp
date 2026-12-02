@@ -49,12 +49,12 @@ struct SDCliParams {
     std::string preview_method = "none";
     int preview_interval       = 1;
     std::string preview_path;
-    int preview_fps            = 16;
-    bool preview_noisy         = false;
-    bool color                 = false;
-    bool metadata_raw          = false;
-    bool metadata_brief        = false;
-    bool metadata_all          = false;
+    int preview_fps     = 16;
+    bool preview_noisy  = false;
+    bool color          = false;
+    bool metadata_raw   = false;
+    bool metadata_brief = false;
+    bool metadata_all   = false;
 
     std::string imatrix_out;
     std::vector<std::string> imatrix_in;

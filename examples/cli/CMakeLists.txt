@@ -2,6 +2,7 @@ set(TARGET sd-cli)
 
 add_executable(${TARGET}
     ../common/common.cpp
+    ../common/dgl_model_sources.cpp
     ../common/log.cpp
     ../common/media_io.cpp
     main.cpp
@@ -17,6 +18,7 @@ target_include_directories(${TARGET} PRIVATE
 )
 install(TARGETS ${TARGET} RUNTIME)
 target_link_libraries(${TARGET} PRIVATE stable-diffusion zip ${CMAKE_THREAD_LIBS_INIT})
+sd_add_download(${TARGET})
 target_compile_features(${TARGET} PUBLIC c_std_11 cxx_std_17)
 
 set(SD_DGL_BUILTIN_CATALOG "${PROJECT_SOURCE_DIR}/docs/dgl-builtins.md")

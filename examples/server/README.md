@@ -186,6 +186,29 @@ Relative paths still resolve from the server's working directory. Absolute
 paths under the configured output directory also work. Writes outside that
 directory are denied.
 
+### DGL model downloads
+
+Start the server with `--autodl on` to fetch missing files declared by
+[`# model-source:`](../../docs/dgl.md#model-sources)
+when a DGL job runs. The default is `off`. Both the configured model roots
+and the download write policy must allow the target. The working directory
+is writable by default for downloads. Repeat `--allow-download-dir` to
+authorize extra roots, including the target of a linked model directory.
+
+```powershell
+.\bin\Release\sd-server.exe --model-dir ..\models --autodl on --allow-download-dir ..\models
+```
+
+```sh
+./bin/sd-server --model-dir ../models --autodl on --allow-download-dir ../models
+```
+
+Automatic downloads are available for local same-origin requests and requests
+authenticated with a server API key. The job reports download progress before
+loading models.
+The [download concurrency and proxy settings](../cli/README.md#automatic-dgl-model-downloads)
+also apply to the server.
+
 ## Model management
 
 ### Model directories

@@ -3,7 +3,7 @@ ARG UBUNTU_VERSION=24.04
 FROM ubuntu:$UBUNTU_VERSION AS build
 
 # sd-server embeds the web UI at build time, so the build image needs Node/pnpm.
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential git cmake ca-certificates curl gnupg && \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git cmake libssl-dev ca-certificates curl gnupg && \
     mkdir -p /etc/apt/keyrings && \
     curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o /tmp/nodesource-repo.gpg.key && \
     gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg /tmp/nodesource-repo.gpg.key && \
@@ -20,6 +20,7 @@ WORKDIR /sd.cpp
 COPY . .
 
 RUN cmake . -B ./build \
+    -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE \
     -DSD_BUILD_SHARED_LIBS=ON \
     -DGGML_NATIVE=OFF \
     -DSD_BUILD_SHARED_GGML_LIB=ON \
@@ -32,9 +33,10 @@ RUN cmake --build ./build --config Release --parallel
 FROM ubuntu:$UBUNTU_VERSION AS runtime
 
 RUN apt-get update && \
-    apt-get install --yes --no-install-recommends libgomp1 && \
+    apt-get install --yes --no-install-recommends ca-certificates libgomp1 && \
     apt-get clean
 
+COPY --from=build /usr/share/doc/libssl-dev/copyright /usr/share/licenses/sd.cpp/openssl.txt
 COPY --from=build /sd.cpp/build/bin /sd.cpp/bin
 RUN printf '#!/bin/sh\nexec /sd.cpp/bin/sd-cli "$@"\n' > /sd-cli && \
     printf '#!/bin/sh\nexec /sd.cpp/bin/sd-server "$@"\n' > /sd-server && \

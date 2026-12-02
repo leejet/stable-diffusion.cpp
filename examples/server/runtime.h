@@ -9,6 +9,7 @@
 
 #include <json.hpp>
 #include "common/common.h"
+#include "common/dgl_model_sources.h"
 #include "common/resource_owners.hpp"
 #include "stable-diffusion.h"
 
@@ -29,6 +30,7 @@ struct SDSvrParams {
     std::string dgl_dir = "dgl";
     bool media_view = true;
     std::vector<std::string> model_dirs;
+    DGLModelSourceOptions download;
     std::string output_dir;
     std::vector<std::string> api_keys;
     std::string api_key_file;

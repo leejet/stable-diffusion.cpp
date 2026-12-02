@@ -94,7 +94,7 @@ fn main() {
   functions return `void`; using them in assignments, arguments, containers
   or returned expressions is a compile-time error.
 - Strings use JSON escaping. Comments start with `#` or `//`, on their own line
-  or after code. Only `# version: ...` is reserved for the file's version header.
+  or after code. Use `# version: ...` to declare the script version.
   Semicolons are optional. Lists use `[a, b]`. A dictionary (`dict`) groups
   named values using `{name = value, ...}`. Access a field with `dict_value.name`.
   A prompt condition contains the fields supplied by its encoder. Reading an
@@ -235,6 +235,18 @@ depends on a new capability or fix. Each complete C API entry template declares
 its own minimum, which also covers the helpers it includes. The rendered header
 is part of the source retained in `generation_info` and embedded in generation
 metadata when enabled.
+
+### Model sources
+
+A `# model-source:` comment in the script header records a model file's local
+`path` and download `url`. Use one comment per file. Write both values as
+double-quoted strings with DGL escapes and separate fields with commas. The
+optional `sha256` field is an unquoted 64-digit hexadecimal SHA-256 digest.
+
+Declarations with a digest can be used for automatic downloads. See the
+[SD 1.5 example](dgl/sd/sd1-5-txt2img.dgl),
+[CLI usage](../examples/cli/README.md#automatic-dgl-model-downloads), and
+[server setup](../examples/server/README.md#dgl-model-downloads).
 
 ### Built-in functions
 

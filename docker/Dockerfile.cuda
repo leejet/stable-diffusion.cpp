@@ -6,7 +6,7 @@ ARG UBUNTU_VERSION=24.04
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS build
 
 # sd-server embeds the web UI at build time, so the build image needs Node/pnpm.
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential git ccache cmake ca-certificates curl gnupg && \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git ccache cmake libssl-dev ca-certificates curl gnupg && \
     mkdir -p /etc/apt/keyrings && \
     curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o /tmp/nodesource-repo.gpg.key && \
     gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg /tmp/nodesource-repo.gpg.key && \
@@ -52,7 +52,7 @@ RUN set -- \
     if [ -n "${GGML_CUDA_FA_ALL_QUANTS}" ]; then \
         set -- "$@" "-DGGML_CUDA_FA_ALL_QUANTS=${GGML_CUDA_FA_ALL_QUANTS}"; \
     fi; \
-    cmake . -B ./build "$@"
+    cmake . -B ./build -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE "$@"
 RUN --mount=type=cache,target=/root/.cache/ccache \
     ccache --zero-stats && \
     cmake --build ./build --config Release -j$(nproc) && \
@@ -62,9 +62,10 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
 
 RUN apt-get update && \
-    apt-get install --yes --no-install-recommends libgomp1 && \
+    apt-get install --yes --no-install-recommends ca-certificates libgomp1 && \
     apt-get clean
 
+COPY --from=build /usr/share/doc/libssl-dev/copyright /usr/share/licenses/sd.cpp/openssl.txt
 COPY --from=build /sd.cpp/build/bin /sd.cpp/bin
 COPY --from=build /sd.cpp/thirdparty/cutlass/LICENSE.txt /sd.cpp/bin/cutlass.txt
 RUN printf '#!/bin/sh\nexec /sd.cpp/bin/sd-cli "$@"\n' > /sd-cli && \
