@@ -315,7 +315,7 @@ struct SDGenerationParams {
     bool from_json_str(const std::string& json_str,
                        const std::function<std::string(const std::string&)>& lora_path_resolver = {});
     bool parse_prompt_images_json(const std::string& json_str);
-    bool decode_control_video(const sd_ctx_t* ctx);
+    bool decode_control_video(sd_ctx_t* ctx, const sd_ctx_opt_t* model_options = nullptr);
     bool initialize_cache_params();
     bool extract_and_remove_lora(const std::string& lora_model_dir);
     bool width_and_height_are_set() const;

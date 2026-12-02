@@ -2017,11 +2017,11 @@ static bool resolve_model_file_from_dir(const std::string& model_name,
 }
 
 // The model aligns the frame count (Wan turns 6 into 9), so decode up to the count it generates.
-bool SDGenerationParams::decode_control_video(const sd_ctx_t* ctx) {
+bool SDGenerationParams::decode_control_video(sd_ctx_t* ctx, const sd_ctx_opt_t* model_options) {
     if (control_video.empty()) {
         return true;
     }
-    const int frames = sd_ctx_get_video_frame_count(ctx, video_frames.value_or(6));
+    const int frames = sd_ctx_get_video_frame_count(ctx, model_options, video_frames.value_or(6));
     if (frames <= 0 || !decode_base64_video(control_video, fps.value_or(16), size_t(frames), control_frames, nullptr)) {
         LOG_ERROR("invalid control_video");
         return false;

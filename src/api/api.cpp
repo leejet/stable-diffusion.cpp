@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 #include "core/ggml_extend.h"
 #include "core/option_types.h"
@@ -200,11 +201,29 @@ const char* sd_get_model_version_name(const sd_ctx_t* context) {
     return definition ? definition->name : "Unknown";
 }
 
-int sd_ctx_get_video_frame_count(const sd_ctx_t* context, int frames) {
+int sd_ctx_get_video_frame_count(sd_ctx_t* context, const sd_ctx_opt_t* model_options, int frames) {
     if (frames <= 0)
         return 0;
-    const auto* definition = context_definition(context);
-    return definition ? sd::vae::aligned_frames(definition->version, frames) : 0;
+    const ModelDefinition* definition = nullptr;
+    if (!model_options) {
+        definition = context_definition(context);
+    } else {
+        sd::api::call([&] {
+            if (!context || !context->engine)
+                return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "context is required");
+            auto& engine = *context->engine;
+            sd::api::GenerationModel candidate(sd::api::copy_options(model_options), sd::api::Context);
+            sd::FileAccessScope access(engine.file_access);
+            definition = &candidate.definition(engine);
+            sd::api::clear_error();
+            return SD_STATUS_OK;
+        },
+                      SD_STATUS_LOAD_FAILED);
+    }
+    if (!definition)
+        return 0;
+    const int64_t aligned = sd::vae::aligned_frame_count(definition->version, frames);
+    return aligned <= std::numeric_limits<int>::max() ? int(aligned) : 0;
 }
 
 sd_status_t sd_ctx_set_file_access_callback(sd_ctx_t* context, sd_dgl_file_access_cb_t callback, void* data) {

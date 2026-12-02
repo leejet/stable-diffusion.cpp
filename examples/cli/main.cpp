@@ -789,7 +789,7 @@ int main(int argc, const char* argv[]) {
             VideoInput control_video_input;
             if (!gen_params.control_video_path.empty()) {
                 // The model aligns the frame count (Wan turns 6 into 9), so read up to the count it generates.
-                const int frames = sd_ctx_get_video_frame_count(sd_ctx.get(), gen_params.video_frames.value_or(6));
+                const int frames = sd_ctx_get_video_frame_count(sd_ctx.get(), nullptr, gen_params.video_frames.value_or(6));
                 if (frames <= 0) {
                     LOG_ERROR("invalid video frame count");
                     return 1;

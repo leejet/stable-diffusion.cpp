@@ -94,9 +94,11 @@ exposes frames through the same image accessors, optional audio through
 `sd_result_get_audio()`, and effective frame rate through `sd_result_get_fps()`.
 `sd_result_get_kind()` distinguishes image batches from videos. Video generation
 metadata is sequence-wide and is returned for every valid frame index.
-`sd_ctx_get_video_frame_count(ctx, frames)` returns the frame count the loaded
-model produces for a request of `frames`; Wan, for example, aligns 6 to 9. Use it
-to size `control_frames` or the `max_frames` of `sd_video_decode()`.
+`sd_ctx_get_video_frame_count(ctx, model_options, frames)` returns the frame count
+a request of `frames` produces; Wan, for example, aligns 6 to 9. With `model_options`
+NULL it uses the context's model, otherwise it inspects those model options without
+changing the context. It returns 0 on error or when the count does not fit in an
+`int`. Use it to size `control_frames` or the `max_frames` of `sd_video_decode()`.
 
 All option names are aliases of the same opaque `sd_opt_t` type and share
 all `sd_opt_set_*()`, `sd_opt_unset()` and `sd_opt_free()` functions. The constructor
