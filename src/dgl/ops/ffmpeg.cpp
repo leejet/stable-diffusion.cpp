@@ -15,8 +15,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <sddl.h>
 #include <windows.h>
+
+// sddl.h needs the Windows types and macros declared above.
+#include <sddl.h>
 #else
 #include <sys/stat.h>
 #include <cerrno>
