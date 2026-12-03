@@ -396,6 +396,15 @@ namespace sd::dgl::models {
         return configure_backends() && model_.model_weights->set_loader(std::move(loader)) && rebuild();
     }
 
+    void ModelRuntime::warn_unused_sources(const std::vector<std::string>& paths) const {
+        const auto used = model_.model_weights->loader().source_paths(model_.model_weights->tensor_names());
+        for (const auto& path : paths) {
+            if (!path.empty() && !used.count(path))
+                LOG_WARN("%s: no weights are used from '%s'; check that the file matches its option",
+                         model_component_name(component), path.c_str());
+        }
+    }
+
     bool ModelRuntime::set_params_placement(const std::string& name) {
         std::string error;
         if (!backend_manager.init(backend_spec_.c_str(), name.c_str(), split_mode_.c_str(), &error))

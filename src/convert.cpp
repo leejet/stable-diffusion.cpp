@@ -595,8 +595,8 @@ bool convert_with_components(const char* model_path,
     bool loaded_any = false;
 
     if (!init_convert_path(model_loader, model_path, "", loaded_any) ||
-        !init_convert_path(model_loader, clip_l_path, "text_encoders.clip_l.transformer.", loaded_any) ||
-        !init_convert_path(model_loader, clip_g_path, "text_encoders.clip_g.transformer.", loaded_any) ||
+        !init_convert_path(model_loader, clip_l_path, "clip_l.", loaded_any) ||
+        !init_convert_path(model_loader, clip_g_path, "clip_g.", loaded_any) ||
         !init_convert_path(model_loader, t5xxl_path, "text_encoders.t5xxl.transformer.", loaded_any) ||
         !init_convert_path(model_loader, diffusion_model_path, "model.diffusion_model.", loaded_any) ||
         !init_convert_path(model_loader, vae_path, "vae.", loaded_any)) {

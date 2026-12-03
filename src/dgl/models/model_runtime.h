@@ -4,6 +4,7 @@
 #include <functional>
 #include <optional>
 #include <set>
+#include <vector>
 
 #include "core/ggml_extend_backend.h"
 #include "dgl/models/model_base.h"
@@ -55,6 +56,8 @@ namespace sd::dgl::models {
         bool refresh_weights();
         bool attach_loras();
         bool set_params_placement(const std::string& name);
+        // Warns about each weight file in paths that supplies none of the registered tensors.
+        void warn_unused_sources(const std::vector<std::string>& paths) const;
 
         sd::model_builders::Context model_build_context();
         bool flash_attention_for();

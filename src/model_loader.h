@@ -121,6 +121,8 @@ public:
     bool refresh_files(bool include_isolated = true);
     bool files_changed(bool& changed, bool include_isolated = true) const;
     bool validate_sources(const std::set<std::string>* tensor_names = nullptr) const;
+    // Paths of the files that supply at least one of the named tensors.
+    std::set<std::string> source_paths(const std::set<std::string>& tensor_names) const;
     uint64_t revision() const { return revision_; }
     FileVersions file_versions(const std::vector<std::string>& prefixes = {}) const;
     bool init_from_file(const std::string& file_path, const std::string& prefix = "");

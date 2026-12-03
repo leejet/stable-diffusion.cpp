@@ -28,10 +28,15 @@ namespace sd::dgl::models {
             {params.clip_l_path, "clip_l."},
             {params.clip_g_path, "clip_g."},
         };
-        return runtime_.init(std::move(params.model),
-                             [&sources](ModelLoader& loader, const ModelLoadParams& model, SDVersion& family, FamilyProbeCache& family_probes) {
-                                 return init_component_loader(loader, model, ModelComponent::Conditioner, family, sources, &family_probes);
-                             });
+        if (!runtime_.init(std::move(params.model),
+                           [&sources](ModelLoader& loader, const ModelLoadParams& model, SDVersion& family, FamilyProbeCache& family_probes) {
+                               return init_component_loader(loader, model, ModelComponent::Conditioner, family, sources, &family_probes);
+                           }))
+            return false;
+        // projection_path probes the main model file and may legitimately supply nothing.
+        runtime_.warn_unused_sources({params.connectors_path, params.vision_path, params.t5_path,
+                                      params.clip_l_path, params.clip_g_path});
+        return true;
     }
 
     bool TextEncoder::build_runners() {

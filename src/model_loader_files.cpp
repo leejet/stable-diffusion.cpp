@@ -384,6 +384,21 @@ bool ModelLoader::validate_sources(const std::set<std::string>* tensor_names) co
     return true;
 }
 
+std::set<std::string> ModelLoader::source_paths(const std::set<std::string>& tensor_names) const {
+    std::set<FileId> ids;
+    for (const auto& name : tensor_names) {
+        auto it = tensor_storage_map.find(name);
+        if (it != tensor_storage_map.end())
+            ids.insert(it->second.file_id);
+    }
+    std::set<std::string> paths;
+    for (const auto& file : files_) {
+        if (ids.count(file.id))
+            paths.insert(file.path);
+    }
+    return paths;
+}
+
 ModelLoader::FileVersions ModelLoader::file_versions(const std::vector<std::string>& prefixes) const {
     FileVersions versions;
     for (const auto& entry : tensor_storage_map) {
