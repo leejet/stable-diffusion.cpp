@@ -379,6 +379,11 @@ void step_callback(int step, int frame_count, const sd_tensor_t* const* tensors,
     }
 }
 
+void dgl_step_callback(const sd_preview_info_t* info, int step, int frame_count, const sd_tensor_t* const* frames, bool is_noisy, void* data) {
+    (void)info;
+    step_callback(step, frame_count, frames, is_noisy, data);
+}
+
 static fs::path get_video_audio_sidecar_path(const SDCliParams& cli_params) {
     fs::path out_path     = fs::u8path(cli_params.output_path);
     fs::path base_path    = out_path;
@@ -551,7 +556,15 @@ int main(int argc, const char* argv[]) {
     parse_args(argc, argv, cli_params, ctx_params, gen_params);
 
     if (cli_params.mode == DGL) {
-        return cli_params.dgl.run(ctx_params, gen_params.embed_image_metadata);
+        if (cli_params.preview_method != previews_str[0])
+            LOG_WARN("--preview is ignored in DGL mode; the preview() observer in the script selects the preview method");
+        DGLPreviewOptions preview;
+        preview.callback = dgl_step_callback;
+        preview.interval = cli_params.preview_interval;
+        preview.denoised = !cli_params.preview_noisy;
+        preview.noisy    = cli_params.preview_noisy;
+        preview.data     = &cli_params;
+        return cli_params.dgl.run(ctx_params, gen_params.embed_image_metadata, preview);
     }
 
     if (cli_params.mode == METADATA) {
