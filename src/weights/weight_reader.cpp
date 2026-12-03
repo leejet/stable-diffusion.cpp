@@ -35,7 +35,8 @@ namespace sd::weights {
             for (auto& entry : batch) {
                 auto* first = entry.second.front();
                 for (auto* tensor : entry.second) {
-                    if (tensor != first)
+                    // File mappings already contain the weight and may be read-only.
+                    if (tensor != first && !loader->is_mmap_buffer(tensor->buffer))
                         ggml_backend_tensor_copy(first, tensor);
                 }
             }
