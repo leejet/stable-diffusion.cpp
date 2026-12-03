@@ -500,7 +500,7 @@ ArgOptions SDContextParams::get_options() {
          &hires_upscalers_dir},
         {"",
          "--tensor-type-rules",
-         "weight type per tensor pattern (example: \"^vae\\.=f16,model\\.=q8_0\")",
+         "weight type per tensor pattern (example: \"^text_encoders\\.=q8_0,^model\\.=q4_K\")",
          (int)',',
          &tensor_type_rules},
         {"",
