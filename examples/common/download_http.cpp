@@ -192,6 +192,7 @@ namespace sd::download {
 
     static void configure_client(httplib::SSLClient& client, const Url& url) {
         client.set_path_encode(false);
+        client.set_follow_location(false);
         client.enable_server_certificate_verification(true);
         client.enable_server_hostname_verification(true);
         client.set_connection_timeout(10);
@@ -203,6 +204,18 @@ namespace sd::download {
         configure_proxy(client, url);
         if (url.target.find('?') != std::string::npos)
             set_raw_get_target(client, url.target);
+    }
+
+    static httplib::Headers download_headers(const Url& origin, const Url& url, const BearerAuth& auth) {
+        httplib::Headers headers{{"Accept-Encoding", "identity"}};
+        if (!auth.token.empty() && origin.host == auth.host && origin.port == auth.port &&
+            url.host == auth.host && url.port == auth.port) {
+            if (std::any_of(auth.token.begin(), auth.token.end(), invalid_url_character))
+                throw std::runtime_error("invalid download bearer token");
+            // Apply credentials to the HTTPS GET, after any proxy CONNECT.
+            headers.emplace("Authorization", "Bearer " + auth.token);
+        }
+        return headers;
     }
 
     static bool identity_encoding(const httplib::Response& response) {
@@ -342,7 +355,7 @@ namespace sd::download {
         return {retryable_transport_error(error) ? RangeStatus::retryable : RangeStatus::failed, httplib::to_string(error)};
     }
 
-    static RangeResult download_ranges(const Url& url, StagedFile& file, DownloadRanges& ranges, int threads, const std::string& etag, uint64_t& transferred, const FileEvents& events) {
+    static RangeResult download_ranges(const Url& url, StagedFile& file, DownloadRanges& ranges, int threads, const std::string& etag, const httplib::Headers& request_headers, uint64_t& transferred, const FileEvents& events) {
         std::vector<int> pending;
         for (int index = 0; index < ranges.count(); ++index) {
             if (ranges.first(index) + ranges.footer.received[index] < ranges.end(index))
@@ -374,7 +387,8 @@ namespace sd::download {
                     const auto expected = "bytes " + range + "/" + std::to_string(ranges.total);
                     httplib::SSLClient client(url.host, url.port);
                     configure_client(client, url);
-                    httplib::Headers headers{{"Accept-Encoding", "identity"}, {"Range", "bytes=" + range}};
+                    auto headers = request_headers;
+                    headers.emplace("Range", "bytes=" + range);
                     if (!etag.empty())
                         headers.emplace("If-Match", etag);
                     int status          = 0;
@@ -467,7 +481,7 @@ namespace sd::download {
         return true;
     }
 
-    bool fetch_file(const Request& request, const HostCheck& check_host, int threads, const FileEvents& events) {
+    bool fetch_file(const Request& request, const HostCheck& check_host, int threads, const FileEvents& events, const BearerAuth& auth) {
         const auto origin     = parse_url(request.url);
         auto url              = origin;
         const auto& path      = request.path;
@@ -506,6 +520,7 @@ namespace sd::download {
             };
             httplib::SSLClient client(url.host, url.port);
             configure_client(client, url);
+            const auto request_headers = download_headers(origin, url, auth);
 
             int status = 0;
             std::string location;
@@ -523,7 +538,7 @@ namespace sd::download {
             auto last_progress     = std::chrono::steady_clock::now();
 
             const auto response = client.Get(
-                url.target.substr(0, url.target.find('?')), {{"Accept-Encoding", "identity"}},
+                url.target.substr(0, url.target.find('?')), request_headers,
                 [&](const httplib::Response& headers) {
                     status = headers.status;
                     if (is_redirect(status))
@@ -628,7 +643,7 @@ namespace sd::download {
                 else
                     events.log("Downloading " + destination + " in " + std::to_string(ranges->count()) + " parallel ranges");
                 report(resumed, total);
-                auto result  = download_ranges(url, *file, *ranges, threads, etag, transferred, events);
+                auto result  = download_ranges(url, *file, *ranges, threads, etag, request_headers, transferred, events);
                 bool refresh = false;
                 bool restart = false;
                 while (result.status == RangeStatus::retryable || result.status == RangeStatus::ignored || result.status == RangeStatus::unauthorized) {
@@ -646,7 +661,7 @@ namespace sd::download {
                     if (cancelled() || refresh || restart)
                         break;
                     report(ranges->completed(), total);
-                    result = download_ranges(url, *file, *ranges, threads, etag, transferred, events);
+                    result = download_ranges(url, *file, *ranges, threads, etag, request_headers, transferred, events);
                 }
                 if (ranges->completed() == 0)
                     file->discard_checkpoint();

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <iterator>
 #include <stdexcept>
 
@@ -302,6 +303,8 @@ bool DGLModelSources::prepare(std::string_view source, const sd::download::Event
         const auto& entry = *item.entry;
         requests.push_back({item.path, entry.url, entry.sha256, source_location(entry.line) + ": " + entry.path});
     }
+    const char* token = std::getenv("HF_TOKEN");
     return sd::download::fetch(
-        requests, [&](std::string_view host) { check_model_host(host, hosts_); }, threads_, events);
+        requests, [&](std::string_view host) { check_model_host(host, hosts_); }, threads_, events,
+        {"huggingface.co", token ? token : ""});
 }

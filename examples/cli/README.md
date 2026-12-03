@@ -175,6 +175,11 @@ target of a linked model directory outside the working directory. Hugging Face
 download hosts are allowed by default. Repeat `--allow-download-host` to
 authorize exact hostnames for trusted mirrors and their redirects.
 
+For private or gated Hugging Face models, set `HF_TOKEN` in the CLI process
+environment to a [Hugging Face access token](https://huggingface.co/docs/hub/en/security-tokens)
+with read access to the repository. Use a `https://huggingface.co/` download URL.
+The token is sent to that HTTPS origin only.
+
 Set `--download-threads N` to control concurrency. Rerun the command to resume
 an interrupted download when the remote server supports byte ranges. Set
 `HTTPS_PROXY` to an HTTP proxy URL such as `http://localhost:8080`, and use

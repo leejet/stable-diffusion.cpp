@@ -11,7 +11,7 @@ namespace sd::download {
         std::function<void(int64_t completed, int64_t total, uint64_t transferred)> progress;
     };
 
-    bool fetch_file(const Request& request, const HostCheck& check_host, int threads, const FileEvents& events);
+    bool fetch_file(const Request& request, const HostCheck& check_host, int threads, const FileEvents& events, const BearerAuth& auth);
 
 }  // namespace sd::download
 

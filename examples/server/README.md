@@ -208,6 +208,9 @@ key and to loopback requests that send a same-origin `Origin` header. The job
 reports download progress before loading models.
 The [download concurrency and proxy settings](../cli/README.md#automatic-dgl-model-downloads)
 also apply to the server.
+Set `HF_TOKEN` in the server process environment to authenticate downloads from
+Hugging Face. Jobs allowed to download can use the repository access granted
+by this token.
 
 ## Model management
 

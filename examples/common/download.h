@@ -45,9 +45,16 @@ namespace sd::download {
     // The callback may be invoked concurrently.
     using HostCheck = std::function<void(std::string_view host)>;
 
+    // Sent only when both the source URL and the current request match this origin.
+    struct BearerAuth {
+        std::string host;
+        std::string token;
+        int port = 443;
+    };
+
     // Supply distinct authorized absolute paths and lowercase SHA-256 digests.
     // Returns false when cancelled.
-    bool fetch(const std::vector<Request>& requests, const HostCheck& check_host, int threads, const Events& events = {});
+    bool fetch(const std::vector<Request>& requests, const HostCheck& check_host, int threads, const Events& events = {}, const BearerAuth& auth = {});
 
 }  // namespace sd::download
 

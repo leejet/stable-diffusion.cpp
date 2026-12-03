@@ -42,7 +42,7 @@ namespace sd::download {
         return true;
     }
 
-    bool fetch(const std::vector<Request>& requests, const HostCheck& check_host, int threads, const Events& events) {
+    bool fetch(const std::vector<Request>& requests, const HostCheck& check_host, int threads, const Events& events, const BearerAuth& auth) {
         if (requests.empty())
             return true;
         if (threads < 1 || threads > max_threads)
@@ -103,7 +103,7 @@ namespace sd::download {
                                               report();
                                           }};
                 try {
-                    if (!fetch_file(request, check_host, file_threads, transfer)) {
+                    if (!fetch_file(request, check_host, file_threads, transfer, auth)) {
                         stopped.store(true);
                         return;
                     }
@@ -139,6 +139,7 @@ namespace sd::download {
 #else
         (void)check_host;
         (void)events;
+        (void)auth;
         throw std::runtime_error("downloads require a build with SD_OPENSSL enabled and OpenSSL available");
 #endif
     }
