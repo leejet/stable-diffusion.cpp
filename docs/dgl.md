@@ -1524,7 +1524,9 @@ fn main() {
   `start_sigma` and `end_sigma` bounds.
   [Classic and Plus use different vision inputs](models/ip_adapter.md#dgl).
 - [PuLID](dgl/pulid/pulid-flux1-schnell.dgl) loads the attention weights with
-  `pulid::load` and the precomputed identity with `pulid::load_embedding`.
+  `pulid::load` and the precomputed `.npy` identity with `tensor::load`.
+  See [PuLID embedding preparation](models/pulid.md#prepare-the-identity-embedding)
+  for converting existing `.pulidembd` files.
   `pulid::apply(condition, pulid, embedding)` binds an identity to one
   predictor branch. Set its `strength` and optional `start_sigma` and
   `end_sigma` bounds.
@@ -1679,7 +1681,6 @@ argument order, defaults and result fields are unchanged:
 | `encode_photomaker_prompt` | `photomaker::encode_prompt` |
 | `apply_photomaker` | `photomaker::apply` |
 | `load_pulid` | `pulid::load` |
-| `load_pulid_embedding` | `pulid::load_embedding` |
 | `apply_pulid` | `pulid::apply` |
 | `load_animatediff` | `animatediff::load` |
 | `apply_animatediff` | `animatediff::apply` |
