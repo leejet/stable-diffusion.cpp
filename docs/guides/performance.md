@@ -157,6 +157,12 @@ two reusable host staging slots of up to 64 MiB each per device when available.
 
 When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute, and the next parameter-bearing segment is prefetched when the device supports asynchronous transfer. No opt-in streaming flag is required.
 
+For disk-backed weights, the runner can read a batch for the next segment
+while the current segment runs. It uploads the batch early when pinned host
+memory and space for both segments are available. When only one segment fits
+on the GPU, the next segment can still use the batch already read into RAM.
+Weights outside the read budget load on demand.
+
 When planning a new monolithic workspace allocation, the runner requires an
 additional 128 MiB in both available device memory and any explicit managed
 budget. New device allocations also reserve 512 MiB for backend scratch
