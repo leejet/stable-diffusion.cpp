@@ -264,7 +264,7 @@ namespace sd::download {
         }
         if (fd < 0) {
             temporary = temporary_name();
-            fd = openat(temporary_dir(), temporary.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            fd        = openat(temporary_dir(), temporary.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
             if (fd < 0)
                 throw file_error("cannot create temporary download file");
             owned = true;
@@ -316,7 +316,7 @@ namespace sd::download {
         if (std::fflush(file_->stream) != 0)
             throw file_error("cannot flush download");
         const int fd = fileno(file_->stream);
-        struct stat staged {};
+        struct stat staged{};
         if (fstat(fd, &staged) < 0)
             throw file_error("cannot inspect staged download");
         // Checkpoints created by older builds may still have shared write permissions.
@@ -326,7 +326,7 @@ namespace sd::download {
         const auto name = file_->target.filename();
         if (linkat(file_->temporary_dir(), file_->temporary.c_str(), file_->parent, name.c_str(), 0) < 0) {
             const auto error = file_error("cannot publish download");
-            struct stat status {};
+            struct stat status{};
             if (errno != EEXIST || fstatat(file_->parent, name.c_str(), &status, AT_SYMLINK_NOFOLLOW) < 0 ||
                 !S_ISREG(status.st_mode))
                 throw error;
