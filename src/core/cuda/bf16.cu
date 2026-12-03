@@ -15,6 +15,35 @@
 #include "bf16_gemm.h"
 #endif
 
+#include <cuda_bf16.h>
+#include <stdint.h>
+
+#include <cuda_bf16.h>
+#include <stdint.h>
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+
+__device__ __forceinline__ uint16_t custom_float2bf16_bits_rn(float f) {
+    auto bits = __float_as_uint(f);
+
+    // propagate NaN
+    if (0x7f800000U < (bits & 0x7fffffffU))
+        return static_cast<uint16_t>((bits >> 16) | 0x0040U);
+
+    // add bias and round up for RNE(Round-to-Nearest-Even)
+    auto rounding_bias = 0x00007fffU + ((bits >> 16) & 1U);
+    return static_cast<uint16_t>((bits + rounding_bias) >> 16);
+}
+
+__device__ __forceinline__ __nv_bfloat162 __float22bfloat162_rn(const float2 a) {
+    auto low  = custom_float2bf16_bits_rn(a.x);
+    auto high = custom_float2bf16_bits_rn(a.y);
+    auto packed = (static_cast<uint32_t>(high) << 16) | static_cast<uint32_t>(low);
+    return *reinterpret_cast<__nv_bfloat162 *>(&packed);
+}
+
+#endif
+
 namespace SD_CUDA_NAMESPACE {
     namespace sd_bf16 {
         static float scale_value(const ggml_tensor* node) {
