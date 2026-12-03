@@ -5,7 +5,8 @@
 `--type` sets the weight type. Weights are converted while loading, so the
 conversion repeats on every run. Names are case-sensitive ggml type names, for
 example `f32`, `f16`, `bf16`, `q8_0`, `q6_K`, `q5_K`, `q4_K`, `q4_0`, `q3_K`,
-and `iq4_xs`. Without `--type`, weights keep the type stored in the file.
+and `iq4_xs`. Without `--type`, weights keep the type stored in the file
+unless a `--tensor-type-rules` rule matches them.
 
 `--tensor-type-rules` sets the type per tensor with comma-separated
 `regex=type` pairs, for example `"^text_encoders\.=q8_0,^model\.=q4_K"`.
