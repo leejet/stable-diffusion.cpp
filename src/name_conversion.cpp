@@ -1808,16 +1808,6 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
         }
     }
 
-    // Older conversions of a single CLIP component store full names, which gain the
-    // component prefix again when loaded with --clip_l/--clip_g.
-    for (const std::string clip : {"clip_l", "clip_g"}) {
-        const std::string full = clip + ".text_encoders." + clip + ".transformer.";
-        if (starts_with(name, full)) {
-            name = clip + "." + name.substr(full.size());
-            break;
-        }
-    }
-
     std::unordered_map<std::string, std::string> prefix_map = {
         {"diffusion_model.", "model.diffusion_model."},
         {"unet.", "model.diffusion_model."},

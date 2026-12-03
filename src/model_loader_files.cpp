@@ -56,11 +56,20 @@ void ModelLoader::invalidate_file_data() {
 }
 
 static String2TensorStorage prefixed_tensors(const String2TensorStorage& source, const std::string& prefix) {
+    // CLIP components converted by earlier versions store full names; map them to the short
+    // prefix of --clip_l/--clip_g instead of prefixing them a second time.
+    static const std::map<std::string, std::string> full_prefixes = {
+        {"clip_l.", "text_encoders.clip_l.transformer."},
+        {"clip_g.", "text_encoders.clip_g.transformer."},
+    };
+    const auto full = full_prefixes.find(prefix);
     String2TensorStorage result;
     std::map<std::string, std::string> original_names;
     for (const auto& [name, storage] : source) {
         auto tensor = storage;
-        if (!starts_with(tensor.name, prefix))
+        if (full != full_prefixes.end() && starts_with(tensor.name, full->second))
+            tensor.name = prefix + tensor.name.substr(full->second.size());
+        else if (!starts_with(tensor.name, prefix))
             tensor.name = prefix + tensor.name;
         auto inserted = original_names.emplace(tensor.name, name);
         if (!inserted.second)
