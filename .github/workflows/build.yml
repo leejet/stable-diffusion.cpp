@@ -358,7 +358,7 @@ jobs:
             -DSD_OPENSSL=ON -DSD_BUILD_BORINGSSL=ON
           cmake --build . --config Release
           for exe in bin/sd-cli bin/sd-server; do
-            lipo -verify_arch arm64 x86_64 "$exe"
+            lipo "$exe" -verify_arch arm64 x86_64
             libraries="$(otool -L "$exe")"
             if grep -Eq 'lib(ssl|crypto)[^[:space:]]*\.dylib' <<< "$libraries"; then
               echo "$exe links to a shared TLS library" >&2
