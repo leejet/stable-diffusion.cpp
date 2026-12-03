@@ -124,6 +124,21 @@ SD_API const void* sd_tensor_data(const sd_tensor_t* tensor);
 // Failures use sd_get_last_error().
 SD_API bool sd_tensor_save(const sd_tensor_t* tensor, const char* path);
 
+// Decodes a video held in memory as the DGL video::load operation reads a file: AVI (RGB or
+// MJPEG), animated WebP and independent-frame VP8 WebM are built in, and other formats use
+// the FFmpeg fallback when it is available. fps is at most 1000000; 0 keeps the source
+// frame rate and fails when the input has no fixed rate. max_frames 0 keeps every frame.
+// frames_out receives U8 [3,W,H,T]. With samples_out, the soundtrack is returned as
+// F32 [C,N] with its rate in *sample_rate_out, or NULL when the input has none.
+// Free returned tensors with sd_tensor_free. Failures use sd_get_last_error().
+SD_API sd_status_t sd_video_decode(const void* data,
+                                   size_t size,
+                                   int fps,
+                                   size_t max_frames,
+                                   sd_tensor_t** frames_out,
+                                   sd_tensor_t** samples_out,
+                                   uint32_t* sample_rate_out);
+
 // Options
 
 typedef struct {
@@ -206,6 +221,10 @@ SD_API bool sd_ctx_supports_video_generation(const sd_ctx_t* sd_ctx);
 
 // Probes model metadata lazily; returns a static string, or "Unknown" on error.
 SD_API const char* sd_get_model_version_name(const sd_ctx_t* sd_ctx);
+// Returns the frame count a video request for `frames` produces (Wan, for example, aligns
+// 6 to 9), or 0 on error or when it does not fit in an int. model_options NULL uses the
+// context's model; otherwise those model options are inspected without changing the context.
+SD_API int sd_ctx_get_video_frame_count(sd_ctx_t* sd_ctx, const sd_ctx_opt_t* model_options, int frames);
 
 enum sd_cancel_mode_t {
     // Stop the current generation as soon as possible.

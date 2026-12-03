@@ -460,8 +460,23 @@ static bool parse_vid_gen_request(const json& body,
 }
 
 bool parse_native_job_request(const json& body, ServerRuntime& runtime, AsyncGenerationJob& job, std::string& error_message) {
-    return job.kind == AsyncJobKind::VidGen ? parse_vid_gen_request(body, runtime, job.vid_gen, error_message)
-                                            : parse_img_gen_request(body, runtime, job.img_gen, error_message);
+    if (job.kind != AsyncJobKind::VidGen)
+        return parse_img_gen_request(body, runtime, job.img_gen, error_message);
+    if (!parse_vid_gen_request(body, runtime, job.vid_gen, error_message))
+        return false;
+    // A selected model is only active once the job starts, so its frame count is not known yet.
+    return job.model || decode_native_job_control_video(runtime, job, error_message);
+}
+
+bool decode_native_job_control_video(ServerRuntime& runtime,
+                                     AsyncGenerationJob& job,
+                                     std::string& error_message,
+                                     const sd_ctx_opt_t* model_options) {
+    if (job.kind == AsyncJobKind::VidGen && !job.vid_gen.gen_params.decode_control_video(runtime.sd_ctx, model_options)) {
+        error_message = "invalid control_video";
+        return false;
+    }
+    return true;
 }
 
 static void submit_generation_job(ServerRuntime& runtime, const httplib::Request& req, httplib::Response& res, SDMode mode) {

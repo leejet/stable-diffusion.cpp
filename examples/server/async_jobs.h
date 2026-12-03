@@ -98,6 +98,10 @@ std::string make_async_job_id(AsyncJobManager& manager);
 bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job);
 json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job);
 bool parse_native_job_request(const json& body, ServerRuntime& runtime, AsyncGenerationJob& job, std::string& error_message);
+bool decode_native_job_control_video(ServerRuntime& runtime,
+                                     AsyncGenerationJob& job,
+                                     std::string& error_message,
+                                     const sd_ctx_opt_t* model_options = nullptr);
 bool execute_img_gen_job(ServerRuntime& runtime,
                          AsyncGenerationJob& job,
                          std::vector<std::string>& output_images,
