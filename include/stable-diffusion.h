@@ -415,6 +415,10 @@ typedef struct {
 // Set allow_tensor_inputs to accept named tensor parameters in fn main(name, ...).
 SD_API sd_status_t sd_dgl_check(const char* source, bool allow_tensor_inputs);
 
+// Checks source with the same named bindings as sd_dgl_run, without a context,
+// copying input values, or loading models.
+SD_API sd_status_t sd_dgl_check_inputs(const char* source, const sd_dgl_input_t* inputs, size_t input_count);
+
 // Compiles source once per call, binds inputs and executes in the required context.
 // Supply every main parameter exactly once, or NULL, 0 for no inputs.
 // The run retains tensors and copies strings and byte inputs. Strings are

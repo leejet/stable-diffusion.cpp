@@ -1838,9 +1838,41 @@ uses `./dgl` in the working directory unless `--dgl-dir` is set.
 | GET /sdcpp/v1/dgl/scripts | Returns directory and a list of scripts |
 | GET /sdcpp/v1/dgl/script?name=example.dgl | Returns the script as source |
 | POST /sdcpp/v1/dgl/script | Saves UTF-8 source with the given name. Pass previous_source to update an existing script. A conflict returns HTTP 409. |
-| POST /sdcpp/v1/dgl/jobs | Queues the source string and returns a job ID and `poll_url` with HTTP 202 |
+| POST /sdcpp/v1/dgl/jobs | Queues the source and optional named inputs. Returns a job ID and `poll_url` with HTTP 202. |
 | GET /sdcpp/v1/jobs/{id} | Returns job status and progress, plus any error or result with tensor descriptions and inline encoded media |
 | POST /sdcpp/v1/jobs/{id}/cancel | Cancels a queued job or requests cancellation of a running job |
+
+Send an `application/json` body with the `source` string and an optional
+`inputs` object. Supply one entry for each parameter in `fn main(...)` and use
+the parameter name as the key. Each entry is an object with `type` and `value`.
+For a script without parameters, omit `inputs` or pass an empty object.
+
+- For `"type": "string"`, `value` is a JSON string. It can be empty and
+  must not contain NUL.
+- For `"type": "bytes"`, `value` is a standard Base64 string with padding
+  where required. The script can decode uploaded media with `image::decode`,
+  `audio::decode`, or `video::decode`.
+
+This request decodes an uploaded PNG and uses a string input to select the
+output format.
+
+```json
+{
+  "source": "fn main(ref, format) { return image::encode(image::decode(ref), format = format) }",
+  "inputs": {
+    "ref": {
+      "type": "bytes",
+      "value": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    },
+    "format": {"type": "string", "value": "png"}
+  }
+}
+```
+
+Invalid source, missing or unknown input names, invalid input objects,
+incompatible input types, and malformed Base64 return HTTP 400 before the job
+is queued. Errors while running the script, such as invalid image data inside
+a valid Base64 input, appear in the job status.
 
 Failed jobs report `error.code` and `error.message`. When execution reports
 `out_of_memory`, the message includes the memory failure details available

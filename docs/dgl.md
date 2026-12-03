@@ -1750,7 +1750,9 @@ systems, string bindings can carry native path bytes, including paths that
 cannot be written as UTF-8 source literals. Byte bindings copy the buffers
 into DGL-owned storage, including embedded zero bytes.
 A null byte pointer is valid for an empty buffer. Use `sd_dgl_check` for
-standalone scripts or scripts with tensor parameters.
+standalone scripts or scripts with tensor parameters. Use `sd_dgl_check_inputs`
+to validate source against the names and kinds in an input array before running
+the script. This check needs no context and does not copy input values.
 
 ```c
 /* bytes and length describe an encoded image read by the host. */
