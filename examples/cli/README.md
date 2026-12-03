@@ -51,7 +51,7 @@ Run a [DGL program](../../docs/dgl.md) with `sd-cli -M dgl --script program.dgl`
 DGL mode accepts the same logging options and sends logs to stderr.
 DGL mode registers a preview callback, so scripts that sample with a
 `preview(...)` observer write intermediate previews using `--preview-path`,
-`--preview-fps`, `--preview-interval`, and `--preview-noisy` as in the other
+`--preview-interval`, and `--preview-noisy` as in the other
 modes. The preview method is selected in the script: `preview()` uses
 projection, and `preview(decoder = ...)` decodes with the given decoder, so
 `--preview` is ignored in DGL mode.
