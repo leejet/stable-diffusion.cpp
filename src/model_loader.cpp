@@ -1684,6 +1684,10 @@ bool ModelLoader::tensor_should_be_converted(const TensorStorage& tensor_storage
     if (type != GGML_TYPE_COUNT) {
         if (ggml_is_quantized(type) && tensor_storage.ne[0] % ggml_blck_size(type) != 0) {
             // Pass, do not convert
+        } else if (ggml_is_quantized(type) && tensor_storage.nelements() == tensor_storage.ne[0]) {
+            // Pass, do not convert. Single-row weights such as norm scales save almost no space when
+            // quantized, and each value scales a whole channel, so rounding errors do not average out.
+            // Checked by element count because GGUF loading drops trailing singleton dimensions.
         } else if (ends_with(name, ".bias")) {
             // Pass, do not convert
         } else if (ends_with(name, ".scale")) {

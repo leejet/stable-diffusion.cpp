@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "log.h"
@@ -115,6 +116,7 @@ struct ArgOptions {
 
 void add_log_options(ArgOptions& options, sd_log_level_t& level);
 bool parse_options(int argc, const char** argv, const std::vector<ArgOptions>& options_list);
+bool decode_base64_bytes_strict(std::string_view encoded, std::vector<uint8_t>& bytes);
 bool decode_base64_image(const std::string& encoded_input,
                          int target_channels,
                          int expected_width,

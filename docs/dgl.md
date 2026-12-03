@@ -1524,7 +1524,9 @@ fn main() {
   `start_sigma` and `end_sigma` bounds.
   [Classic and Plus use different vision inputs](models/ip_adapter.md#dgl).
 - [PuLID](dgl/pulid/pulid-flux1-schnell.dgl) loads the attention weights with
-  `pulid::load` and the precomputed identity with `pulid::load_embedding`.
+  `pulid::load` and the precomputed `.npy` identity with `tensor::load`.
+  See [PuLID embedding preparation](models/pulid.md#prepare-the-identity-embedding)
+  for converting existing `.pulidembd` files.
   `pulid::apply(condition, pulid, embedding)` binds an identity to one
   predictor branch. Set its `strength` and optional `start_sigma` and
   `end_sigma` bounds.
@@ -1679,7 +1681,6 @@ argument order, defaults and result fields are unchanged:
 | `encode_photomaker_prompt` | `photomaker::encode_prompt` |
 | `apply_photomaker` | `photomaker::apply` |
 | `load_pulid` | `pulid::load` |
-| `load_pulid_embedding` | `pulid::load_embedding` |
 | `apply_pulid` | `pulid::apply` |
 | `load_animatediff` | `animatediff::load` |
 | `apply_animatediff` | `animatediff::apply` |
@@ -1749,7 +1750,9 @@ systems, string bindings can carry native path bytes, including paths that
 cannot be written as UTF-8 source literals. Byte bindings copy the buffers
 into DGL-owned storage, including embedded zero bytes.
 A null byte pointer is valid for an empty buffer. Use `sd_dgl_check` for
-standalone scripts or scripts with tensor parameters.
+standalone scripts or scripts with tensor parameters. Use `sd_dgl_check_inputs`
+to validate source against the names and kinds in an input array before running
+the script. This check needs no context and does not copy input values.
 
 ```c
 /* bytes and length describe an encoded image read by the host. */
