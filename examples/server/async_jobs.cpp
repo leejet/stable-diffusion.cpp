@@ -298,7 +298,7 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
             {"stage", progress.stage},
             {"detail", progress.detail},
             {"pass", progress.sample_pass},
-            {"completed", progress.total > 0 ? json(progress.completed) : json(nullptr)},
+            {"completed", progress.total > 0 || progress.unit == "bytes" ? json(progress.completed) : json(nullptr)},
             {"total", progress.total > 0 ? json(progress.total) : json(nullptr)},
             {"unit", progress.unit.empty() ? json(nullptr) : json(progress.unit)},
             {"stage_elapsed_ms", std::chrono::duration_cast<std::chrono::milliseconds>(end - progress.stage_started).count()},
@@ -523,8 +523,8 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
         return false;
     }
 
-    output_media_b64       = base64_encode(video_bytes);
-    output_frame_count     = num_results;
+    output_media_b64   = base64_encode(video_bytes);
+    output_frame_count = num_results;
     return true;
 }
 
@@ -734,6 +734,12 @@ void configure_server_file_access(ServerModels& models, const SDSvrParams& param
     // The DGL context gets a copy of the policy: take the snapshot after the
     // enrichment, or graphs cannot read from --lora-model-dir / --hires-upscalers-dir.
     models.workspace_file_access = policy;
+    if (params.download.autodl.value_or(false)) {
+        std::vector<fs::path> roots;
+        for (const auto& root : policy.models)
+            roots.push_back(root.path);
+        models.dgl_model_sources.emplace(params.download, std::move(roots));
+    }
 
     if (sd_ctx_set_file_access_callback(models.context.get(), allowed_dgl_path, &policy) != SD_STATUS_OK)
         throw std::runtime_error(sd_get_last_error());
@@ -748,6 +754,23 @@ static sd_status_t execute_dgl_job(ServerRuntime& runtime,
     try {
         auto source                 = std::move(job.dgl_source);
         sd_dgl_result_t* raw_result = nullptr;
+        if (job.cancel_requested.load())
+            return SD_STATUS_CANCELLED;
+        if (job.dgl_allow_download && runtime.models->dgl_model_sources) {
+            const auto status = sd_dgl_check(source.c_str(), false);
+            if (status != SD_STATUS_OK) {
+                error_message = sd_dgl_error();
+                return status;
+            }
+            sd::download::Events events;
+            events.cancelled = [&job] { return job.cancel_requested.load(); };
+            events.log       = [](const std::string& message) { LOG_INFO("%s", message.c_str()); };
+            events.progress  = [&job](const sd::download::Progress& progress) {
+                update_job_progress(job, "downloading", progress.detail.c_str(), 0, progress.completed, progress.total, "bytes");
+            };
+            if (!runtime.models->dgl_model_sources->prepare(source, events))
+                return SD_STATUS_CANCELLED;
+        }
         {
             std::lock_guard<std::mutex> lock(*runtime.sd_ctx_mutex);
             if (job.cancel_requested.load())

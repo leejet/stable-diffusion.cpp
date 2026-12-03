@@ -186,6 +186,32 @@ Relative paths still resolve from the server's working directory. Absolute
 paths under the configured output directory also work. Writes outside that
 directory are denied.
 
+### DGL model downloads
+
+Start the server with `--autodl on` to fetch missing files declared by
+[`# model-source:`](../../docs/dgl.md#model-sources)
+when a DGL job runs. The default is `off`. Both the configured model roots
+and the download write policy must allow the target. The working directory
+is writable by default for downloads. Repeat `--allow-download-dir` to
+authorize extra roots, including the target of a linked model directory.
+
+```powershell
+.\bin\Release\sd-server.exe --model-dir ..\models --autodl on --allow-download-dir ..\models
+```
+
+```sh
+./bin/sd-server --model-dir ../models --autodl on --allow-download-dir ../models
+```
+
+Automatic downloads are available to requests authenticated with a server API
+key and to loopback requests that send a same-origin `Origin` header. The job
+reports download progress before loading models.
+The [download concurrency and proxy settings](../cli/README.md#automatic-dgl-model-downloads)
+also apply to the server.
+Set `HF_TOKEN` in the server process environment to authenticate downloads from
+Hugging Face. Jobs allowed to download can use the repository access granted
+by this token.
+
 ## Model management
 
 ### Model directories

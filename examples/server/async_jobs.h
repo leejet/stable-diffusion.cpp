@@ -56,6 +56,7 @@ struct AsyncGenerationJob {
     ImgGenJobRequest img_gen;
     VidGenJobRequest vid_gen;
     std::string dgl_source;
+    bool dgl_allow_download = false;
     json dgl_result_info;
     std::vector<std::string> result_images_b64;
     json result_generation_info;

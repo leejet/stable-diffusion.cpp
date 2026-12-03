@@ -165,10 +165,16 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
                      send_error(res, 400, "Expected non-empty UTF-8 source");
                      return;
                  }
-                 auto job        = std::make_shared<AsyncGenerationJob>();
-                 job->kind       = AsyncJobKind::Dgl;
-                 job->dgl_source = std::move(source);
-                 auto& manager   = *runtime.async_job_manager;
+                 auto job            = std::make_shared<AsyncGenerationJob>();
+                 job->kind           = AsyncJobKind::Dgl;
+                 job->dgl_source     = std::move(source);
+                 const auto origin   = req.get_header_value("Origin");
+                 const bool loopback = req.remote_addr == "127.0.0.1" || req.remote_addr == "::1" ||
+                                       req.remote_addr == "::ffff:127.0.0.1";
+                 const bool local_same_origin = loopback && origin == "http://" + req.get_header_value("Host");
+                 // The server authenticates POST requests before routing when API keys are configured.
+                 job->dgl_allow_download = !runtime.svr_params->api_keys.empty() || local_same_origin;
+                 auto& manager           = *runtime.async_job_manager;
                  {
                      std::lock_guard<std::mutex> lock(manager.mutex);
                      purge_expired_jobs(manager);

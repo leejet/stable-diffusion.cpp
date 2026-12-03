@@ -91,6 +91,8 @@ endif()
 # general
 #option(SD_BUILD_TESTS                "sd: build tests"    ${SD_STANDALONE})
 option(SD_BUILD_EXAMPLES             "sd: build examples" ${SD_STANDALONE})
+option(SD_OPENSSL                    "sd: enable OpenSSL support in the CLI and server" ON)
+option(SD_BUILD_BORINGSSL            "sd: build static BoringSSL for OpenSSL-compatible TLS" OFF)
 option(SD_BUILD_PCH                  "sd: use a C++ precompiled header for the library" ON)
 option(SD_WEBP                       "sd: enable WebP image I/O support" ${SD_WEBP_DEFAULT})
 option(SD_USE_SYSTEM_WEBP            "sd: link against system libwebp" OFF)
