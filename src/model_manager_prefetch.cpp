@@ -572,6 +572,27 @@ const ggml_tensor* ModelManager::prefetched_file_tensor(uintptr_t owner, TensorS
     return source == tensors.end() ? nullptr : source->second;
 }
 
+bool ModelManager::fits_host_capacity_after_prefetch_reclaim(size_t pending, bool weight_allocation,
+                                                            size_t pending_device_commit, size_t& available) {
+    if (fits_host_capacity(pending, weight_allocation, pending_device_commit, available))
+        return true;
+
+    // Activation has joined these readers and transferred any ready device copies to the store.
+    // Remaining host data is speculative and may yield to normal weight preparation.
+    for (auto it = prefetch_blocks_.begin(); it != prefetch_blocks_.end();) {
+        const auto& file = it->second->file;
+        if (!file || !file->ready) {
+            ++it;
+            continue;
+        }
+        free_prefetch_block(*it->second);
+        it = prefetch_blocks_.erase(it);
+        if (fits_host_capacity(pending, weight_allocation, pending_device_commit, available))
+            return true;
+    }
+    return false;
+}
+
 void ModelManager::clear_prefetched_params(uintptr_t owner_id) {
     auto existing = prefetch_blocks_.find(owner_id);
     if (existing == prefetch_blocks_.end()) {

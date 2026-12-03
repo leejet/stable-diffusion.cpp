@@ -729,7 +729,7 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
 
     const bool allocated = alloc_params_buffers(need_alloc, states, created_storage_blocks, capacity_failure);
     need_load.erase(std::remove_if(need_load.begin(), need_load.end(), stages_from_file), need_load.end());
-    if (!allocated || !load_tensors(need_load, prefetch_owner)) {
+    if (!allocated || !load_tensors(need_load, need_alloc, prefetch_owner)) {
         for (ParamsStorageBlock* block : created_storage_blocks) {
             if (block != nullptr) {
                 store_.free_params_storage_block(*block);
@@ -1418,7 +1418,7 @@ bool ModelManager::ensure_host_capacity(size_t pending, const std::vector<Tensor
     size_t available = 0;
     auto fits        = [&] { return fits_host_capacity(pending, weight_allocation, pending_device_commit, available); };
     host_memory_error_.clear();
-    if (fits())
+    if (fits_host_capacity_after_prefetch_reclaim(pending, weight_allocation, pending_device_commit, available))
         return true;
 
     if (!weight_allocation || !max_ram_bytes_ || pending <= max_ram_bytes_) {
@@ -1488,7 +1488,7 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
             .push_back(state);
     }
     size_t host_left = 0;
-    if (host_bytes > 0 && !fits_host_capacity(host_bytes, true, 0, host_left)) {
+    if (host_bytes > 0 && !fits_host_capacity_after_prefetch_reclaim(host_bytes, true, 0, host_left)) {
         // Reserve RAM for tensors the compute device cannot read directly from a device buffer.
         std::unordered_set<const ggml_tensor*> view_bases;
         for (auto* state : required_states) {
@@ -1668,13 +1668,19 @@ sd::weights::ReadTarget ModelManager::read_target(const TensorState& state, ggml
     return target;
 }
 
-bool ModelManager::load_tensors(const std::vector<TensorState*>& states, uintptr_t prefetch_owner) {
+bool ModelManager::load_tensors(const std::vector<TensorState*>& states,
+                               const std::vector<TensorState*>& need_alloc,
+                               uintptr_t prefetch_owner) {
+    // Collected after mmap and shared reuse, need_alloc contains the destinations safe to overwrite.
+    std::unordered_set<TensorState*> writable;
+    if (prefetch_owner)
+        writable.insert(need_alloc.begin(), need_alloc.end());
     std::vector<sd::weights::ReadTarget> targets;
     targets.reserve(states.size());
     for (auto* state : states) {
         if (!state)
             continue;
-        if (const auto* source = prefetched_file_tensor(prefetch_owner, *state))
+        if (const auto* source = writable.count(state) ? prefetched_file_tensor(prefetch_owner, *state) : nullptr)
             ggml_backend_tensor_copy(source, state->tensor);
         else
             targets.push_back(read_target(*state, state->tensor));

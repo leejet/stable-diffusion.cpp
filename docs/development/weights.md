@@ -198,7 +198,9 @@ entries use the synchronous reader because a shared entry can decompress to
 more bytes than the requested tensor.
 
 The execution thread waits for the batch before activation and joins it
-before discarding buffers or invalidating its sources. The prefetched tensors
+before discarding buffers or invalidating its sources. A completed host batch
+can be discarded when normal weight preparation needs its RAM. Parameters
+bound to a file mapping read from that mapping. The prefetched tensors
 are ordinary compute copies with the original weight epoch. LoRA preparation
 applies the current adapter version as needed.
 

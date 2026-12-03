@@ -278,12 +278,13 @@ private:
     // reload: weights whose device reload size the plan needs, i.e. the request's weights.
     sd::weights::Snapshot residency_snapshot(const sd::weights::Request& plan, ggml_backend_t backend) const;
     bool fits_host_capacity(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) const;
+    bool fits_host_capacity_after_prefetch_reclaim(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available);
     bool ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation = true, size_t pending_device_commit = 0, bool optional = false, const sd::weights::PriorityLimit* limit = nullptr);
     bool alloc_params_buffers(const std::vector<TensorState*>& states,
                               const std::vector<TensorState*>& required_states,
                               std::vector<ParamsStorageBlock*>& created_storage_blocks,
                               bool* capacity_failure = nullptr);
-    bool load_tensors(const std::vector<TensorState*>& states, uintptr_t prefetch_owner);
+    bool load_tensors(const std::vector<TensorState*>& states, const std::vector<TensorState*>& need_alloc, uintptr_t prefetch_owner);
     bool stage_tensors_to_compute_backend(const std::vector<TensorState*>& states, bool& capacity_failure, uintptr_t prefetch_owner);
     size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,
                                       bool missing_only) const;
