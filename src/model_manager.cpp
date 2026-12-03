@@ -684,7 +684,7 @@ bool ModelManager::validate_param_tensors(const std::vector<ggml_tensor*>& tenso
     return true;
 }
 
-bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states, bool* capacity_failure) {
+bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states, bool* capacity_failure, uintptr_t prefetch_owner) {
     std::vector<TensorState*> need_load;
     need_load.reserve(states.size());
     for (TensorState* state : states) {
@@ -729,7 +729,7 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
 
     const bool allocated = alloc_params_buffers(need_alloc, states, created_storage_blocks, capacity_failure);
     need_load.erase(std::remove_if(need_load.begin(), need_load.end(), stages_from_file), need_load.end());
-    if (!allocated || !load_tensors(need_load)) {
+    if (!allocated || !load_tensors(need_load, need_alloc, prefetch_owner)) {
         for (ParamsStorageBlock* block : created_storage_blocks) {
             if (block != nullptr) {
                 store_.free_params_storage_block(*block);
@@ -991,7 +991,9 @@ bool ModelManager::ensure_device_capacity(const DeviceMemoryRequest& request,
     return capacity_provider().reserve(request, required_params, preferred_eviction_order, protected_params, device_memory_error);
 }
 
-bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorState*>& states, bool& capacity_failure) {
+bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorState*>& states,
+                                                    bool& capacity_failure,
+                                                    uintptr_t prefetch_owner) {
     std::map<std::tuple<ggml_backend_t, ggml_backend_buffer_type_t, Resource*, ModelLoader::FileId>, std::vector<TensorState*>> states_by_staging_target;
     for (TensorState* state : states) {
         if (state == nullptr || should_ignore(*state) || (state->sources.empty() && is_optional_missing_tensor(state->name))) {
@@ -1104,7 +1106,11 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
             // Compute copies without a params copy read the model file directly.
             std::vector<sd::weights::ReadTarget> file_reads;
             for (auto& [state, staging_tensor] : staged_tensors) {
-                if (state->param_source() == ParamSource::ModelFile && !reusable_lora_weight(*state))
+                if (state->param_source() != ParamSource::ModelFile || reusable_lora_weight(*state))
+                    continue;
+                if (const auto* source = prefetched_file_tensor(prefetch_owner, *state))
+                    ggml_backend_tensor_copy(source, staging_tensor);
+                else
                     file_reads.push_back(read_target(*state, staging_tensor));
             }
             if (!file_reads.empty() && !sd::weights::read_weights(file_reads)) {
@@ -1373,6 +1379,10 @@ size_t ModelManager::host_weight_bytes() const {
     for (const auto& entry : prefetch_blocks_) {
         for (const auto& block : entry.second->staging_blocks)
             add_buffer(block->buffer);
+        if (const auto& file = entry.second->file) {
+            add_buffer(file->host.get());
+            add(file->scratch_bytes);
+        }
     }
     return bytes;
 }
@@ -1408,7 +1418,7 @@ bool ModelManager::ensure_host_capacity(size_t pending, const std::vector<Tensor
     size_t available = 0;
     auto fits        = [&] { return fits_host_capacity(pending, weight_allocation, pending_device_commit, available); };
     host_memory_error_.clear();
-    if (fits())
+    if (fits_host_capacity_after_prefetch_reclaim(pending, weight_allocation, pending_device_commit, available))
         return true;
 
     if (!weight_allocation || !max_ram_bytes_ || pending <= max_ram_bytes_) {
@@ -1478,7 +1488,7 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
             .push_back(state);
     }
     size_t host_left = 0;
-    if (host_bytes > 0 && !fits_host_capacity(host_bytes, true, 0, host_left)) {
+    if (host_bytes > 0 && !fits_host_capacity_after_prefetch_reclaim(host_bytes, true, 0, host_left)) {
         // Reserve RAM for tensors the compute device cannot read directly from a device buffer.
         std::unordered_set<const ggml_tensor*> view_bases;
         for (auto* state : required_states) {
@@ -1658,11 +1668,21 @@ sd::weights::ReadTarget ModelManager::read_target(const TensorState& state, ggml
     return target;
 }
 
-bool ModelManager::load_tensors(const std::vector<TensorState*>& states) {
+bool ModelManager::load_tensors(const std::vector<TensorState*>& states,
+                               const std::vector<TensorState*>& need_alloc,
+                               uintptr_t prefetch_owner) {
+    // Collected after mmap and shared reuse, need_alloc contains the destinations safe to overwrite.
+    std::unordered_set<TensorState*> writable;
+    if (prefetch_owner)
+        writable.insert(need_alloc.begin(), need_alloc.end());
     std::vector<sd::weights::ReadTarget> targets;
     targets.reserve(states.size());
     for (auto* state : states) {
-        if (state != nullptr)
+        if (!state)
+            continue;
+        if (const auto* source = writable.count(state) ? prefetched_file_tensor(prefetch_owner, *state) : nullptr)
+            ggml_backend_tensor_copy(source, state->tensor);
+        else
             targets.push_back(read_target(*state, state->tensor));
     }
     if (!sd::weights::read_weights(targets))
@@ -1962,6 +1982,8 @@ size_t ModelManager::compute_backend_resident_bytes(ggml_backend_t compute_backe
                     add_buffer(block->buffer);
                 }
             }
+            if (const auto& file = entry.second->file; file && file->device)
+                add_buffer(file->device->buffer);
         }
     }
     return total_size;
@@ -2056,65 +2078,6 @@ void ModelManager::release_compute_backend_params(const std::vector<ggml_tensor*
         return;
     }
     finish_compute_backend_usage(required_states);
-}
-
-WeightResidencyInfo ModelManager::inspect_compute_backend_params(
-    const std::vector<ggml_tensor*>& tensors) const {
-    WeightResidencyInfo info;
-    std::vector<TensorState*> states;
-    if (!resolve_required_tensor_states(tensors, states)) {
-        return info;
-    }
-
-    ggml_backend_t prefetch_compute_backend = nullptr;
-    bool has_missing_params                 = false;
-    bool prefetch_candidate                 = true;
-    bool single_prefetch_buffer             = true;
-    for (TensorState* state : states) {
-        if (state == nullptr || should_ignore(*state) ||
-            (state->sources.empty() && is_optional_missing_tensor(state->name))) {
-            continue;
-        }
-        if (compute_params_resident(*state)) {
-            continue;
-        }
-        has_missing_params = true;
-        // A merged weight uploads from its RAM cache; an INT8 pair without one stages synchronously.
-        const bool cached = reusable_lora_weight(*state) != nullptr;
-        if (state->usage_op == GGML_OP_CUSTOM || (has_lora_int8_pair(*state) && !cached)) {
-            single_prefetch_buffer = false;
-        }
-        if (split_buffer_type_for(*state) != nullptr) {
-            prefetch_candidate = false;
-        }
-        if ((!cached && (state->compute_backend == state->params_backend() || state->param_source() != ParamSource::Backend)) ||
-            state->compute_backend == nullptr || sd_backend_is_cpu(state->compute_backend)) {
-            prefetch_candidate = false;
-            continue;
-        }
-        if (prefetch_compute_backend == nullptr) {
-            prefetch_compute_backend = state->compute_backend;
-        } else if (prefetch_compute_backend != state->compute_backend) {
-            prefetch_candidate = false;
-        }
-    }
-    info.missing_bytes = compute_backend_alloc_size(states, true);
-    if (has_missing_params && prefetch_candidate && prefetch_compute_backend != nullptr) {
-        ggml_backend_dev_t device = ggml_backend_get_device(prefetch_compute_backend);
-        if (device != nullptr) {
-            ggml_backend_dev_props props{};
-            ggml_backend_dev_get_props(device, &props);
-            info.async_prefetch_supported = props.caps.async;
-        }
-        if (info.async_prefetch_supported && single_prefetch_buffer && info.missing_bytes > 0 &&
-            (sd_backend_is(prefetch_compute_backend, "CUDA") || sd_backend_is(prefetch_compute_backend, "ROCm"))) {
-            auto buft = ggml_backend_get_default_buffer_type(prefetch_compute_backend);
-            if (info.missing_bytes <= std::min(MAX_RESIDENCY_BLOCK_BYTES, ggml_backend_buft_get_max_size(buft))) {
-                info.single_prefetch_buffer_type = buft;
-            }
-        }
-    }
-    return info;
 }
 
 void ModelManager::register_runtime_owner(uintptr_t owner_id) {
