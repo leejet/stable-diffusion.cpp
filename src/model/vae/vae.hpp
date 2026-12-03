@@ -26,6 +26,13 @@ protected:
                                        const sd::Tensor<float>& z,
                                        bool decode_graph) = 0;
 
+    void log_compute_failure(const char* message) const {
+        if (capacity_failure_recoverable && last_compute_status() == GGML_STATUS_ALLOC_FAILED)
+            LOG_INFO("%s", message);
+        else
+            LOG_ERROR("%s", message);
+    }
+
     virtual bool supports_temporal_tiling(VAETemporalDirection direction) const {
         SD_UNUSED(direction);
         return false;
@@ -143,7 +150,7 @@ protected:
                 decode_graph ? VAETemporalDirection::DECODE : VAETemporalDirection::ENCODE,
                 tiling_params);
             if (output_tile.empty()) {
-                LOG_ERROR("%s", error_message);
+                log_compute_failure(error_message);
                 return sd::Tensor<float>();
             }
             return output_tile;
@@ -362,7 +369,7 @@ public:
         }
 
         if (output.empty()) {
-            LOG_ERROR("vae decode compute failed");
+            log_compute_failure("vae decode compute failed");
             return {};
         }
         if (scale_input) {

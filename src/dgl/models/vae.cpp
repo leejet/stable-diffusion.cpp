@@ -185,6 +185,12 @@ namespace sd::dgl::models {
         auto tiling_params                = first_stage_model->resolve_tiling_params(vae_tiling_params);
         const bool prefer_temporal_tiling = decode_video && latents.dim() == 5 && latents.shape()[2] > 1 &&
                                             first_stage_model->can_temporal_tile_decode();
+        // Allocation failures are retried with smaller tiles below, so they are not errors yet.
+        struct Recoverable {
+            ::VAE& vae;
+            ~Recoverable() { vae.set_capacity_failure_recoverable(false); }
+        } recoverable{*first_stage_model};
+        first_stage_model->set_capacity_failure_recoverable(true);
         for (;;) {
             int tile_size_w = static_cast<int>(latents.shape()[0]);
             int tile_size_h = static_cast<int>(latents.shape()[1]);
