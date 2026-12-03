@@ -1649,16 +1649,15 @@ static bool is_base64(unsigned char c) {
     return std::isalnum(c) || c == '+' || c == '/';
 }
 
-static std::vector<uint8_t> decode_base64_bytes(const std::string& encoded_string) {
-    int in_len = static_cast<int>(encoded_string.size());
+static std::vector<uint8_t> decode_base64_bytes(std::string_view encoded_string) {
     int i      = 0;
     int j      = 0;
-    int in_    = 0;
+    size_t in_ = 0;
     uint8_t char_array_4[4];
     uint8_t char_array_3[3];
     std::vector<uint8_t> ret;
 
-    while (in_len-- && encoded_string[in_] != '=' && is_base64(encoded_string[in_])) {
+    while (in_ < encoded_string.size() && encoded_string[in_] != '=' && is_base64(encoded_string[in_])) {
         char_array_4[i++] = encoded_string[in_];
         in_++;
         if (i == 4) {
@@ -1696,6 +1695,24 @@ static std::vector<uint8_t> decode_base64_bytes(const std::string& encoded_strin
     }
 
     return ret;
+}
+
+bool decode_base64_bytes_strict(std::string_view encoded, std::vector<uint8_t>& bytes) {
+    if (encoded.size() % 4 != 0)
+        return false;
+    const auto data = encoded.substr(0, encoded.find('='));
+    if (data.find_first_not_of(k_base64_chars) != std::string_view::npos)
+        return false;
+    if (data.size() != encoded.size()) {
+        const auto padding = encoded.substr(data.size());
+        if (padding != "=" && padding != "==")
+            return false;
+        const auto last_digit = k_base64_chars.find(data.back());
+        if (last_digit % (padding.size() == 1 ? 4 : 16) != 0)
+            return false;
+    }
+    bytes = decode_base64_bytes(data);
+    return true;
 }
 
 bool decode_base64_image(const std::string& encoded_input,

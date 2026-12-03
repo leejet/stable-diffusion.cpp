@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "async_jobs.h"
+#include "common/common.h"
 
 namespace {
     namespace fs   = std::filesystem;
@@ -102,6 +103,38 @@ namespace {
     }
 }
 
+static std::vector<DglJobInput> parse_dgl_inputs(const json& inputs) {
+    if (!inputs.is_object())
+        throw std::invalid_argument("Expected inputs to be an object");
+    std::vector<DglJobInput> parsed;
+    parsed.reserve(inputs.size());
+    for (const auto& [name, input] : inputs.items()) {
+        if (name.empty() || name.find('\0') != std::string::npos)
+            throw std::invalid_argument("Expected a non-empty DGL input name without NUL bytes");
+        if (!input.is_object() || input.size() != 2 ||
+            !input.contains("type") || !input.at("type").is_string() || !input.contains("value"))
+            throw std::invalid_argument("DGL input '" + name + "' must be an object with a string type and a value");
+        const auto& type = input.at("type").get_ref<const std::string&>();
+        if (type != "string" && type != "bytes")
+            throw std::invalid_argument("DGL input '" + name + "' has an unsupported type");
+        const auto& value = input.at("value");
+        if (!value.is_string())
+            throw std::invalid_argument("DGL input '" + name + "' value must be a string");
+        const auto& text = value.get_ref<const std::string&>();
+        if (type == "string") {
+            if (text.find('\0') != std::string::npos)
+                throw std::invalid_argument("DGL string input '" + name + "' contains a NUL byte");
+            parsed.push_back({name, text});
+        } else {
+            std::vector<uint8_t> bytes;
+            if (!decode_base64_bytes_strict(text, bytes))
+                throw std::invalid_argument("DGL input '" + name + "' has invalid base64");
+            parsed.push_back({name, std::move(bytes)});
+        }
+    }
+    return parsed;
+}
+
 void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
     auto workspace = std::make_shared<DglWorkspace>(runtime.svr_params->dgl_dir);
     svr.Get("/sdcpp/v1/dgl/scripts", with_dgl_errors([workspace](const Request&, Response& res) {
@@ -160,14 +193,31 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
              }));
 
     svr.Post("/sdcpp/v1/dgl/jobs", with_dgl_errors([&runtime](const Request& req, Response& res) {
-                 auto source = json::parse(req.body).at("source").get<std::string>();
-                 if (source.empty() || !valid_source(source)) {
-                     send_error(res, 400, "Expected non-empty UTF-8 source");
+                 std::string source;
+                 std::vector<DglJobInput> inputs;
+                 try {
+                     auto body = json::parse(req.body);
+                     source    = std::move(body.at("source").get_ref<std::string&>());
+                     if (source.empty() || !valid_source(source)) {
+                         send_error(res, 400, "Expected non-empty UTF-8 source");
+                         return;
+                     }
+                     if (body.contains("inputs"))
+                         inputs = parse_dgl_inputs(body.at("inputs"));
+                 } catch (const std::invalid_argument& error) {
+                     send_error(res, 400, error.what());
+                     return;
+                 }
+                 const auto bindings = dgl_input_bindings(inputs);
+                 const auto status   = sd_dgl_check_inputs(source.c_str(), bindings.data(), bindings.size());
+                 if (status != SD_STATUS_OK) {
+                     send_error(res, status == SD_STATUS_OUT_OF_MEMORY ? 500 : 400, sd_dgl_error());
                      return;
                  }
                  auto job                     = std::make_shared<AsyncGenerationJob>();
                  job->kind                    = AsyncJobKind::Dgl;
                  job->dgl_source              = std::move(source);
+                 job->dgl_inputs              = std::move(inputs);
                  const auto origin            = req.get_header_value("Origin");
                  const bool loopback          = req.remote_addr == "127.0.0.1" || req.remote_addr == "::1" ||
                                                 req.remote_addr == "::ffff:127.0.0.1";

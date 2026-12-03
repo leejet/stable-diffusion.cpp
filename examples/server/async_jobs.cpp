@@ -262,6 +262,7 @@ bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
     job.model.reset();
     job.request_body = nullptr;
     job.dgl_source.clear();
+    job.dgl_inputs.clear();
     job.cancel_requested.store(true);
     job.status       = AsyncJobStatus::Cancelled;
     job.completed_at = unix_timestamp_now_ms();
@@ -747,21 +748,36 @@ void configure_server_file_access(ServerModels& models, const SDSvrParams& param
         throw std::runtime_error(sd_get_last_error());
 }
 
+std::vector<sd_dgl_input_t> dgl_input_bindings(const std::vector<DglJobInput>& inputs) {
+    std::vector<sd_dgl_input_t> bindings;
+    bindings.reserve(inputs.size());
+    for (const auto& input : inputs) {
+        sd_dgl_input_t binding{};
+        binding.name = input.name.c_str();
+        if (const auto* text = std::get_if<std::string>(&input.value)) {
+            binding.kind         = SD_DGL_INPUT_STRING;
+            binding.value.string = text->c_str();
+        } else {
+            const auto& bytes   = std::get<std::vector<uint8_t>>(input.value);
+            binding.kind        = SD_DGL_INPUT_BYTES;
+            binding.value.bytes = {bytes.data(), bytes.size()};
+        }
+        bindings.push_back(binding);
+    }
+    return bindings;
+}
+
 static sd_status_t execute_dgl_job(ServerRuntime& runtime,
                                    AsyncGenerationJob& job,
                                    json& result_info,
                                    std::string& error_message) {
     try {
         auto source                 = std::move(job.dgl_source);
+        auto inputs                 = std::move(job.dgl_inputs);
         sd_dgl_result_t* raw_result = nullptr;
         if (job.cancel_requested.load())
             return SD_STATUS_CANCELLED;
         if (job.dgl_allow_download && runtime.models->dgl_model_sources) {
-            const auto status = sd_dgl_check(source.c_str(), false);
-            if (status != SD_STATUS_OK) {
-                error_message = sd_dgl_error();
-                return status;
-            }
             sd::download::Events events;
             events.cancelled = [&job] { return job.cancel_requested.load(); };
             events.log       = [](const std::string& message) { LOG_INFO("%s", message.c_str()); };
@@ -771,6 +787,7 @@ static sd_status_t execute_dgl_job(ServerRuntime& runtime,
             if (!runtime.models->dgl_model_sources->prepare(source, events))
                 return SD_STATUS_CANCELLED;
         }
+        const auto bindings = dgl_input_bindings(inputs);
         {
             std::lock_guard<std::mutex> lock(*runtime.sd_ctx_mutex);
             if (job.cancel_requested.load())
@@ -781,13 +798,14 @@ static sd_status_t execute_dgl_job(ServerRuntime& runtime,
                 sd_dgl_ctx_cancel(ctx);
             });
             update_job_progress(job, "executing", "dgl");
-            const auto status = sd_dgl_run(ctx, source.c_str(), nullptr, 0, &raw_result);
+            const auto status = sd_dgl_run(ctx, source.c_str(), bindings.data(), bindings.size(), &raw_result);
             if (status != SD_STATUS_OK) {
                 error_message = sd_dgl_error();
                 return status;
             }
         }
         std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_free)> result(raw_result, sd_dgl_result_free);
+        inputs.clear();
         result_info = describe_dgl_result(result.get());
         return SD_STATUS_OK;
     } catch (const std::exception& error) {
