@@ -122,7 +122,8 @@ bool ModelManager::populate_prefetch_block(PrefetchBlock& block, PrefetchBuffer*
             return false;
         }
         if (host_capacity &&
-            !ensure_host_capacity(host_buffer ? bytes : 0, block.states, host_buffer, host_buffer || reuse_buffer ? 0 : bytes)) {
+            !ensure_host_capacity(host_buffer ? bytes : 0, block.states, host_buffer, host_buffer || reuse_buffer ? 0 : bytes,
+                                  HostCapacityPolicy::Optional)) {
             return false;
         }
     }
@@ -572,8 +573,7 @@ const ggml_tensor* ModelManager::prefetched_file_tensor(uintptr_t owner, TensorS
     return source == tensors.end() ? nullptr : source->second;
 }
 
-bool ModelManager::fits_host_capacity_after_prefetch_reclaim(size_t pending, bool weight_allocation,
-                                                            size_t pending_device_commit, size_t& available) {
+bool ModelManager::fits_host_capacity_after_prefetch_reclaim(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) {
     if (fits_host_capacity(pending, weight_allocation, pending_device_commit, available))
         return true;
 

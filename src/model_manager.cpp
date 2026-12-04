@@ -870,7 +870,7 @@ bool ModelManager::cache_merged_lora_weights(const ComputeStagingBlock& block) {
     size_t available   = 0;
     const bool spill   = lora_batch_spills_ != nullptr;
     // A completed batch needs its merged copy back. Outside the merge, caching is optional.
-    if (bytes == SIZE_MAX || !(spill ? ensure_host_capacity(bytes, {}, true, 0, true)
+    if (bytes == SIZE_MAX || !(spill ? ensure_host_capacity(bytes, {}, true, 0, HostCapacityPolicy::Optional)
                                      : fits_host_capacity(bytes, true, 0, available)))
         return !spill;
     host->buffer = copy_weights(host_buft, block.compute_backend, copies, bytes);
@@ -1096,9 +1096,12 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
             ggml_backend_buffer_t compute_buffer =
                 ggml_backend_alloc_ctx_tensors_from_buft(staging_ctx, staging_buft);
             if (compute_buffer == nullptr) {
-                capacity_failure = !ggml_backend_buft_is_host(staging_buft);
-                LOG_ERROR("model manager alloc compute params backend buffer failed, num_tensors = %zu",
-                          staged_tensors.size());
+                capacity_failure   = !ggml_backend_buft_is_host(staging_buft);
+                const auto message = sd_format("model manager failed to allocate a %zu-byte weight staging buffer on %s",
+                                               bytes, ggml_backend_name(compute_backend));
+                if (!capacity_failure)
+                    host_memory_error_ = message;
+                LOG_ERROR("%s", message.c_str());
                 ggml_free(staging_ctx);
                 return false;
             }
@@ -1391,7 +1394,8 @@ bool ModelManager::fits_host_capacity(size_t pending, bool weight_allocation, si
     constexpr size_t headroom = 1024ULL * 1024 * 1024;
     const size_t resident     = max_ram_bytes_ ? host_weight_bytes() : 0;
     available                 = weight_allocation && max_ram_bytes_ ? max_ram_bytes_ - std::min(max_ram_bytes_, resident) : SIZE_MAX;
-    const int64_t free_ram    = sd::backend_fit::available_ram_bytes();
+    const auto memory         = sd::backend_fit::available_host_memory();
+    const int64_t free_ram    = memory.available_bytes();
     if (free_ram >= 0) {
         const auto free_bytes = static_cast<uint64_t>(free_ram);
         available             = static_cast<size_t>(std::min<uint64_t>(
@@ -1400,7 +1404,7 @@ bool ModelManager::fits_host_capacity(size_t pending, bool weight_allocation, si
             return false;
     }
     if (pending_device_commit > 0) {
-        const int64_t free_commit = sd::backend_fit::available_commit_bytes();
+        const int64_t free_commit = memory.commit_bytes;
         if (free_commit >= 0) {
             const auto free_bytes = static_cast<uint64_t>(free_commit);
             const auto reserve    = pending_device_commit + std::min(headroom, SIZE_MAX - pending_device_commit);
@@ -1414,9 +1418,10 @@ bool ModelManager::fits_host_capacity(size_t pending, bool weight_allocation, si
     return pending <= available && (!max_ram_bytes_ || resident <= max_ram_bytes_);
 }
 
-bool ModelManager::ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation, size_t pending_device_commit, bool optional, const sd::weights::PriorityLimit* limit) {
-    size_t available = 0;
-    auto fits        = [&] { return fits_host_capacity(pending, weight_allocation, pending_device_commit, available); };
+bool ModelManager::ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation, size_t pending_device_commit, HostCapacityPolicy policy, const sd::weights::PriorityLimit* limit) {
+    size_t available    = 0;
+    auto fits           = [&] { return fits_host_capacity(pending, weight_allocation, pending_device_commit, available); };
+    const bool optional = policy == HostCapacityPolicy::Optional;
     host_memory_error_.clear();
     if (fits_host_capacity_after_prefetch_reclaim(pending, weight_allocation, pending_device_commit, available))
         return true;
@@ -1433,15 +1438,40 @@ bool ModelManager::ensure_host_capacity(size_t pending, const std::vector<Tensor
     if (optional) {
         return false;
     }
-    const size_t resident = host_weight_bytes();
-    host_memory_error_    = std::string(weight_allocation ? "RAM weight capacity exceeded. Requested " : "RAM graph capacity exceeded. Requested ") + std::to_string(pending) +
-                            " bytes, " + std::to_string(available) + " bytes available, " +
-                            std::to_string(resident) + " bytes resident";
+    const size_t resident            = host_weight_bytes();
+    const size_t pending_weights     = weight_allocation ? pending : 0;
+    const bool fits_configured_limit = max_ram_bytes_ == 0 ||
+                                       (resident <= max_ram_bytes_ && pending_weights <= max_ram_bytes_ - resident);
+    if (fits_configured_limit) {
+        const auto memory   = sd::backend_fit::available_host_memory();
+        const auto raw_free = memory.available_bytes();
+        // GGML's scheduler cannot report failure for all of its host allocations.
+        if (policy == HostCapacityPolicy::Advisory || raw_free < 0 || static_cast<uint64_t>(raw_free) >= pending) {
+            if (pending == 0 && pending_device_commit == 0)
+                return true;
+            LOG_WARN(
+                "host memory precheck estimated %zu bytes available for %zu host bytes and %zu pending device commit bytes "
+                "(latest available physical RAM %lld bytes, process commit %lld bytes). Trying allocation",
+                available, pending, pending_device_commit, static_cast<long long>(memory.physical_bytes),
+                static_cast<long long>(memory.commit_bytes));
+            return true;
+        }
+        available = static_cast<size_t>(raw_free);
+    }
+    const char* reason = policy == HostCapacityPolicy::Required && fits_configured_limit
+                             ? "Insufficient reported host memory for scheduler metadata"
+                             : "Configured host weight limit exceeded";
+    host_memory_error_ = std::string(reason) + ". Requested " + std::to_string(pending) +
+                         " bytes, " + std::to_string(available) + " bytes available, " +
+                         std::to_string(resident) + " bytes resident";
     if (max_ram_bytes_)
         host_memory_error_ += ", max_ram is " + std::to_string(max_ram_bytes_) + " bytes";
     if (pending_device_commit)
         host_memory_error_ += ", pending device commit is " + std::to_string(pending_device_commit) + " bytes";
-    LOG_ERROR("%s", host_memory_error_.c_str());
+    if (fits_configured_limit)
+        LOG_WARN("%s", host_memory_error_.c_str());
+    else
+        LOG_ERROR("%s", host_memory_error_.c_str());
     return false;
 }
 
@@ -1454,9 +1484,10 @@ bool ModelManager::set_max_ram(size_t bytes) {
     return false;
 }
 
-bool ModelManager::ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit) {
+bool ModelManager::ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit, bool require_available) {
     std::vector<TensorState*> states;
-    return resolve_required_tensor_states(protected_params, states) && ensure_host_capacity(pending, states, false, pending_device_commit);
+    const auto policy = require_available ? HostCapacityPolicy::Required : HostCapacityPolicy::Advisory;
+    return resolve_required_tensor_states(protected_params, states) && ensure_host_capacity(pending, states, false, pending_device_commit, policy);
 }
 
 bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
@@ -1586,10 +1617,13 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
             }
             ggml_backend_buffer_t buffer = cached_buffer ? cached_buffer.release() : ggml_backend_buft_alloc_buffer(params_buft, chunk_size);
             if (buffer == nullptr) {
-                LOG_ERROR("model manager alloc params backend buffer failed, size = %.2fMB",
-                          chunk_size / (1024.0 * 1024.0));
-                if (capacity_failure && !ggml_backend_buft_is_host(params_buft))
+                const auto message = sd_format("model manager failed to allocate a %zu-byte weight buffer from %s",
+                                               chunk_size, ggml_backend_buft_name(params_buft));
+                if (ggml_backend_buft_is_host(params_buft))
+                    host_memory_error_ = message;
+                else if (capacity_failure)
                     *capacity_failure = true;
+                LOG_ERROR("%s", message.c_str());
                 return false;
             }
             ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -1669,8 +1703,8 @@ sd::weights::ReadTarget ModelManager::read_target(const TensorState& state, ggml
 }
 
 bool ModelManager::load_tensors(const std::vector<TensorState*>& states,
-                               const std::vector<TensorState*>& need_alloc,
-                               uintptr_t prefetch_owner) {
+                                const std::vector<TensorState*>& need_alloc,
+                                uintptr_t prefetch_owner) {
     // Collected after mmap and shared reuse, need_alloc contains the destinations safe to overwrite.
     std::unordered_set<TensorState*> writable;
     if (prefetch_owner)
@@ -1996,10 +2030,7 @@ ModelManager::RAMBudget ModelManager::available_ram_for_fit() const {
     const size_t reclaimable = sd::weights::reclaimable_bytes(residency_snapshot(request, nullptr), request);
     const auto resident      = host_weight_bytes();
     const auto fixed         = resident - std::min(resident, reclaimable);
-    int64_t free             = sd::backend_fit::available_ram_bytes();
-    const auto commit        = sd::backend_fit::available_commit_bytes();
-    if (commit >= 0)
-        free = free < 0 ? commit : std::min(free, commit);
+    const int64_t free       = sd::backend_fit::available_host_memory().available_bytes();
     constexpr size_t reserve = 1024ULL * 1024 * 1024;
     size_t available         = free < 0 ? 0 : size_t(std::max<int64_t>(free - reserve, 0));
     available += std::min(reclaimable, SIZE_MAX - available);
@@ -2234,9 +2265,11 @@ bool ModelManager::ensure_compute_backend_capacity(
                 if (backend == request.compute_backend)
                     continue;
                 const auto pending = request.pending_allocation_bytes;
-                const DeviceMemoryRequest peer{backend, request.owner_id,
-                                               pending > SIZE_MAX - missing ? SIZE_MAX : pending + missing,
-                                               request.runtime_resident_bytes, limit};
+                DeviceMemoryRequest peer{backend, request.owner_id,
+                                         pending > SIZE_MAX - missing ? SIZE_MAX : pending + missing,
+                                         request.runtime_resident_bytes, limit};
+                peer.quiet       = request.quiet;
+                peer.recoverable = request.recoverable;
                 if (!ensure_device_capacity(peer, {}, preferred_eviction_order, protected_weights, device_memory_error))
                     return false;
             }

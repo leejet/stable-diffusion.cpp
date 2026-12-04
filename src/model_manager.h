@@ -279,7 +279,10 @@ private:
     sd::weights::Snapshot residency_snapshot(const sd::weights::Request& plan, ggml_backend_t backend) const;
     bool fits_host_capacity(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) const;
     bool fits_host_capacity_after_prefetch_reclaim(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available);
-    bool ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation = true, size_t pending_device_commit = 0, bool optional = false, const sd::weights::PriorityLimit* limit = nullptr);
+    enum class HostCapacityPolicy { Advisory,
+                                    Required,
+                                    Optional };
+    bool ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation = true, size_t pending_device_commit = 0, HostCapacityPolicy policy = HostCapacityPolicy::Advisory, const sd::weights::PriorityLimit* limit = nullptr);
     bool alloc_params_buffers(const std::vector<TensorState*>& states,
                               const std::vector<TensorState*>& required_states,
                               std::vector<ParamsStorageBlock*>& created_storage_blocks,
@@ -441,7 +444,7 @@ public:
     bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors,
                                 ggml_backend_t compute_backend) override;
     bool prepare_params(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) override;
-    bool ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit = 0) override;
+    bool ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit = 0, bool require_available = false) override;
     void register_runtime_owner(uintptr_t owner_id) override;
     void remove_runtime_owner(uintptr_t owner_id) override;
     bool fits_compute_backend_capacity(const DeviceMemoryRequest& request,
@@ -587,8 +590,8 @@ public:
     void update_runtime_residency(uintptr_t owner, ggml_backend_t backend, size_t bytes) override {
         manager_->update_runtime_residency(owner, backend, bytes);
     }
-    bool ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit = 0) override {
-        return manager_->ensure_host_memory(pending, protected_params, pending_device_commit);
+    bool ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit = 0, bool require_available = false) override {
+        return manager_->ensure_host_memory(pending, protected_params, pending_device_commit, require_available);
     }
     bool ensure_compute_backend_capacity(const DeviceMemoryRequest& request,
                                          const std::vector<ggml_tensor*>& required,
