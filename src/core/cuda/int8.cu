@@ -505,6 +505,28 @@ namespace SD_CUDA_NAMESPACE {
             return cuda_last_error();
         }
 
+        // Signed-nibble W4A4 weights decode exactly like the int8 model's
+        // weight bytes; the column scale stays separate, as for W4A8.
+        static __global__ void decode_w4a4(const uint32_t* __restrict__ packed, uint64_t* __restrict__ decoded, int64_t quads) {
+            const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= quads) {
+                return;
+            }
+            auto pair = [](uint32_t byte) {
+                const uint32_t lo = byte & 15, hi = (byte >> 4) & 15;
+                return uint64_t(uint8_t(int((lo ^ 8) - 8))) | (uint64_t(uint8_t(int((hi ^ 8) - 8))) << 8);
+            };
+            const uint32_t b = packed[i];
+            decoded[i]       = pair(b) | (pair(b >> 8) << 16) | (pair(b >> 16) << 32) | (pair(b >> 24) << 48);
+        }
+
+        static CUDAError decode_w4a4_weights(const SDI8Operation& op, int8_t* decoded, CUDAStream stream) {
+            const int64_t quads = op.k() * op.weight->ne[1] / 8;
+            decode_w4a4<<<unsigned((quads + 255) / 256), 256, 0, stream>>>(
+                reinterpret_cast<const uint32_t*>(op.weight->data), reinterpret_cast<uint64_t*>(decoded), quads);
+            return cuda_last_error();
+        }
+
         static bool supports(ggml_backend_dev_t device, const ggml_tensor* node, void*) {
             SDI8Operation op;
             if (!sd_ggml_i8_describe(node, &op) || !aligned(node))
@@ -743,10 +765,13 @@ namespace SD_CUDA_NAMESPACE {
             total += (bytes + 255) / 256 * 256;
             return offset;
         }
-        static ggml_status prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void*) {
+        static ggml_status prepare_impl(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void*,
+                                        const SDI8Operation* w4op) {
             const auto* dst = nodes[count - 1];
-            SDI8Operation op;
-            const bool mat = sd_ggml_i8_describe(nodes[0], &op);
+            SDI8Operation op = {};
+            const bool mat   = w4op ? true : sd_ggml_i8_describe(nodes[0], &op);
+            if (w4op)
+                op = *w4op;
             auto* p        = new Plan{};
             *state         = p;
             auto device    = ggml_backend_get_device(backend);
@@ -1031,7 +1056,8 @@ namespace SD_CUDA_NAMESPACE {
                 up, stride, stride, xs, ws, nullptr, 0.f, 1.f, 0.f, nullptr, nullptr);
             return cuda_last_error();
         }
-        static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*) {
+        static ggml_status execute_impl(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*,
+                                        const SDI8Operation* w4op) {
             const auto& p = *static_cast<const Plan*>(state);
             ggml_ext_gpu_context context;
             if (!cuda_context(execution->backend, &context) || context.device != p.device.device)
@@ -1040,8 +1066,10 @@ namespace SD_CUDA_NAMESPACE {
             auto* scratch   = execution->workspace ? static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace)) : nullptr;
             auto scratch_at = [scratch](size_t offset) { return scratch ? scratch + offset : nullptr; };
             auto* dst       = nodes[count - 1];
-            SDI8Operation op;
-            const bool mat       = sd_ggml_i8_describe(nodes[0], &op);
+            SDI8Operation op     = {};
+            const bool mat       = w4op ? true : sd_ggml_i8_describe(nodes[0], &op);
+            if (w4op)
+                op = *w4op;
             const auto* residual = p.kind == GATED_RESIDUAL ? residual_input(nodes[1], dst) : nullptr;
             bool alias           = false;
             for (int i = 0; i < count; ++i)
@@ -1091,7 +1119,12 @@ namespace SD_CUDA_NAMESPACE {
                 if (error != cuda_success || cuda_last_error() != cuda_success)
                     return GGML_STATUS_FAILED;
                 const auto* weight = static_cast<const int8_t*>(op.weight->data);
-                if (op.codebook && !p.chunk_cols) {
+                if (op.w4a4 && !p.chunk_cols) {
+                    auto* decoded = reinterpret_cast<int8_t*>(scratch_at(p.decoded_weight));
+                    if (decode_w4a4_weights(op, decoded, stream) != cuda_success)
+                        return GGML_STATUS_FAILED;
+                    weight = decoded;
+                } else if (op.codebook && !p.chunk_cols) {
                     auto* decoded = reinterpret_cast<int8_t*>(scratch_at(p.decoded_weight));
                     if (decode_w4a8_weights(op, decoded, 0, p.n, stream) != cuda_success)
                         return GGML_STATUS_FAILED;
@@ -1201,6 +1234,45 @@ namespace SD_CUDA_NAMESPACE {
                 error = cuda_copy_async(dst->data, output, ggml_nbytes(dst), stream);
             return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
+
+        static ggml_status prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void* user_data) {
+            return prepare_impl(backend, nodes, count, state, workspace, user_data, nullptr);
+        }
+        static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void* user_data) {
+            return execute_impl(execution, nodes, count, state, user_data, nullptr);
+        }
+#if defined(SD_CUDA_VENDOR_HIP)
+        static bool w4a4_forced() {
+            static const bool forced = [] { const char* v = std::getenv("GGML_CUDA_W4_FORCE_DP4A"); return v && std::atoi(v); }();
+            return forced;
+        }
+        static bool describe_w4a4(const ggml_tensor* node, SDI8Operation* op) {
+            SDW4Operation w4;
+            if (!sd_ggml_w4_describe(node, &w4) || w4.input->type != GGML_TYPE_I8)
+                return false;
+            *op = {w4.weight, w4.input, nullptr, w4.weight_scale, w4.bias, 0, true, nullptr, nullptr, true};
+            return true;
+        }
+        static bool w4a4_supports(ggml_backend_dev_t device, const ggml_tensor* node, void*) {
+            SDI8Operation op;
+            if (w4a4_forced() || !describe_w4a4(node, &op) || !aligned(node) || !aligned(op.weight, 8) || !aligned(op.input, 8))
+                return false;
+            const int64_t k = op.k(), n = node->ne[0], rows = ggml_nrows(node);
+            return k % 64 == 0 && k <= INT_MAX && n <= INT_MAX && rows <= INT_MAX - 3 && cuda_device_info(device).device >= 0;
+        }
+        static ggml_status w4a4_prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void* user_data) {
+            SDI8Operation op;
+            if (!describe_w4a4(nodes[0], &op))
+                return GGML_STATUS_FAILED;
+            return prepare_impl(backend, nodes, count, state, workspace, user_data, &op);
+        }
+        static ggml_status w4a4_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void* user_data) {
+            SDI8Operation op;
+            if (!describe_w4a4(nodes[0], &op))
+                return GGML_STATUS_FAILED;
+            return execute_impl(execution, nodes, count, state, user_data, &op);
+        }
+#endif
 
 #if defined(SD_CUDA_VENDOR_HIP)
         struct SplitConvrotPlan {
@@ -1355,6 +1427,19 @@ namespace SD_CUDA_NAMESPACE {
         desc.prepare   = sd_i8_cuda::split_convrot_prepare;
         desc.execute   = sd_i8_cuda::split_convrot_execute;
         desc.destroy   = sd_i8_cuda::split_convrot_destroy;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#endif
+#if defined(SD_CUDA_VENDOR_HIP)
+        desc.name      = "sd.linear_w4a4." SD_CUDA_NAME ".v1";
+        desc.custom_op = sd_ggml_w4_op();
+        desc.priority  = 200;
+        desc.supports  = sd_i8_cuda::w4a4_supports;
+        desc.preferred = nullptr;
+        desc.match     = nullptr;
+        desc.optimize  = nullptr;
+        desc.prepare   = sd_i8_cuda::w4a4_prepare;
+        desc.execute   = sd_i8_cuda::w4a4_execute;
+        desc.destroy   = sd_i8_cuda::destroy;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 #endif
     }
