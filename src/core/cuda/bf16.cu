@@ -18,9 +18,6 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 
-#include <cuda_bf16.h>
-#include <stdint.h>
-
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 
 __device__ __forceinline__ uint16_t custom_float2bf16_bits_rn(float f) {
@@ -36,10 +33,10 @@ __device__ __forceinline__ uint16_t custom_float2bf16_bits_rn(float f) {
 }
 
 __device__ __forceinline__ __nv_bfloat162 __float22bfloat162_rn(const float2 a) {
-    auto low  = custom_float2bf16_bits_rn(a.x);
+    auto low = custom_float2bf16_bits_rn(a.x);
     auto high = custom_float2bf16_bits_rn(a.y);
     auto packed = (static_cast<uint32_t>(high) << 16) | static_cast<uint32_t>(low);
-    return *reinterpret_cast<__nv_bfloat162 *>(&packed);
+    return *reinterpret_cast<__nv_bfloat162*>(&packed);
 }
 
 #endif
