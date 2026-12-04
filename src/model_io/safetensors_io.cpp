@@ -277,8 +277,8 @@ bool read_safetensors_file(const std::string& file_path,
                     ComfyQuantConfig config;
                     config.format            = format;
                     config.convrot           = item.value().value("convrot", false);
-                    config.group_size        = item.value().value("convrot_groupsize", 0);
-                    config.weight_group_size = item.value().value("group_size", 0);
+                    config.group_size        = item.value().value("convrot_groupsize", config.convrot ? 256 : 0);
+                    config.weight_group_size = item.value().value("group_size", config.format == "asym_w4a8_int8" ? 16 : 0);
                     if (config.format == "convrot_w4a4" || config.format == "asym_w4a8_int8") {
                         // Packed W4 formats imply rotation, including exports without the INT8 convrot flag.
                         config.convrot    = true;

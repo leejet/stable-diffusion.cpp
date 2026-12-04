@@ -244,7 +244,7 @@ bool ModelLoader::parse_file(const std::string& file_path, const std::string& pr
         return init_from_safetensors_index_file(file_path, prefix);
     } else if (is_safetensors_file(file_path)) {
         LOG_INFO("load %s using safetensors format", file_path.c_str());
-        return init_from_safetensors_file(file_path, prefix) && validate_int8_tensorwise_scales();
+        return init_from_safetensors_file(file_path, prefix);
     } else if (is_torch_zip_file(file_path)) {
         LOG_INFO("load %s using torch zip format", file_path.c_str());
         return init_from_torch_zip_file(file_path, prefix);

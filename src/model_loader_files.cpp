@@ -188,6 +188,9 @@ bool ModelLoader::add_file_impl(const std::string& path, const std::string& pref
         *existing = std::move(record);
     }
     rebuild_catalog();
+    if (!validate_int8_tensorwise_scales()) {
+        return false;
+    }
     return true;
 }
 
