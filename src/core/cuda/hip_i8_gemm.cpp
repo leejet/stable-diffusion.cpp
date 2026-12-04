@@ -146,12 +146,19 @@ namespace sd_hip {
         float best = blas_unsupported ? std::numeric_limits<float>::infinity() : baseline * 0.95f;
         for (int i = 0; i < count; ++i) {
             const auto& candidate = choices[i];
-            if (candidate.state != HIPBLAS_STATUS_SUCCESS || candidate.workspaceSize != 0 ||
-                plan.run(handle, gemm, candidate.algo) != HIPBLAS_STATUS_SUCCESS)
+            if (candidate.state != HIPBLAS_STATUS_SUCCESS || candidate.workspaceSize != 0)
                 continue;
-            const float ms = timer.measure(gemm.stream, [&] { return plan.run(handle, gemm, candidate.algo); });
-            if (timer.sync_error != hipSuccess)
-                return HIPBLAS_STATUS_EXECUTION_FAILED;
+            auto status = plan.run(handle, gemm, candidate.algo);
+            float ms    = 0.f;
+            if (status == HIPBLAS_STATUS_SUCCESS) {
+                ms = timer.measure(gemm.stream, [&] { return status = plan.run(handle, gemm, candidate.algo); });
+                if (timer.sync_error != hipSuccess)
+                    return HIPBLAS_STATUS_EXECUTION_FAILED;
+            }
+            if (hip_i8_gemm_unsupported(status))
+                continue;
+            if (status != HIPBLAS_STATUS_SUCCESS)
+                return status;
             if (ms > 0.f && ms < best) {
                 best        = ms;
                 plan.algo   = candidate.algo;
