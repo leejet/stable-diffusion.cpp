@@ -473,6 +473,56 @@ namespace SD_CUDA_NAMESPACE {
             }
         }
 
+        static bool run_i8_dot(CUDAStream stream, const void* weight, const int8_t* input, int32_t* output, int64_t k, int64_t n, int64_t rows) {
+            const dim3 grid(unsigned(std::min<int64_t>((n + 31) / 32, 65535)), unsigned(std::min<int64_t>((rows + 31) / 32, 65535)));
+            mul_mat_i8_dot<<<grid, dim3(16, 16), 0, stream>>>(static_cast<const int*>(weight),
+                                                              reinterpret_cast<const int*>(input), output, k / 4, n, rows);
+            return cuda_last_error() == cuda_success;
+        }
+
+#if !defined(SD_CUDA_VENDOR_MUSA)
+        static void* i8_blas_handle(ggml_backend_t backend) {
+            auto reg   = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            auto query = reinterpret_cast<ggml_ext_gpu_blas_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_gpu_blas_v1"));
+            return query ? query(backend) : nullptr;
+        }
+
+        static bool run_i8_blas(const ggml_ext_gpu_context& context, void* handle, const void* weight, const int8_t* input, int32_t* output, int64_t k, int64_t n, int64_t rows, int64_t padded) {
+            if (!handle)
+                return false;
+            auto stream = static_cast<CUDAStream>(context.stream);
+#if defined(SD_CUDA_VENDOR_HIP)
+            const HipI8Gemm gemm{int(n), int(padded), int(k), weight, input, output, static_cast<hipblasHandle_t>(handle), stream};
+#ifdef SD_HIP_I8_LT
+            const auto lt_status = hip_i8_gemm_lt(context.device, gemm);
+            if (!hip_i8_gemm_unsupported(lt_status))
+                return lt_status == HIPBLAS_STATUS_SUCCESS && cuda_last_error() == cuda_success;
+            const auto lt_error = cuda_last_error();
+            if (lt_error != cuda_success && lt_error != hipErrorNotSupported)
+                return false;
+#endif
+            const auto status                  = gemm.run_hipblas();
+            const bool success                 = status == HIPBLAS_STATUS_SUCCESS;
+            const bool unsupported             = hip_i8_gemm_unsupported(status);
+            constexpr auto runtime_unsupported = hipErrorNotSupported;
+#else
+            const int32_t alpha = 1, beta = 0;
+            const auto status                  = cublasGemmEx(static_cast<cublasHandle_t>(handle), CUBLAS_OP_T, CUBLAS_OP_N,
+                                                              int(n), int(padded), int(k), &alpha,
+                                                              weight, CUDA_R_8I, int(k), input, CUDA_R_8I, int(k),
+                                                              &beta, output, CUDA_R_32I, int(n), CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            const bool success                 = status == CUBLAS_STATUS_SUCCESS;
+            const bool unsupported             = status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH;
+            constexpr auto runtime_unsupported = cudaErrorNotSupported;
+#endif
+            const auto error = cuda_last_error();
+            if (success)
+                return error == cuda_success;
+            return unsupported && (error == cuda_success || error == runtime_unsupported) &&
+                   run_i8_dot(stream, weight, input, output, k, n, rows);
+        }
+#endif
+
         static __global__ void decode_w4a8(const uint8_t* packed, const float* codebook, const uint8_t* scales, int8_t* decoded, int64_t groups) {
             const int64_t stride = int64_t(blockDim.x) * gridDim.x;
             for (int64_t g = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; g < groups; g += stride) {
@@ -765,27 +815,26 @@ namespace SD_CUDA_NAMESPACE {
             total += (bytes + 255) / 256 * 256;
             return offset;
         }
-        static ggml_status prepare_impl(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void*,
-                                        const SDI8Operation* w4op) {
-            const auto* dst = nodes[count - 1];
+        static ggml_status prepare_impl(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void*, const SDI8Operation* w4op) {
+            const auto* dst  = nodes[count - 1];
             SDI8Operation op = {};
             const bool mat   = w4op ? true : sd_ggml_i8_describe(nodes[0], &op);
             if (w4op)
                 op = *w4op;
-            auto* p        = new Plan{};
-            *state         = p;
-            auto device    = ggml_backend_get_device(backend);
-            p->device      = cuda_device_info(device);
-            p->kind        = !mat ? QUANTIZE : count == 3              ? (dst->op == GGML_OP_ADD ? GATED_RESIDUAL : SWIGLU_QUANTIZE)
-                                           : count == 1                ? MAT
-                                           : dst->op == GGML_OP_CONCAT ? CONCAT
-                                                                       : GATED;
-            p->k           = mat ? op.k() : dst->ne[0];
-            p->n           = mat ? nodes[0]->ne[0] : 0;
-            p->rows        = mat ? ggml_nrows(nodes[0]) : ggml_nrows(dst->src[0]);
-            p->padded      = (p->rows + 3) / 4 * 4;
-            p->group       = mat ? op.group_size : 0;
-            p->situ        = (p->kind == GATED || p->kind == SWIGLU_QUANTIZE) && ggml_get_glu_op(nodes[1]) == GGML_GLU_OP_SITU;
+            auto* p     = new Plan{};
+            *state      = p;
+            auto device = ggml_backend_get_device(backend);
+            p->device   = cuda_device_info(device);
+            p->kind     = !mat ? QUANTIZE : count == 3              ? (dst->op == GGML_OP_ADD ? GATED_RESIDUAL : SWIGLU_QUANTIZE)
+                                        : count == 1                ? MAT
+                                        : dst->op == GGML_OP_CONCAT ? CONCAT
+                                                                    : GATED;
+            p->k        = mat ? op.k() : dst->ne[0];
+            p->n        = mat ? nodes[0]->ne[0] : 0;
+            p->rows     = mat ? ggml_nrows(nodes[0]) : ggml_nrows(dst->src[0]);
+            p->padded   = (p->rows + 3) / 4 * 4;
+            p->group    = mat ? op.group_size : 0;
+            p->situ     = (p->kind == GATED || p->kind == SWIGLU_QUANTIZE) && ggml_get_glu_op(nodes[1]) == GGML_GLU_OP_SITU;
             if (!mat)
                 sd_ggml_convrot_describe(dst, &p->group);
             size_t total = 0;
@@ -1056,18 +1105,17 @@ namespace SD_CUDA_NAMESPACE {
                 up, stride, stride, xs, ws, nullptr, 0.f, 1.f, 0.f, nullptr, nullptr);
             return cuda_last_error();
         }
-        static ggml_status execute_impl(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*,
-                                        const SDI8Operation* w4op) {
+        static ggml_status execute_impl(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*, const SDI8Operation* w4op) {
             const auto& p = *static_cast<const Plan*>(state);
             ggml_ext_gpu_context context;
             if (!cuda_context(execution->backend, &context) || context.device != p.device.device)
                 return GGML_STATUS_FAILED;
-            auto stream     = static_cast<CUDAStream>(context.stream);
-            auto* scratch   = execution->workspace ? static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace)) : nullptr;
-            auto scratch_at = [scratch](size_t offset) { return scratch ? scratch + offset : nullptr; };
-            auto* dst       = nodes[count - 1];
-            SDI8Operation op     = {};
-            const bool mat       = w4op ? true : sd_ggml_i8_describe(nodes[0], &op);
+            auto stream      = static_cast<CUDAStream>(context.stream);
+            auto* scratch    = execution->workspace ? static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace)) : nullptr;
+            auto scratch_at  = [scratch](size_t offset) { return scratch ? scratch + offset : nullptr; };
+            auto* dst        = nodes[count - 1];
+            SDI8Operation op = {};
+            const bool mat   = w4op ? true : sd_ggml_i8_describe(nodes[0], &op);
             if (w4op)
                 op = *w4op;
             const auto* residual = p.kind == GATED_RESIDUAL ? residual_input(nodes[1], dst) : nullptr;
@@ -1136,13 +1184,6 @@ namespace SD_CUDA_NAMESPACE {
                 auto* gemm_output       = reinterpret_cast<float*>(static_cast<char*>(output) + prefix);
                 auto* accum             = reinterpret_cast<int32_t*>(scratch_at(p.accum));
                 const bool intermediate = p.kind == SWIGLU_QUANTIZE || (p.kind == GATED && !p.fused_activation);
-                auto run_dot = [&]() {
-                    const dim3 grid(unsigned(std::min<int64_t>((p.n + 31) / 32, 65535)), unsigned(std::min<int64_t>((p.rows + 31) / 32, 65535)));
-                    mul_mat_i8_dot<<<grid, dim3(16, 16), 0, stream>>>(reinterpret_cast<const int*>(weight),
-                                                                      reinterpret_cast<const int*>(quant), accum, p.k / 4, p.n, p.rows);
-                    return cuda_last_error() == cuda_success;
-                };
-                bool gemm_done = false;
 #ifdef SD_CUDA_I8_CUTLASS
                 if (p.chunk_cols) {
                     auto* decoded = reinterpret_cast<int8_t*>(scratch_at(p.decoded_weight));
@@ -1157,52 +1198,22 @@ namespace SD_CUDA_NAMESPACE {
                         if (status != GGML_STATUS_SUCCESS)
                             return status;
                     }
-                    gemm_done = true;
                 } else if (p.gemm) {
                     auto status = sd_cuda_i8_gemm_execute(p.gemm, quant, weight, scales, ws,
                                                           intermediate ? reinterpret_cast<float*>(accum) : gemm_output, scratch_at(p.gemm_offset), stream, bias);
                     if (status != GGML_STATUS_SUCCESS)
                         return status;
-                    gemm_done = true;
-                }
+                } else
 #endif
-                if (!gemm_done && !p.use_blas) {
-                    if (!run_dot())
-                        return GGML_STATUS_FAILED;
-                    gemm_done = true;
-                }
 #if !defined(SD_CUDA_VENDOR_MUSA)
-                if (!gemm_done) {
-                    auto reg        = ggml_backend_dev_backend_reg(ggml_backend_get_device(execution->backend));
-                    auto blas_query = reinterpret_cast<ggml_ext_gpu_blas_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_gpu_blas_v1"));
-                    auto handle     = blas_query ? blas_query(execution->backend) : nullptr;
-                    bool blas_ok    = handle != nullptr;
-#if defined(SD_CUDA_VENDOR_HIP)
-                    if (blas_ok) {
-                        const HipI8Gemm gemm{int(p.n), int(p.padded), int(p.k), weight, quant, accum,
-                                             static_cast<hipblasHandle_t>(handle), stream};
-#ifdef SD_HIP_I8_LT
-                        blas_ok = hip_i8_gemm_lt(context.device, gemm) || gemm.run_hipblas() == HIPBLAS_STATUS_SUCCESS;
-#else
-                        blas_ok = gemm.run_hipblas() == HIPBLAS_STATUS_SUCCESS;
+                    if (p.use_blas) {
+                    if (!run_i8_blas(context, i8_blas_handle(execution->backend), weight, quant, accum, p.k, p.n, p.rows, p.padded))
+                        return GGML_STATUS_FAILED;
+                } else
 #endif
-                    }
-#else
-                    if (blas_ok) {
-                        const int32_t alpha = 1, beta = 0;
-                        blas_ok = cublasGemmEx(static_cast<cublasHandle_t>(handle), CUBLAS_OP_T, CUBLAS_OP_N,
-                                               int(p.n), int(p.padded), int(p.k), &alpha,
-                                               weight, CUDA_R_8I, int(p.k), quant, CUDA_R_8I, int(p.k),
-                                               &beta, accum, CUDA_R_32I, int(p.n), CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
-                    }
-#endif
-                    if (!blas_ok) {
-                        (void)cuda_last_error();
-                        if (!run_dot())
-                            return GGML_STATUS_FAILED;
-                    }
+                    if (!run_i8_dot(stream, weight, quant, accum, p.k, p.n, p.rows)) {
+                    return GGML_STATUS_FAILED;
                 }
-#endif
                 const auto* values = reinterpret_cast<const float*>(accum);
                 if (p.kind == SWIGLU_QUANTIZE) {
                     if (p.fused_activation)
@@ -1343,9 +1354,7 @@ namespace SD_CUDA_NAMESPACE {
             ggml_ext_gpu_context context;
             if (!cuda_context(execution->backend, &context))
                 return GGML_STATUS_FAILED;
-            auto reg        = ggml_backend_dev_backend_reg(ggml_backend_get_device(execution->backend));
-            auto blas_query = reinterpret_cast<ggml_ext_gpu_blas_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_gpu_blas_v1"));
-            auto handle     = blas_query ? static_cast<hipblasHandle_t>(blas_query(execution->backend)) : nullptr;
+            auto handle = i8_blas_handle(execution->backend);
             if (!handle)
                 return GGML_STATUS_FAILED;
 
@@ -1354,15 +1363,8 @@ namespace SD_CUDA_NAMESPACE {
             auto* gate_accum  = reinterpret_cast<int32_t*>(scratch);
             auto* up_accum    = gate_accum + p.n * p.padded;
             const auto* input = static_cast<const int8_t*>(gate.input->data);
-            auto gemm         = [&](const SDI8Operation& op, int32_t* output) {
-                const HipI8Gemm g{int(p.n), int(p.padded), int(p.k), op.weight->data, input, output, handle, stream};
-#ifdef SD_HIP_I8_LT
-                if (hip_i8_gemm_lt(context.device, g))
-                    return true;
-#endif
-                return g.run_hipblas() == HIPBLAS_STATUS_SUCCESS;
-            };
-            if (!gemm(gate, gate_accum) || !gemm(up, up_accum))
+            if (!run_i8_blas(context, handle, gate.weight->data, input, gate_accum, p.k, p.n, p.rows, p.padded) ||
+                !run_i8_blas(context, handle, up.weight->data, input, up_accum, p.k, p.n, p.rows, p.padded))
                 return GGML_STATUS_FAILED;
 
             bool alias = false;
