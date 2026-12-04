@@ -111,7 +111,7 @@ namespace sd::backend_fit {
                                        host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&stats, &count) == KERN_SUCCESS;
         mach_port_deallocate(mach_task_self(), host);
         if (ok) {
-            return {((int64_t)stats.free_count + stats.inactive_count) * page_size};
+            return {static_cast<int64_t>((stats.free_count + uint64_t{stats.inactive_count}) * page_size)};
         }
 #endif
         return {};
