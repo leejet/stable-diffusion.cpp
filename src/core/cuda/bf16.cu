@@ -15,10 +15,10 @@
 #include "bf16_gemm.h"
 #endif
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+
 #include <cuda_bf16.h>
 #include <stdint.h>
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 
 __device__ __forceinline__ uint16_t custom_float2bf16_bits_rn(float f) {
     auto bits = __float_as_uint(f);
