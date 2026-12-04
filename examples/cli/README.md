@@ -49,12 +49,15 @@ before execution at debug level (`--log-level debug`).
 
 Run a [DGL program](../../docs/dgl.md) with `sd-cli -M dgl --script program.dgl`.
 DGL mode accepts the same logging options and sends logs to stderr.
-DGL mode registers a preview callback, so scripts that sample with a
-`preview(...)` observer write intermediate previews using `--preview-path`,
-`--preview-interval`, and `--preview-noisy` as in the other
-modes. The preview method is selected in the script: `preview()` uses
-projection, and `preview(decoder = ...)` decodes with the given decoder, so
-`--preview` is ignored in DGL mode.
+
+DGL mode registers a preview callback when `--preview` is enabled (i.e., set to any value other than `none` or a falsy boolean like `off`, `0`, or `false`). This allows scripts that sample with a `preview(...)` observer to write intermediate previews using `--preview-path`, `--preview-interval`, and `--preview-noisy` as in other modes.
+
+The specific preview method is selected in the script only. `preview()` uses projection, and `preview(decoder = ...)` decodes with the given decoder. Because of this:
+
+* Passing any method name (such as `--preview proj` or `--preview vae`) will enable previews, but it will also log a warning since the script overrides the method selection.
+* Using `--preview on` (or any truthy boolean value) enables previews without triggering the warning.
+* Setting `--preview none` or `--preview off` disables previews entirely.
+
 See [Automatic DGL model downloads](#automatic-dgl-model-downloads) to fetch
 missing model files.
 

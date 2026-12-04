@@ -367,9 +367,11 @@ void step_callback(int step, int frame_count, const sd_tensor_t* const* tensors,
             LOG_ERROR("save preview image to '%s' failed", path.u8string().c_str());
         }
     } else {
-        const int fps  = cli_params->preview_method == "proj" ? cli_params->preview_fps / 4 : cli_params->preview_fps;
-        auto path      = fs::u8path(cli_params->preview_path.empty() ? "preview.avi" : cli_params->preview_path);
-        auto extension = path.extension().u8string();
+        // DGL preview methods are selected in the script, so the --preview proj slowdown does not apply.
+        const bool proj_slowdown = cli_params->mode != DGL && cli_params->preview_method == "proj";
+        const int fps            = proj_slowdown ? cli_params->preview_fps / 4 : cli_params->preview_fps;
+        auto path                = fs::u8path(cli_params->preview_path.empty() ? "preview.avi" : cli_params->preview_path);
+        auto extension           = path.extension().u8string();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
         if (extension != ".avi" && extension != ".webm" && extension != ".webp" && extension != ".mp4")
             path.replace_extension(".avi");
@@ -541,6 +543,24 @@ bool save_results(const SDCliParams& cli_params,
     return sucessful_reults != 0;
 }
 
+// could reuse parse_strict_bool from util.cpp thre but it's not exposed
+bool parse_bool(const std::string& text, bool& value) {
+    std::string lowered = text;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+
+    if (lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on") {
+        value = true;
+        return true;
+    }
+    if (lowered == "0" || lowered == "false" || lowered == "no" || lowered == "off") {
+        value = false;
+        return true;
+    }
+    return false;
+}
+
 int main(int argc, const char* argv[]) {
     if (argc > 1 && std::string(argv[1]) == "--version") {
         std::cout << version_string() << "\n";
@@ -556,14 +576,19 @@ int main(int argc, const char* argv[]) {
     parse_args(argc, argv, cli_params, ctx_params, gen_params);
 
     if (cli_params.mode == DGL) {
-        if (cli_params.preview_method != previews_str[0])
-            LOG_WARN("--preview is ignored in DGL mode; the preview() observer in the script selects the preview method");
         DGLPreviewOptions preview;
-        preview.callback = dgl_step_callback;
-        preview.interval = cli_params.preview_interval;
-        preview.denoised = !cli_params.preview_noisy;
-        preview.noisy    = cli_params.preview_noisy;
-        preview.data     = &cli_params;
+        bool preview_enabled = true;
+        bool is_preview_method_bool = parse_bool(cli_params.preview_method, preview_enabled);
+        if (cli_params.preview_method != previews_str[0] && preview_enabled) {
+            if(!is_preview_method_bool){
+                LOG_WARN("the preview method specified with --preview argument is ignored in DGL mode; the preview() observer in the script selects the preview method. Use `--preview on` to disable this warning");
+            }
+            preview.callback = dgl_step_callback;
+            preview.interval = cli_params.preview_interval;
+            preview.denoised = !cli_params.preview_noisy;
+            preview.noisy    = cli_params.preview_noisy;
+            preview.data     = &cli_params;
+        }
         return cli_params.dgl.run(ctx_params, gen_params.embed_image_metadata, preview);
     }
 
