@@ -10,6 +10,7 @@ namespace sd_cpu {
     void register_modulate(ggml_backend_dev_t device);
     void register_i8(ggml_backend_dev_t device);
     void register_w4(ggml_backend_dev_t device);
+    void register_conv2d_avx2(ggml_backend_dev_t device);
 }
 #endif
 
