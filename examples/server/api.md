@@ -451,6 +451,7 @@ Currently supported top-level request fields:
 | `prompt` | `string` | Required |
 | `n` | `integer` | Number of images |
 | `size` | `string` | Format `WIDTHxHEIGHT` |
+| `seed` | `integer` | RNG seed; omitted or negative means random. `sd_cpp_extra_args` takes precedence |
 | `output_format` | `string` | `png`, `jpeg`, or `webp` |
 | `output_compression` | `integer` | Range is clamped to `0..100` |
 
@@ -479,6 +480,7 @@ Currently supported multipart form fields:
 | `mask` | `file` | Optional mask image |
 | `n` | `integer` | Number of images |
 | `size` | `string` | Format `WIDTHxHEIGHT` |
+| `seed` | `integer` | RNG seed; omitted or negative means random. `sd_cpp_extra_args` takes precedence |
 | `output_format` | `string` | `png` or `jpeg` |
 | `output_compression` | `integer` | Range is clamped to `0..100` |
 

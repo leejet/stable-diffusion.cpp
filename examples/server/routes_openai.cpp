@@ -62,6 +62,9 @@ static bool build_openai_generation_request(const httplib::Request& req,
     request.gen_params.width       = width;
     request.gen_params.height      = height;
     request.gen_params.batch_count = n;
+    if (j.contains("seed") && j["seed"].is_number_integer()) {
+        request.gen_params.seed = j["seed"].get<int64_t>();
+    }
 
     std::string sd_cpp_extra_args_str = extract_and_remove_sd_cpp_extra_args(request.gen_params.prompt);
     if (!sd_cpp_extra_args_str.empty() && !request.gen_params.from_json_str(sd_cpp_extra_args_str)) {
@@ -119,6 +122,14 @@ static bool build_openai_edit_request(const httplib::Request& req,
         }
     }
 
+    std::optional<int64_t> seed;
+    if (req.form.has_field("seed")) {
+        try {
+            seed = std::stoll(req.form.get_field("seed"));
+        } catch (...) {
+        }
+    }
+
     std::string size = req.form.get_field("size");
     auto width       = runtime.default_gen_params->width;
     auto height      = runtime.default_gen_params->height;
@@ -152,6 +163,9 @@ static bool build_openai_edit_request(const httplib::Request& req,
     request.gen_params.width       = width;
     request.gen_params.height      = height;
     request.gen_params.batch_count = n;
+    if (seed.has_value()) {
+        request.gen_params.seed = seed;
+    }
 
     std::string sd_cpp_extra_args_str = extract_and_remove_sd_cpp_extra_args(request.gen_params.prompt);
     for (auto& bytes : images_bytes) {
