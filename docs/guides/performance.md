@@ -51,7 +51,8 @@ step instead of two separate forwards. This is enabled by default whenever the
 run qualifies for it.
 
 Use `--batched-cfg off` to force separate conditional and unconditional
-forwards.
+forwards. SYCL automatically uses separate forwards in builds configured with
+`SD_USE_UPSTREAM_GGML=ON`.
 
 In DGL mode the flag sets `batched_cfg` on the execution context. Compatible
 `cfg(positive, negative, ...)` branches use batching automatically; combinations
