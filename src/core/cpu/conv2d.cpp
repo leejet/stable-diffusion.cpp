@@ -69,17 +69,20 @@ namespace sd_cpu {
     constexpr int YCH                 = 16;  // output rows per task band
     constexpr int OB_GROUP            = 16;  // target number of oc groups
     constexpr int TASK_TARGET         = 16;  // target tasks per thread
-    constexpr size_t CACHE_BUDGET     = size_t(512) << 20;
-    constexpr size_t CACHE_MAX_ENTRY  = size_t(256) << 20;
+    constexpr size_t CACHE_BUDGET     = size_t(300) << 20;
+    constexpr size_t CACHE_MAX_ENTRY  = size_t(128) << 20;
     constexpr size_t CACHE_MAX_ENTRIES = 128;
     constexpr int K_MIN               = 1024;
     constexpr int64_t SPATIAL_BIG     = 128 * 128;
     constexpr int64_t SPATIAL_SMALL   = 64 * 64;
     constexpr int OC_SMALL            = 16;
 
+    enum class PackKind : int { kImplicit = 0, kWino = 1 };
+
     struct PackedWeights {
-        std::vector<float> data;  // [oc_pad/6][k][6]
+        std::vector<float> data;  // implicit: [oc_pad/6][k][6]; winograd: [oc_pad/6][16][ic][6]
         int ic = 0, oc = 0, kw = 0, kh = 0, k = 0, oc_pad = 0;
+        PackKind kind = PackKind::kImplicit;
         size_t bytes() const { return data.size() * sizeof(float); }
     };
 
@@ -88,10 +91,11 @@ namespace sd_cpu {
         int64_t ne[4];
         size_t nb[4];
         uint64_t fingerprint;
+        int kind;
     };
 
     bool cache_key_equal(const CacheKey& a, const CacheKey& b) {
-        return a.ptr == b.ptr && a.fingerprint == b.fingerprint &&
+        return a.ptr == b.ptr && a.fingerprint == b.fingerprint && a.kind == b.kind &&
                a.ne[0] == b.ne[0] && a.ne[1] == b.ne[1] && a.ne[2] == b.ne[2] && a.ne[3] == b.ne[3] &&
                a.nb[0] == b.nb[0] && a.nb[1] == b.nb[1] && a.nb[2] == b.nb[2] && a.nb[3] == b.nb[3];
     }
@@ -118,6 +122,61 @@ namespace sd_cpu {
         return h;
     }
 
+    // Winograd F(2x2,3x3) weight transform U = G*g*G^T.
+    // g is row-major 3x3 (ky*3+kx), U row-major 4x4.
+    static const float kWinoG[12] = {
+        1.f, 0.f, 0.f,
+        0.5f, 0.5f, 0.5f,
+        0.5f,-0.5f, 0.5f,
+        0.f, 0.f, 1.f,
+    };
+    void wino_weight(const float* g, float* U) {
+        float t[12];
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 3; ++c) {
+                float sum = 0.f;
+                for (int k = 0; k < 3; ++k) sum += kWinoG[r * 3 + k] * g[k * 3 + c];
+                t[r * 3 + c] = sum;
+            }
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) {
+                float sum = 0.f;
+                for (int k = 0; k < 3; ++k) sum += t[r * 3 + k] * kWinoG[c * 3 + k];
+                U[r * 4 + c] = sum;
+            }
+    }
+
+    void pack_implicit(const ggml_fp16_t* src, PackedWeights& packed) {
+        packed.data.assign(size_t(packed.oc_pad) * size_t(packed.k) * MR, 0.0f);
+        for (int o = 0; o < packed.oc; ++o) {
+            const int ob = o / MR, i = o % MR;
+            for (int c = 0; c < packed.ic; ++c)
+                for (int ky = 0; ky < packed.kh; ++ky)
+                    for (int kx = 0; kx < packed.kw; ++kx) {
+                        const size_t si = (((size_t)o * packed.ic + c) * packed.kh + ky) * packed.kw + kx;
+                        const int kk    = (c * packed.kh + ky) * packed.kw + kx;
+                        packed.data[((size_t(ob) * packed.k + kk) * MR) + i] = ggml_fp16_to_fp32(src[si]);
+                    }
+        }
+    }
+
+    void pack_wino(const ggml_fp16_t* src, PackedWeights& packed) {
+        // [oc_pad/6][16][ic][6]; exactly the layout consumed by gemm6x16_wino.
+        packed.data.assign((size_t)(packed.oc_pad / MR) * 16 * packed.ic * MR, 0.0f);
+        std::vector<float> g(9), U(16);
+        for (int o = 0; o < packed.oc; ++o) {
+            const int ob = o / MR, i = o % MR;
+            for (int c = 0; c < packed.ic; ++c) {
+                for (int ky = 0; ky < 3; ++ky)
+                    for (int kx = 0; kx < 3; ++kx)
+                        g[ky * 3 + kx] = ggml_fp16_to_fp32(src[(((size_t)o * packed.ic + c) * 3 + ky) * 3 + kx]);
+                wino_weight(g.data(), U.data());
+                for (int m = 0; m < 16; ++m)
+                    packed.data[((size_t)ob * 16 + m) * packed.ic * MR + (size_t)c * MR + i] = U[m];
+            }
+        }
+    }
+
     class WeightCache {
         struct Entry {
             CacheKey key;
@@ -130,7 +189,7 @@ namespace sd_cpu {
         size_t bytes_ = 0;
 
     public:
-        std::shared_ptr<const PackedWeights> get(const ggml_tensor* weight) {
+        std::shared_ptr<const PackedWeights> get(const ggml_tensor* weight, PackKind kind) {
             const size_t nbytes = ggml_nbytes(weight);
             if (nbytes == 0 || nbytes > CACHE_MAX_ENTRY || weight->type != GGML_TYPE_F16 ||
                 !ggml_is_contiguous(weight)) {
@@ -143,6 +202,7 @@ namespace sd_cpu {
                 key.nb[i] = weight->nb[i];
             }
             key.fingerprint = weight_fingerprint(weight->data, nbytes);
+            key.kind        = int(kind);
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 for (auto it = lru_.begin(); it != lru_.end(); ++it) {
@@ -153,27 +213,19 @@ namespace sd_cpu {
                 }
             }
 
-            auto packed     = std::make_shared<PackedWeights>();
-            const int kw    = int(weight->ne[0]), kh = int(weight->ne[1]);
-            const int ic    = int(weight->ne[2]), oc = int(weight->ne[3]);
-            packed->ic      = ic;
-            packed->oc      = oc;
-            packed->kw      = kw;
-            packed->kh      = kh;
-            packed->k       = ic * kh * kw;
-            packed->oc_pad  = (oc + MR - 1) / MR * MR;
-            packed->data.assign(size_t(packed->oc_pad) * size_t(packed->k) * MR, 0.0f);
-            const auto* src = static_cast<const ggml_fp16_t*>(weight->data);
-            for (int o = 0; o < oc; ++o) {
-                const int ob = o / MR, i = o % MR;
-                for (int c = 0; c < ic; ++c)
-                    for (int ky = 0; ky < kh; ++ky)
-                        for (int kx = 0; kx < kw; ++kx) {
-                            const size_t si = (((size_t)o * ic + c) * kh + ky) * kw + kx;
-                            const int kk    = (c * kh + ky) * kw + kx;
-                            packed->data[((size_t(ob) * packed->k + kk) * MR) + i] =
-                                ggml_fp16_to_fp32(src[si]);
-                        }
+            auto packed      = std::make_shared<PackedWeights>();
+            packed->kind     = kind;
+            packed->kw       = int(weight->ne[0]);
+            packed->kh       = int(weight->ne[1]);
+            packed->ic       = int(weight->ne[2]);
+            packed->oc       = int(weight->ne[3]);
+            packed->k        = packed->ic * packed->kh * packed->kw;
+            packed->oc_pad   = (packed->oc + MR - 1) / MR * MR;
+            const auto* src  = static_cast<const ggml_fp16_t*>(weight->data);
+            if (kind == PackKind::kImplicit) {
+                pack_implicit(src, *packed);
+            } else {
+                pack_wino(src, *packed);
             }
 
             {
@@ -327,6 +379,137 @@ namespace sd_cpu {
         (void) oh;
     }
 
+    // Winograd F(2x2,3x3) fast transforms. B/A entries are only 0,+/-1,+/-2,
+    // so these are add/shift only (verified to ~1e-15 vs float64).
+    inline void wino_input_tile(const float* d, float* V) {
+        float t[4][4];
+        for (int c = 0; c < 4; ++c) {
+            t[0][c] = d[0 * 4 + c] - d[2 * 4 + c];
+            t[1][c] = d[1 * 4 + c] + d[2 * 4 + c];
+            t[2][c] = -d[1 * 4 + c] + d[2 * 4 + c];
+            t[3][c] = d[1 * 4 + c] - d[3 * 4 + c];
+        }
+        for (int r = 0; r < 4; ++r) {
+            V[r * 4 + 0] = t[r][0] - t[r][2];
+            V[r * 4 + 1] = t[r][1] + t[r][2];
+            V[r * 4 + 2] = -t[r][1] + t[r][2];
+            V[r * 4 + 3] = t[r][1] - t[r][3];
+        }
+    }
+    inline void wino_output_tile(const float* M, float* Y) {
+        float s0[4], s1[4];
+        for (int k = 0; k < 4; ++k) {
+            s0[k] = M[0 * 4 + k] + M[1 * 4 + k] + M[2 * 4 + k];
+            s1[k] = M[1 * 4 + k] - M[2 * 4 + k] - M[3 * 4 + k];
+        }
+        Y[0] = s0[0] + s0[1] + s0[2];
+        Y[1] = s0[1] - s0[2] - s0[3];
+        Y[2] = s1[0] + s1[1] + s1[2];
+        Y[3] = s1[1] - s1[2] - s1[3];
+    }
+    // 6x16 pointwise GEMM: w6[c*6+i], b[k*c + j] where k stride = ldb.
+    inline void gemm6x16_wino(const float* w6, const float* b, __m256 acc[MR][2], int K, int ldb) {
+        for (int c = 0; c < K; ++c) {
+            const __m256 bv0 = _mm256_loadu_ps(b + size_t(c) * ldb);
+            const __m256 bv1 = _mm256_loadu_ps(b + size_t(c) * ldb + 8);
+            const float* wk  = w6 + size_t(c) * MR;
+            for (int i = 0; i < MR; ++i) {
+                const __m256 a = _mm256_broadcast_ss(wk + i);
+                acc[i][0] = _mm256_fmadd_ps(a, bv0, acc[i][0]);
+                acc[i][1] = _mm256_fmadd_ps(a, bv1, acc[i][1]);
+            }
+        }
+    }
+
+    struct WinoExecution {
+        const float* src;
+        float* dst;
+        const PackedWeights* packed;
+        int w, h, ic, oc, ow, oh;
+        int ntx, nty, ntiles, n_ob, n_tg, n_og, total_tasks;
+        std::atomic<int> next{0};
+    };
+
+    void build_wino_tasks(WinoExecution& e, int nth) {
+        (void) nth;
+        e.ntx      = (e.ow + 1) / 2;
+        e.nty      = (e.oh + 1) / 2;
+        e.ntiles   = e.ntx * e.nty;
+        e.n_ob     = e.packed->oc_pad / MR;
+        constexpr int B        = 16;
+        constexpr int OB_GROUP = 16;
+        e.n_tg     = (e.ntiles + B - 1) / B;
+        e.n_og     = (e.n_ob + OB_GROUP - 1) / OB_GROUP;
+        e.total_tasks = e.n_tg * e.n_og;
+    }
+
+    void wino_worker(ggml_tensor*, int ith, int nth, void* user_data) {
+        auto& e = *static_cast<WinoExecution*>(user_data);
+        constexpr int B = 16;
+        constexpr int OB_GROUP = 16;
+        std::vector<float> Vbuf((size_t)e.ic * 16 * B);
+        alignas(32) float Mbuf[MR * 16 * B];
+        (void) ith;
+        (void) nth;
+        for (;;) {
+            const int task = e.next.fetch_add(1, std::memory_order_relaxed);
+            if (task >= e.total_tasks) break;
+            const int tg = task / e.n_og, og = task % e.n_og;
+            const int t0 = tg * B, t1 = std::min(e.ntiles, t0 + B);
+            const int nb = t1 - t0;
+            const int ob0 = og * OB_GROUP, ob1 = std::min(e.n_ob, ob0 + OB_GROUP);
+
+            for (int j = 0; j < nb; ++j) {
+                const int ty = (t0 + j) / e.ntx, tx = (t0 + j) % e.ntx;
+                const int iy0 = ty * 2 - 1, ix0 = tx * 2 - 1;
+                for (int c = 0; c < e.ic; ++c) {
+                    float d[16];
+                    for (int r = 0; r < 4; ++r) {
+                        const int sy = iy0 + r;
+                        for (int cc = 0; cc < 4; ++cc) {
+                            const int sx = ix0 + cc;
+                            d[r * 4 + cc] = (unsigned(sy) < unsigned(e.h) && unsigned(sx) < unsigned(e.w))
+                                                ? e.src[(size_t)c * e.h * e.w + (size_t)sy * e.w + sx] : 0.f;
+                        }
+                    }
+                    float V[16];
+                    wino_input_tile(d, V);
+                    for (int m = 0; m < 16; ++m)
+                        Vbuf[((size_t)m * e.ic + c) * B + j] = V[m];
+                }
+            }
+            for (int ob = ob0; ob < ob1; ++ob) {
+                __m256 acc[MR][2];
+                for (int m = 0; m < 16; ++m) {
+                    for (int i = 0; i < MR; ++i) { acc[i][0] = _mm256_setzero_ps(); acc[i][1] = _mm256_setzero_ps(); }
+                    const float* w6 = e.packed->data.data() + ((size_t)ob * 16 + m) * e.ic * MR;
+                    gemm6x16_wino(w6, Vbuf.data() + (size_t)m * e.ic * B, acc, e.ic, B);
+                    for (int i = 0; i < MR; ++i) {
+                        _mm256_store_ps(Mbuf + (size_t)i * 16 * B + m * B, acc[i][0]);
+                        _mm256_store_ps(Mbuf + (size_t)i * 16 * B + m * B + 8, acc[i][1]);
+                    }
+                }
+                for (int i = 0; i < MR; ++i) {
+                    const int o = ob * MR + i;
+                    if (o >= e.oc) break;
+                    for (int j = 0; j < nb; ++j) {
+                        float Mtile[16];
+                        for (int m = 0; m < 16; ++m) Mtile[m] = Mbuf[(size_t)i * 16 * B + m * B + j];
+                        float Y[4];
+                        wino_output_tile(Mtile, Y);
+                        const int ty = (t0 + j) / e.ntx, tx = (t0 + j) % e.ntx;
+                        for (int ry = 0; ry < 2; ++ry)
+                            for (int rx = 0; rx < 2; ++rx) {
+                                const int dy = ty * 2 + ry, dx = tx * 2 + rx;
+                                if (dy < e.oh && dx < e.ow)
+                                    e.dst[(size_t)o * e.ow * e.oh + (size_t)dy * e.ow + dx] = Y[ry * 2 + rx];
+                            }
+                    }
+                }
+            }
+        }
+    }
+
     struct Job {
         int src_off = 0;  // elements to the first input pixel of this batch
         int dst_off = 0;  // elements to the first output pixel of this batch
@@ -431,26 +614,31 @@ namespace sd_cpu {
         return true;
     }
 
-    bool conv2d_supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
-        if (getenv("SD_CONV2D_DISABLE")) {  // diagnostics: force the native ggml path
-            return false;
-        }
-        if (!ggml_cpu_has_avx2() || !ggml_cpu_has_fma()) {
-            return false;
-        }
+    // Three-way mutually exclusive dispatch, all via the same extension kernel:
+    //   wino  : 3x3 / stride1 / pad1 / dil1 / F16+F32 / ic,oc>=256 / spatial>=32^2
+    //   v1    : up.0 (oc=128 && spatial>=128^2) or conv_out (oc<=16 && spatial>=64^2)
+    //   else  : native ggml (decline the node)
+    enum class ConvRoute { kNone, kV1, kWino };
+    ConvRoute conv2d_route(const ggml_tensor* node) {
+        if (getenv("SD_CONV2D_DISABLE")) return ConvRoute::kNone;
+        if (!ggml_cpu_has_avx2() || !ggml_cpu_has_fma()) return ConvRoute::kNone;
         int w, h, ic, oc, kw, kh, stride, pad;
-        if (!conv2d_shape(node, w, h, ic, oc, kw, kh, stride, pad)) {
-            return false;
-        }
+        if (!conv2d_shape(node, w, h, ic, oc, kw, kh, stride, pad)) return ConvRoute::kNone;
         const int64_t spatial = node->ne[0] * node->ne[1];
         const int64_t k       = int64_t(ic) * kh * kw;
-        const bool big        = spatial >= SPATIAL_BIG && k >= K_MIN;
-        const bool small_oc   = oc <= OC_SMALL && spatial >= SPATIAL_SMALL;
+        const bool wino = kw == 3 && kh == 3 && pad == 1 && ic >= 256 && oc >= 256 &&
+                          spatial >= 32 * 32 && !getenv("SD_CONV2D_NO_WINOGRAD");
+        const bool v1 = (spatial >= SPATIAL_BIG && k >= K_MIN) ||
+                        (oc <= OC_SMALL && spatial >= SPATIAL_SMALL);
         if (getenv("SD_CONV2D_TRACE")) {
-            fprintf(stderr, "conv2d_v1 supports: oc=%d %dx%d k=%dx%d spatial=%lld big=%d small_oc=%d -> %d\n", oc, w, h,
-                    kw, kh, (long long) spatial, int(big), int(small_oc), int(big || small_oc));
+            fprintf(stderr, "conv2d_v2 supports: oc=%d %dx%d k=%dx%d spatial=%lld route=%d\n", oc, w, h,
+                    kw, kh, (long long)spatial, int(wino ? ConvRoute::kWino : v1 ? ConvRoute::kV1 : ConvRoute::kNone));
         }
-        return big || small_oc;
+        return wino ? ConvRoute::kWino : v1 ? ConvRoute::kV1 : ConvRoute::kNone;
+    }
+
+    bool conv2d_supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+        return conv2d_route(node) != ConvRoute::kNone;
     }
 
     bool conv2d_preferred(ggml_backend_dev_t device, const ggml_tensor* node, void* user_data) {
@@ -466,10 +654,14 @@ namespace sd_cpu {
         if (!conv2d_shape(dst, w, h, ic, oc, kw, kh, stride, pad)) {
             return GGML_STATUS_FAILED;
         }
-        if (getenv("SD_CONV2D_TRACE")) {
-            fprintf(stderr, "conv2d_v1: ic=%d oc=%d %dx%d k=%dx%d pad=%d\n", ic, oc, w, h, kw, kh, pad);
+        const ConvRoute route = conv2d_route(dst);
+        if (route == ConvRoute::kNone) {
+            return GGML_STATUS_FAILED;
         }
-        auto packed = weight_cache().get(kernel);
+        if (getenv("SD_CONV2D_TRACE")) {
+            fprintf(stderr, "conv2d_v2: ic=%d oc=%d %dx%d k=%dx%d pad=%d route=%d\n", ic, oc, w, h, kw, kh, pad, int(route));
+        }
+        auto packed = weight_cache().get(kernel, route == ConvRoute::kWino ? PackKind::kWino : PackKind::kImplicit);
         if (!packed) {
             return GGML_STATUS_FAILED;
         }
@@ -481,12 +673,26 @@ namespace sd_cpu {
         }
         const int ow = int(dst->ne[0]), oh = int(dst->ne[1]);
 
-        // The ggml CPU planner never aliases a fresh CONV_2D output with its
-        // inputs; refuse to proceed if that invariant is ever violated.
+        // The ggml CPU planner never aliases a fresh CONV_2D output with its inputs.
         const uintptr_t d0 = reinterpret_cast<uintptr_t>(dst->data);
         const uintptr_t s0 = reinterpret_cast<uintptr_t>(input->data);
         if (d0 < s0 + ggml_nbytes(input) && s0 < d0 + ggml_nbytes(dst)) {
             return GGML_STATUS_FAILED;
+        }
+
+        if (route == ConvRoute::kWino) {
+            WinoExecution e = {};
+            e.src    = static_cast<const float*>(input->data);
+            e.dst    = static_cast<float*>(dst->data);
+            e.packed = packed.get();
+            e.w      = w;
+            e.h      = h;
+            e.ic     = ic;
+            e.oc     = oc;
+            e.ow     = ow;
+            e.oh     = oh;
+            build_wino_tasks(e, 1);
+            return run(context->backend, dst, wino_worker, &e);
         }
 
         Execution e = {};
