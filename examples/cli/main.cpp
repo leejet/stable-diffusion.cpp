@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <random>
 #include <regex>
@@ -158,10 +159,26 @@ struct SDCliParams {
         };
 
         auto on_preview_arg = [&](int argc, const char** argv, int index) {
-            if (++index >= argc) {
+            if (++index >= argc || argv[index][0] == '-') {
+                LOG_ERROR("--preview requires a value");
                 return -1;
             }
-            preview_method = argv[index];
+            std::string value      = argv[index];
+            const auto preview_end = std::end(previews_str);
+            if (std::find(std::begin(previews_str), preview_end, value) == preview_end) {
+                std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (value == "on" || value == "true" || value == "yes" || value == "1") {
+                    value = "on";
+                } else if (value == "off" || value == "false" || value == "no" || value == "0") {
+                    value = "off";
+                } else {
+                    LOG_ERROR("invalid value '%s' for --preview", argv[index]);
+                    return -1;
+                }
+            }
+            preview_method = value;
             return 1;
         };
 
@@ -186,7 +203,7 @@ struct SDCliParams {
              on_mode_arg},
             {"",
              "--preview",
-             std::string("preview method. must be one of the following [") + previews_str[0] + ", " + previews_str[1] + ", " + previews_str[2] + ", " + previews_str[3] + "] (default is " + previews_str[0] + ")",
+             std::string("preview method, one of [") + previews_str[0] + ", " + previews_str[1] + ", " + previews_str[2] + ", " + previews_str[3] + "] (default " + previews_str[0] + "). In DGL mode, use on to enable or off to disable.",
              on_preview_arg},
             {"-h",
              "--help",
@@ -543,24 +560,6 @@ bool save_results(const SDCliParams& cli_params,
     return sucessful_reults != 0;
 }
 
-// could reuse parse_strict_bool from util.cpp thre but it's not exposed
-bool parse_bool(const std::string& text, bool& value) {
-    std::string lowered = text;
-    std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-
-    if (lowered == "1" || lowered == "true" || lowered == "yes" || lowered == "on") {
-        value = true;
-        return true;
-    }
-    if (lowered == "0" || lowered == "false" || lowered == "no" || lowered == "off") {
-        value = false;
-        return true;
-    }
-    return false;
-}
-
 int main(int argc, const char* argv[]) {
     if (argc > 1 && std::string(argv[1]) == "--version") {
         std::cout << version_string() << "\n";
@@ -577,11 +576,9 @@ int main(int argc, const char* argv[]) {
 
     if (cli_params.mode == DGL) {
         DGLPreviewOptions preview;
-        bool preview_enabled = true;
-        bool is_preview_method_bool = parse_bool(cli_params.preview_method, preview_enabled);
-        if (cli_params.preview_method != previews_str[0] && preview_enabled) {
-            if(!is_preview_method_bool){
-                LOG_WARN("the preview method specified with --preview argument is ignored in DGL mode; the preview() observer in the script selects the preview method. Use `--preview on` to disable this warning");
+        if (cli_params.preview_method != previews_str[0] && cli_params.preview_method != "off") {
+            if (cli_params.preview_method != "on") {
+                LOG_WARN("DGL previews use the method selected by the script. Use --preview on to enable previews without this warning.");
             }
             preview.callback = dgl_step_callback;
             preview.interval = cli_params.preview_interval;
