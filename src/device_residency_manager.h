@@ -125,11 +125,14 @@ struct DeviceMemoryCapacity {
         requires_reclamation = overcommitted_bytes != 0;
     }
 
+    bool fits_budget() const {
+        return valid && !requires_reclamation && required_budget_bytes <= available_budget_bytes;
+    }
+
     bool fits(bool after_reclamation = false) const {
-        return valid && !requires_reclamation &&
+        return fits_budget() &&
                (after_reclamation || !wrapped_device_report) &&
-               required_device_bytes <= available_device_bytes &&
-               required_budget_bytes <= available_budget_bytes;
+               required_device_bytes <= available_device_bytes;
     }
 };
 
@@ -174,8 +177,8 @@ public:
     virtual bool segmented_compute_enabled() const = 0;
     virtual bool prefetch_enabled() const          = 0;
     virtual size_t context_vram_limit(ggml_backend_t) const { return 0; }
-    // Device bytes consume Windows commit without consuming physical host RAM.
-    virtual bool ensure_host_memory(size_t, const std::vector<ggml_tensor*>&, size_t = 0) { return true; }
+    // The scheduler may abort on host OOM. Buffer allocations can report failure.
+    virtual bool ensure_host_memory(size_t, const std::vector<ggml_tensor*>&, size_t = 0, bool = false) { return true; }
     virtual void register_runtime_owner(uintptr_t owner_id) = 0;
     virtual void remove_runtime_owner(uintptr_t owner_id)   = 0;
     // Capacity requests select their backend's weights; protection spans all backends.
