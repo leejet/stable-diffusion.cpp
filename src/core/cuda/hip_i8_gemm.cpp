@@ -76,8 +76,9 @@ namespace sd_hip {
     };
 
     struct HipGemmTimer {
-        hipEvent_t start = nullptr;
-        hipEvent_t end   = nullptr;
+        hipEvent_t start      = nullptr;
+        hipEvent_t end        = nullptr;
+        hipError_t sync_error = hipSuccess;
 
         ~HipGemmTimer() {
             if (end)
@@ -87,7 +88,7 @@ namespace sd_hip {
         }
 
         template <typename Launch>
-        float measure(hipStream_t stream, Launch launch) const {
+        float measure(hipStream_t stream, Launch launch) {
             constexpr int trials = 3;
             if (hipEventRecord(start, stream) != hipSuccess)
                 return 0.f;
@@ -95,21 +96,23 @@ namespace sd_hip {
                 if (launch() != HIPBLAS_STATUS_SUCCESS)
                     return 0.f;
             }
+            if (hipEventRecord(end, stream) != hipSuccess)
+                return 0.f;
+            sync_error = hipEventSynchronize(end);
             float ms;
-            return hipEventRecord(end, stream) == hipSuccess && hipEventSynchronize(end) == hipSuccess &&
-                           hipEventElapsedTime(&ms, start, end) == hipSuccess
+            return sync_error == hipSuccess && hipEventElapsedTime(&ms, start, end) == hipSuccess
                        ? ms / trials
                        : 0.f;
         }
     };
 
-    static void tune(int device, hipblasLtHandle_t handle, const HipI8Gemm& gemm, HipLtPlan& plan) {
+    static hipblasStatus_t tune(int device, hipblasLtHandle_t handle, const HipI8Gemm& gemm, HipLtPlan& plan) {
         if (!plan.init(gemm))
-            return;
+            return HIPBLAS_STATUS_SUCCESS;
 
         hipblasLtMatmulPreference_t preference = nullptr;
         if (hipblasLtMatmulPreferenceCreate(&preference) != HIPBLAS_STATUS_SUCCESS)
-            return;
+            return HIPBLAS_STATUS_SUCCESS;
         // A zero-workspace kernel can use the existing ggml accumulator buffer.
         constexpr uint64_t workspace = 0;
         std::array<hipblasLtMatmulHeuristicResult_t, 8> choices{};
@@ -122,20 +125,22 @@ namespace sd_hip {
         }
         hipblasLtMatmulPreferenceDestroy(preference);
         if (count == 0)
-            return;
+            return HIPBLAS_STATUS_SUCCESS;
 
         HipGemmTimer timer;
         if (hipEventCreate(&timer.start) != hipSuccess || hipEventCreate(&timer.end) != hipSuccess)
-            return;
-        const auto blas_status = gemm.run_hipblas();
-        const bool blas_unsupported = blas_status == HIPBLAS_STATUS_NOT_SUPPORTED || blas_status == HIPBLAS_STATUS_ARCH_MISMATCH;
+            return HIPBLAS_STATUS_SUCCESS;
+        auto blas_status = gemm.run_hipblas();
+        const bool blas_unsupported = hip_i8_gemm_unsupported(blas_status);
         float baseline = 0.f;
         if (blas_status == HIPBLAS_STATUS_SUCCESS) {
-            baseline = timer.measure(gemm.stream, [&] { return gemm.run_hipblas(); });
+            baseline = timer.measure(gemm.stream, [&] { return blas_status = gemm.run_hipblas(); });
+            if (timer.sync_error != hipSuccess)
+                return HIPBLAS_STATUS_EXECUTION_FAILED;
             if (baseline <= 0.f)
-                return;
+                return hip_i8_gemm_unsupported(blas_status) ? HIPBLAS_STATUS_SUCCESS : blas_status;
         } else if (!blas_unsupported) {
-            return;
+            return blas_status;
         }
 
         float best = blas_unsupported ? std::numeric_limits<float>::infinity() : baseline * 0.95f;
@@ -145,6 +150,8 @@ namespace sd_hip {
                 plan.run(handle, gemm, candidate.algo) != HIPBLAS_STATUS_SUCCESS)
                 continue;
             const float ms = timer.measure(gemm.stream, [&] { return plan.run(handle, gemm, candidate.algo); });
+            if (timer.sync_error != hipSuccess)
+                return HIPBLAS_STATUS_EXECUTION_FAILED;
             if (ms > 0.f && ms < best) {
                 best        = ms;
                 plan.algo   = candidate.algo;
@@ -160,6 +167,7 @@ namespace sd_hip {
                             gemm.n, gemm.rows, gemm.k, device, baseline, best);
             }
         }
+        return HIPBLAS_STATUS_SUCCESS;
     }
 
     static HipLtDevice& lt_device(int ordinal) {
@@ -169,13 +177,13 @@ namespace sd_hip {
         return devices.try_emplace(ordinal, ordinal).first->second;
     }
 
-    bool hip_i8_gemm_lt(int device, const HipI8Gemm& gemm) {
+    hipblasStatus_t hip_i8_gemm_lt(int device, const HipI8Gemm& gemm) {
         static const bool disabled = std::getenv("SD_HIP_DISABLE_I8_LT") != nullptr;
         if (disabled || gemm.n < 1024 || gemm.rows < 1024 || gemm.k < 1024 || gemm.k > INT32_MAX / 16384 ||
             (gemm.n | gemm.k) % 16 != 0 ||
             (reinterpret_cast<uintptr_t>(gemm.weight) | reinterpret_cast<uintptr_t>(gemm.input) |
              reinterpret_cast<uintptr_t>(gemm.output)) % 16 != 0) {
-            return false;
+            return HIPBLAS_STATUS_NOT_SUPPORTED;
         }
         auto& state = lt_device(device);
         std::lock_guard<std::mutex> lock(state.mutex);
@@ -185,7 +193,7 @@ namespace sd_hip {
         if (!needs_tuning) {
             state.plans.splice(state.plans.begin(), state.plans, plan);
             if (!plan->use_lt)
-                return false;
+                return HIPBLAS_STATUS_NOT_SUPPORTED;
         }
 
         const auto stream_handle = state.handles.find(gemm.stream);
@@ -193,28 +201,35 @@ namespace sd_hip {
         if (needs_tuning || !handle) {
             // Handle creation and tuning must run outside graph capture.
             hipStreamCaptureStatus capture;
-            if (hipStreamIsCapturing(gemm.stream, &capture) != hipSuccess || capture != hipStreamCaptureStatusNone)
-                return false;
+            if (hipStreamIsCapturing(gemm.stream, &capture) != hipSuccess)
+                return HIPBLAS_STATUS_EXECUTION_FAILED;
+            if (capture != hipStreamCaptureStatusNone)
+                return HIPBLAS_STATUS_NOT_SUPPORTED;
         }
         if (!handle) {
             // A host lock does not wait for work submitted on another stream.
-            if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS)
-                return false;
+            const auto status = hipblasLtCreate(&handle);
+            if (status != HIPBLAS_STATUS_SUCCESS)
+                return status;
             state.handles.emplace(gemm.stream, handle);
         }
 
         if (needs_tuning) {
             state.plans.emplace_front(shape);
             plan = state.plans.begin();
-            tune(device, handle, gemm, *plan);
+            const auto status = tune(device, handle, gemm, *plan);
+            if (status != HIPBLAS_STATUS_SUCCESS) {
+                state.plans.erase(plan);
+                return status;
+            }
             if (state.plans.size() > 64)
                 state.plans.pop_back();
             if (!plan->use_lt)
-                return false;
+                return HIPBLAS_STATUS_NOT_SUPPORTED;
         }
-        if (plan->run(handle, gemm, plan->algo) == HIPBLAS_STATUS_SUCCESS)
-            return true;
-        plan->use_lt = false;
-        return false;
+        const auto status = plan->run(handle, gemm, plan->algo);
+        if (hip_i8_gemm_unsupported(status))
+            plan->use_lt = false;
+        return status;
     }
 }
