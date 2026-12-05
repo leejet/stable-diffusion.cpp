@@ -380,12 +380,12 @@ bool execute_img_gen_job(ServerRuntime& runtime,
         if (!prepare_native_job(runtime, job, error_message)) {
             return false;
         }
-        JobCancellationMonitor cancellation(runtime.sd_ctx, job);
         JobProgressGuard progress(runtime.sd_ctx, job);
         if (progress.status() != SD_STATUS_OK) {
             error_message = sd_get_last_error();
             return false;
         }
+        JobCancellationMonitor cancellation(runtime.sd_ctx, job);
         if (!generate_server_images(runtime.sd_ctx, job.img_gen, results, error_message) || job.cancel_requested.load()) {
             return false;
         }
@@ -456,13 +456,13 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
             return false;
         }
         auto params = job.vid_gen.to_video_opt();
-        JobCancellationMonitor cancellation(runtime.sd_ctx, job);
         JobProgressGuard progress(runtime.sd_ctx, job);
         if (progress.status() != SD_STATUS_OK) {
             error_message = sd_get_last_error();
             return false;
         }
         PromptImageCallbackGuard prompt_images(runtime.sd_ctx, job.vid_gen.gen_params);
+        JobCancellationMonitor cancellation(runtime.sd_ctx, job);
         sd_result_t* generated = nullptr;
         if (generate_sd_video(runtime.sd_ctx, params, &generated)) {
             output_fps      = sd_result_get_fps(generated);

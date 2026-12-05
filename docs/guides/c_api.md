@@ -555,6 +555,19 @@ their initialization/formatting helpers, `new_sd_ctx()`, `free_sd_ctx()`,
 have been removed. Applications and bindings must migrate and rebuild; no
 compatibility layer is provided.
 
+`sd_dgl_ctx_set_file_access_callback()` now returns `sd_status_t`. Success is
+`SD_STATUS_OK` (`0`). Replace boolean checks with an explicit status check.
+
+```c
+if (sd_dgl_ctx_set_file_access_callback(ctx, callback, userdata) != SD_STATUS_OK) {
+    /* Handle registration failure. */
+}
+```
+
+Register or clear the policy through either handle when the DGL context is
+borrowed from `sd_ctx_get_dgl_ctx()`. To keep separate policies, create a
+standalone DGL context for scripts.
+
 Create context/image/video options with the corresponding constructor, populate
 them through the shared typed setters, and use `sd_ctx_create()`,
 `sd_generate_image()` and `sd_generate_video()`. Read or retain outputs through
