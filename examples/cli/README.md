@@ -47,18 +47,6 @@ equivalent to `--log-level verbose`. If repeated, the last logging option wins.
 Native image/video generation and upscaling print the translated DGL program
 before execution at debug level (`--log-level debug`).
 
-On interactive terminals, segmented execution shows separate progress bars
-for weights ready and segments that have finished computing. The bars reset
-for each graph execution and appear above the sampling progress bar during
-sampling. The progress bar shows elapsed time during the first sampling step
-and reports the sampling rate once that step completes. With `-v`, peak compute
-buffer sizes are logged per backend and the first completed segmented graph
-has a separate transfer summary above the progress bars. These logs are also
-available when stdout is redirected. The library prints logs and progress on
-one output thread and combines pending progress updates. Use `--log-level debug`
-for individual segment loads and uploads, which the terminal groups before
-other logs or when the progress display closes.
-
 Run a [DGL program](../../docs/dgl.md) with `sd-cli -M dgl --script program.dgl`.
 DGL mode accepts the same logging options and sends logs to stderr.
 
