@@ -34,10 +34,8 @@ namespace sd::api {
     struct GenerationContext {
         GenerationModel model;
         sd_dgl_ctx_t execution;
-        FileAccessPolicy file_access;
         std::recursive_mutex mutex;
-        bool executing     = false;
-        bool probing_model = false;
+        bool executing = false;
         std::atomic<sd_cancel_mode_t> cancellation{SD_CANCEL_RESET};
         dgl::RunEvents* active_run        = nullptr;
         sd_prompt_image_cb_t prompt_image = nullptr;

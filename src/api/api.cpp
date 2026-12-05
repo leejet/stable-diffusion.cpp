@@ -79,7 +79,7 @@ sd_status_t sd_ctx_set_progress_callback(sd_ctx_t* ctx, sd_generation_progress_c
             return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "context is required");
         auto& engine = *ctx->engine;
         std::unique_lock<std::recursive_mutex> lock(engine.mutex, std::try_to_lock);
-        if (!lock.owns_lock() || engine.executing || engine.probing_model)
+        if (!lock.owns_lock() || engine.executing)
             return sd::api::error(SD_STATUS_BUSY, nullptr, "context is busy");
         return sd_dgl_ctx_set_progress_callback(&engine.execution, callback, userdata, options);
     });
@@ -118,7 +118,6 @@ static sd_status_t set_model_options(sd_ctx_t* context, const sd_ctx_opt_t* opti
         sd::api::GenerationRun replacement(engine);
         sd::api::GenerationModel candidate(sd::api::copy_options(options), sd::api::Context);
         if (kind != SD_RESULT_INVALID) {
-            sd::FileAccessScope access(engine.file_access);
             const bool video = kind == SD_RESULT_VIDEO;
             if (!sd::api::supports_generation(candidate.definition(engine), video))
                 return sd::api::error(SD_STATUS_UNSUPPORTED, nullptr, video ? "selected model does not support vid_gen" : "selected model does not support img_gen");
@@ -165,7 +164,6 @@ static const ModelDefinition* context_definition(const sd_ctx_t* context) {
         if (family != VERSION_COUNT) {
             definition = find_model_definition(family);
         } else {
-            sd::FileAccessScope access(engine.file_access);
             definition = &engine.model.definition(engine);
         }
         sd::api::clear_error();
@@ -202,7 +200,6 @@ int sd_ctx_get_video_frame_count(sd_ctx_t* context, const sd_ctx_opt_t* model_op
                 return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "context is required");
             auto& engine = *context->engine;
             sd::api::GenerationModel candidate(sd::api::copy_options(model_options), sd::api::Context);
-            sd::FileAccessScope access(engine.file_access);
             definition = &candidate.definition(engine);
             sd::api::clear_error();
             return SD_STATUS_OK;
@@ -223,8 +220,7 @@ sd_status_t sd_ctx_set_file_access_callback(sd_ctx_t* context, sd_dgl_file_acces
         std::unique_lock<std::recursive_mutex> lock(engine.mutex, std::try_to_lock);
         if (!lock.owns_lock() || engine.executing)
             return sd::api::error(SD_STATUS_BUSY, nullptr, "context is busy");
-        engine.file_access = {callback, data};
-        return SD_STATUS_OK;
+        return sd_dgl_ctx_set_file_access_callback(&engine.execution, callback, data);
     });
 }
 

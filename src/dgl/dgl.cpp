@@ -32,7 +32,7 @@ namespace {
         if (!ctx)
             throw Error(SD_STATUS_INVALID_ARGUMENT, "context is required");
         std::unique_lock<std::mutex> lock(ctx->mutex, std::try_to_lock);
-        if (!lock.owns_lock() || ctx->active_run || ctx->generating)
+        if (!lock.owns_lock() || ctx->active_run || ctx->generating || ctx->probing_model)
             throw Error(SD_STATUS_BUSY, "DGL context is busy");
         return lock;
     }
@@ -189,11 +189,11 @@ sd_status_t sd_dgl_ctx_unload_models(sd_dgl_ctx_t* ctx) {
     });
 }
 
-bool sd_dgl_ctx_set_file_access_callback(sd_dgl_ctx_t* ctx, sd_dgl_file_access_cb_t callback, void* userdata) {
+sd_status_t sd_dgl_ctx_set_file_access_callback(sd_dgl_ctx_t* ctx, sd_dgl_file_access_cb_t callback, void* userdata) {
     return api_call([&] {
-               auto lock        = lock_idle(ctx);
-               ctx->file_access = {callback, userdata};
-           }) == SD_STATUS_OK;
+        auto lock        = lock_idle(ctx);
+        ctx->file_access = {callback, userdata};
+    });
 }
 
 sd_status_t sd_dgl_ctx_set_progress_callback(sd_dgl_ctx_t* ctx, sd_generation_progress_cb_t callback, void* userdata, const sd_progress_options_t* options) {

@@ -80,10 +80,14 @@ preserves the current configuration. Model setters return `SD_STATUS_BUSY`
 while model probing is in progress, including from file-access callbacks.
 The execution settings and component cache continue to serve generation and the
 DGL context borrowed through `sd_ctx_get_dgl_ctx()`. The borrowed pointer stays
-valid until `sd_ctx_free()`. Run scripts and generation calls one at a time. Set
-file-access callbacks for generated programs and scripts through
-`sd_ctx_set_file_access_callback()` and `sd_dgl_ctx_set_file_access_callback()`
-respectively.
+valid until `sd_ctx_free()`. Run scripts and generation calls one at a time.
+
+Register a file access callback once with `sd_ctx_set_file_access_callback()`
+or `sd_dgl_ctx_set_file_access_callback()` on the borrowed context. Both setters
+return `sd_status_t` and update the same policy for generation, model probing
+and DGL scripts. Passing a null callback clears the registration. Both setters
+return `SD_STATUS_BUSY` during generation, DGL execution or model probing.
+Use a separately created DGL context when a script needs an independent policy.
 
 Use `sd_dgl_ctx_unload_models()` to release cached model components and reload
 them on demand. It clears idle buffer caches on supported backends and returns

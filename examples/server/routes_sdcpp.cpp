@@ -353,7 +353,7 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     result["generation_model_selection"] = true;
     result["media_view"]                 = runtime.svr_params->media_view;
     if (runtime.svr_params->media_view && !runtime.svr_params->output_dir.empty()) {
-        const auto& output  = runtime.models->workspace_file_access.output;
+        const auto& output  = runtime.models->file_access.output;
         auto paths          = json::array({output.generic_u8string()});
         const auto relative = output.lexically_relative(fs::weakly_canonical(fs::current_path()));
         if (!relative.empty())

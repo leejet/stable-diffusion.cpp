@@ -54,13 +54,23 @@ namespace sd::api {
 
     const ModelDefinition& GenerationModel::definition(GenerationContext& context) {
         std::lock_guard<std::recursive_mutex> lock(context.mutex);
-        if (context.probing_model)
-            throw dgl::Error(SD_STATUS_BUSY, "model probe is in progress");
-        context.probing_model = true;
         struct ProbeGuard {
-            bool& probing;
-            ~ProbeGuard() { probing = false; }
-        } probe{context.probing_model};
+            dgl::Context& execution;
+
+            explicit ProbeGuard(dgl::Context& context)
+                : execution(context) {
+                std::unique_lock<std::mutex> lock(execution.mutex, std::try_to_lock);
+                if (!lock.owns_lock() || execution.probing_model)
+                    throw dgl::Error(SD_STATUS_BUSY, "DGL context is busy");
+                execution.probing_model = true;
+            }
+
+            ~ProbeGuard() {
+                std::lock_guard<std::mutex> lock(execution.mutex);
+                execution.probing_model = false;
+            }
+        } probe(context.execution);
+        FileAccessScope access(context.execution.file_access);
         context.check_cancelled();
         const auto& settings = config.context;
         const auto* path     = settings.diffusion_model_path && *settings.diffusion_model_path ? settings.diffusion_model_path : settings.model_path;
@@ -150,10 +160,10 @@ namespace sd::api {
 
     dgl::RunCallbacks GenerationRun::begin(GenerationContext& context) {
         std::unique_lock<std::recursive_mutex> lock(context.mutex, std::try_to_lock);
-        if (!lock.owns_lock() || context.executing || context.probing_model)
+        if (!lock.owns_lock() || context.executing)
             throw dgl::Error(SD_STATUS_BUSY, "context is busy");
         std::unique_lock<std::mutex> execution_lock(context.execution.mutex, std::try_to_lock);
-        if (!execution_lock.owns_lock() || context.execution.active_run)
+        if (!execution_lock.owns_lock() || context.execution.active_run || context.execution.probing_model)
             throw dgl::Error(SD_STATUS_BUSY, "DGL context is busy");
         context.execution.generating = true;
         context.executing            = true;
@@ -174,7 +184,7 @@ namespace sd::api {
     dgl::Value GenerationRun::execute_program(const GenerationProgram& program, const dgl::Graph* compiled) {
         auto& context = context_;
         context.check_cancelled();
-        FileAccessScope access(context.file_access);
+        FileAccessScope access(context.execution.file_access);
         dgl::Graph graph;
         if (!compiled) {
             graph    = dgl::compile(program.source, dgl::operations(), !program.inputs.empty());
@@ -213,7 +223,7 @@ namespace sd::api {
 
     sd_status_t generate_images(GenerationContext& context, const sd_img_gen_opt_t* options, sd_result_t** out) {
         GenerationRun request(context);
-        FileAccessScope access(context.file_access);
+        FileAccessScope access(context.execution.file_access);
         auto snapshot = copy_options(options);
         OptConfig config;
         const auto status = resolve(snapshot.get(), Image, config);
@@ -237,7 +247,7 @@ namespace sd::api {
     }
     sd_status_t generate_video(GenerationContext& context, const sd_vid_gen_opt_t* options, sd_result_t** out) {
         GenerationRun request(context);
-        FileAccessScope access(context.file_access);
+        FileAccessScope access(context.execution.file_access);
         auto snapshot = copy_options(options);
         OptConfig config;
         const auto status = resolve(snapshot.get(), Video, config);

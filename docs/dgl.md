@@ -1826,8 +1826,10 @@ the capacity changes.
 
 ### File access and memory budgets
 
-Install a file access callback with `sd_dgl_ctx_set_file_access_callback` before
-running scripts in a context. The callback receives a UTF-8 path and an access
+Install a file access callback with `sd_dgl_ctx_set_file_access_callback` on an
+idle context. The setter returns `sd_status_t`. A DGL context borrowed from
+`sd_ctx_get_dgl_ctx()` shares its file access policy with generation and model
+probing. The callback receives a UTF-8 path and an access
 type for input reads, model reads or writes. Returning false ends the run with a
 file access error. Keep its user data valid throughout the run. Model reads
 include checkpoints, referenced shards and external tokenizers. Without a

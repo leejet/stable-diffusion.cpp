@@ -203,15 +203,17 @@ SD_API sd_status_t sd_opt_unset(sd_opt_t* params, const char* key);
 SD_API sd_status_t sd_ctx_create(const sd_ctx_opt_t* params, sd_ctx_t** ctx_out);
 SD_API void sd_ctx_free(sd_ctx_t* ctx);
 // Borrows the context used for generation, or returns NULL if ctx is NULL.
-// It shares component caches and progress registration and can run scripts
-// between generation calls.
+// It shares component caches and callback registrations for progress and file
+// access. It can run scripts between generation calls.
 // Its lifetime is tied to ctx. Do not pass it to sd_dgl_ctx_free().
 SD_API sd_dgl_ctx_t* sd_ctx_get_dgl_ctx(sd_ctx_t* ctx);
 // Copies the new model configuration into an idle context. The execution
 // settings, callbacks, and DGL component cache belong to the existing context.
 // Returns SD_STATUS_BUSY during generation, DGL execution, or a model probe.
 SD_API sd_status_t sd_ctx_set_model_options(sd_ctx_t* ctx, const sd_ctx_opt_t* params);
-// Applies to generated programs and model probing. Register or clear while idle.
+// Applies to generated programs, model probing and scripts run on the borrowed
+// DGL context. Register or clear while idle. Returns SD_STATUS_BUSY during
+// generation, script execution or model probing. A NULL callback clears it.
 SD_API sd_status_t sd_ctx_set_file_access_callback(sd_ctx_t* ctx, sd_dgl_file_access_cb_t callback, void* userdata);
 
 SD_API sd_status_t sd_generate_image(sd_ctx_t* ctx, const sd_img_gen_opt_t* params, sd_result_t** result_out);
@@ -382,8 +384,9 @@ SD_API bool sd_dgl_ctx_set(sd_dgl_ctx_t* ctx, const char* key, const char* value
 // Subsequent requests reload components as needed. Returns SD_STATUS_BUSY during execution.
 SD_API sd_status_t sd_dgl_ctx_unload_models(sd_dgl_ctx_t* ctx);
 
-// Optional per-context callback. A null callback restores unrestricted file access.
-SD_API bool sd_dgl_ctx_set_file_access_callback(sd_dgl_ctx_t* ctx, sd_dgl_file_access_cb_t callback, void* userdata);
+// Same registration contract as sd_ctx_set_file_access_callback. A NULL
+// callback restores file access according to the process's permissions.
+SD_API sd_status_t sd_dgl_ctx_set_file_access_callback(sd_dgl_ctx_t* ctx, sd_dgl_file_access_cb_t callback, void* userdata);
 
 // Same callback contract as sd_ctx_set_progress_callback. In DGL scripts,
 // supply preview(decoder=...) for decoder-based previews.

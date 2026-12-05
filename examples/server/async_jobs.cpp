@@ -710,9 +710,6 @@ void configure_server_file_access(ServerModels& models, const SDSvrParams& param
     for (const auto& entry : config.embedding_map)
         policy.configured_files.insert(model_path_key(fs::weakly_canonical(fs::absolute(fs::u8path(entry.second)))));
     add_startup_model_sources(policy, config);
-    // The DGL context gets a copy of the policy: take the snapshot after the
-    // enrichment, or graphs cannot read from --lora-model-dir / --hires-upscalers-dir.
-    models.workspace_file_access = policy;
     if (params.download.autodl.value_or(false)) {
         std::vector<fs::path> roots;
         for (const auto& root : policy.models)
@@ -721,8 +718,6 @@ void configure_server_file_access(ServerModels& models, const SDSvrParams& param
     }
 
     if (sd_ctx_set_file_access_callback(models.context.get(), allowed_dgl_path, &policy) != SD_STATUS_OK)
-        throw std::runtime_error(sd_get_last_error());
-    if (!sd_dgl_ctx_set_file_access_callback(sd_ctx_get_dgl_ctx(models.context.get()), allowed_dgl_path, &models.workspace_file_access))
         throw std::runtime_error(sd_get_last_error());
 }
 
