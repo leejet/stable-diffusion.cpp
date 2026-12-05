@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 #include "core/image_geometry.h"
@@ -348,10 +349,8 @@ namespace sd::dgl::models {
         LetterboxInput input  = make_letterbox_input(image, params.input_size);
         sd::Tensor<float> raw = detector->compute(n_threads, input.tensor);
         detector->runner_end();
-        if (raw.empty()) {
-            LOG_ERROR("YOLOv8 detector inference failed");
-            return {};
-        }
+        if (raw.empty())
+            throw std::runtime_error("YOLOv8 detector inference failed");
         auto detections = decode_detections(raw, detector->config, input, image, params);
         LOG_INFO("ADetailer detected %zu object(s)", detections.size());
         for (size_t i = 0; i < detections.size(); ++i) {
