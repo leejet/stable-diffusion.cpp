@@ -4,6 +4,7 @@
 #include <array>
 #include <unordered_map>
 #include <vector>
+#include "ggml-backend.h"
 #include "ggml.h"
 
 struct ggml_backend_buffer;
@@ -28,7 +29,8 @@ namespace sd {
         void restore();
         ~SegmentGraphBindings() { restore(); }
         bool bind_cached_inputs(const ggml_graph_cut::Segment& segment,
-                                const char* log_desc);
+                                const char* log_desc,
+                                ggml_backend_t consumer_backend = nullptr);
 
     private:
         struct ExternalBinding {

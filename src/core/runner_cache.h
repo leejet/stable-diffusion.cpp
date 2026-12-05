@@ -1,6 +1,7 @@
 #ifndef __SD_CORE_RUNNER_CACHE_H__
 #define __SD_CORE_RUNNER_CACHE_H__
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -52,19 +53,31 @@ namespace sd {
     class GraphCutTensorCache {
         ggml_backend_t backend_;
         CachedTensors tensors_;
+        // Consumer-side local copies for cross-device cut consumption (layer split).
+        std::map<ggml_backend_t, CachedTensors> local_copies_;
+        ggml_tensor* local_copy(ggml_backend_t consumer, const std::string& name, ggml_tensor* source);
+        void invalidate_local_copies(const std::string& name);
 
     public:
+        using BackendResolver = std::function<ggml_backend_t(const ggml_tensor*)>;
+
         explicit GraphCutTensorCache(ggml_backend_t backend)
             : backend_(backend) {}
         ggml_tensor* get(const std::string& name) const;
+        // Cached tensor usable by a consumer on `consumer`: the shared entry when it already
+        // lives on that device, otherwise a maintained local copy on the consumer's device.
+        ggml_tensor* get_local(ggml_backend_t consumer, const std::string& name);
         size_t resident_bytes(ggml_backend_dev_t device) const;
         size_t estimate_output_bytes(ggml_cgraph* graph,
                                      const ggml_graph_cut::Segment& segment) const;
         static bool can_bind_output(ggml_backend_t backend, const ggml_tensor* tensor);
-        bool bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs, CachedTensors* unused_outputs = nullptr);
-        ggml_status capture(ggml_cgraph* graph, const ggml_graph_cut::Segment& segment, const char* log_desc);
+        bool bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs,
+                          CachedTensors* unused_outputs = nullptr,
+                          const BackendResolver& backend_for_output = nullptr);
+        ggml_status capture(ggml_cgraph* graph, const ggml_graph_cut::Segment& segment, const char* log_desc,
+                            const BackendResolver& backend_for_output = nullptr);
         CachedTensors prune(const std::unordered_set<std::string>& keep_names);
-        void clear() { tensors_.clear(); }
+        void clear() { tensors_.clear(); local_copies_.clear(); }
     };
 }
 
