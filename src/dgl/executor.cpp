@@ -228,8 +228,8 @@ namespace sd::dgl {
                     failure = SD_STATUS_LOAD_FAILED;
                 state_.events.check_cancelled();
                 const auto start = operation.log_duration ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                Value value = operation.resource() ? (state_.plan ? state_.plan->load_resource(expr.get(), *bound.operation, args) : state_.context.load(*bound.operation, args, true))
-                                                   : operation.execute(args, state_);
+                Value value      = operation.resource() ? (state_.plan ? state_.plan->load_resource(expr.get(), *bound.operation, args) : state_.context.load(*bound.operation, args, true))
+                                                        : operation.execute(args, state_);
                 if (operation.resource()) {
                     if (state_.plan)
                         state_.plan->resource_loaded(expr.get(), value);
