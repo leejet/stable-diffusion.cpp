@@ -63,6 +63,14 @@ step. The resource plan therefore accounts for diffusion weights during
 `sample`. Each sampling call owns its prediction history and reports sampling
 events through the run's shared progress dispatcher.
 
+For built-ins registered with duration logging, the executor logs one INFO
+message per successful call. Durations below one second use milliseconds and
+durations of one second or more use seconds. Both use two decimal places, as in
+`vae_encode completed in 842.30 ms` and `sample completed in 6.41 s`.
+The duration covers the operation after argument evaluation, including any
+on-demand weight preparation, preprocessing and postprocessing within the
+call. A cache hit reports the time spent serving that invocation.
+
 ## What the context retains
 
 A context owns backend settings, memory budgets and the model cache. A
