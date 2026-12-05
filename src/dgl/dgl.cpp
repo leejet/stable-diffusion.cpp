@@ -169,7 +169,6 @@ sd_dgl_ctx_t* sd_dgl_ctx_create_once(void) {
 }
 
 void sd_dgl_ctx_free(sd_dgl_ctx_t* ctx) {
-    const sd::ConsoleOutputScope output;
     delete ctx;
 }
 

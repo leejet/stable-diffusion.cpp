@@ -1087,7 +1087,6 @@ std::vector<std::pair<std::string, float>> split_quotation_attention(
 }
 
 size_t sd_list_devices(char* buffer, size_t buffer_size) {
-    const sd::ConsoleOutputScope output;
     if (ggml_backend_dev_count() == 0) {
         // dynamic-backend builds discover their backend modules at runtime
         ggml_backend_load_all();

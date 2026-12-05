@@ -28,14 +28,6 @@ namespace sd {
     bool render_segment_progress(const SegmentProgress* progress, const ConsoleProgressLine* sampling = nullptr);
     void console_progress_newline();
     void finish_console_sampling(bool newline);
-
-    class ConsoleOutputScope {
-    public:
-        ConsoleOutputScope() noexcept;
-        ~ConsoleOutputScope();
-        ConsoleOutputScope(const ConsoleOutputScope&)            = delete;
-        ConsoleOutputScope& operator=(const ConsoleOutputScope&) = delete;
-    };
 }  // namespace sd
 
 void pretty_console_progress(int step, int steps, float time, sd::ConsoleProgressLine* line = nullptr);

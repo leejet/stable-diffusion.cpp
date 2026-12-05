@@ -63,7 +63,8 @@ namespace sd::dgl {
             return;
         }
         const auto& sampling = run.sampling_line_;
-        if (render_segment_progress(progress, sampling.completed < sampling.total ? &sampling : nullptr))
+        if (run.uses_console_progress() &&
+            render_segment_progress(progress, sampling.completed < sampling.total ? &sampling : nullptr))
             run.progress_line_open_ = false;
     }
 
@@ -132,7 +133,7 @@ namespace sd::dgl {
         : previous_(active_events),
           progress_({RunEvents::report_tiles,
                      RunEvents::report_loading,
-                     events.uses_console_progress() ? RunEvents::report_segments : nullptr,
+                     RunEvents::report_segments,
                      &events}) {
         active_events = &events;
     }

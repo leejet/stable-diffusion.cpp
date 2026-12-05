@@ -63,7 +63,6 @@ sd_status_t sd_upscaler_create(const sd_upscaler_opt_t* options, sd_upscaler_t**
 }
 
 void sd_upscaler_free(sd_upscaler_t* upscaler) {
-    const sd::ConsoleOutputScope output;
     delete upscaler;
 }
 

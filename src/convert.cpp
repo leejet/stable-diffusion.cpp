@@ -578,7 +578,6 @@ bool convert_with_components(const char* model_path,
                              int n_threads,
                              const sd_lora_t* loras,
                              int lora_count) {
-    const sd::ConsoleOutputScope output;
     if (!validate_tensor_types(output_type, tensor_type_rules)) {
         return false;
     }

@@ -5,7 +5,6 @@
 #include <memory>
 #include <new>
 
-#include "core/console_output.h"
 #include "dgl/diagnostic.h"
 #include "stable-diffusion.h"
 
@@ -25,7 +24,6 @@ namespace sd::api {
 
     template <typename Function>
     sd_status_t call(Function&& function, sd_status_t failure = SD_STATUS_INVALID_ARGUMENT) noexcept {
-        const sd::ConsoleOutputScope output;
         clear_error();
         try {
             return function();

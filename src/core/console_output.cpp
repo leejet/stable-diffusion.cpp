@@ -513,11 +513,8 @@ public:
         }
     }
 
-    void flush(size_t end = 0) {
-        if (current_console_writer)
-            return;
+    void wait_until_written(size_t end) {
         std::unique_lock<std::mutex> lock(mutex_);
-        end = end ? end : submitted_;
         completed_.wait(lock, [&] { return written_ >= end; });
     }
 };
@@ -531,8 +528,6 @@ static void print_progress_line(sd::ConsoleProgressLine line, char progress_char
     console_output().submit(ConsoleLine{
         std::move(line), progress_char, show_head, sampling ? std::this_thread::get_id() : std::thread::id{}});
 }
-
-static thread_local size_t console_output_depth = 0;
 
 bool sd::render_segment_progress(const SegmentProgress* progress, const ConsoleProgressLine* sampling) {
     static thread_local std::optional<bool> interactive;
@@ -560,15 +555,6 @@ void sd::console_progress_newline() {
 
 void sd::finish_console_sampling(bool newline) {
     console_output().submit(ConsoleSampleEnd{std::this_thread::get_id(), newline});
-}
-
-sd::ConsoleOutputScope::ConsoleOutputScope() noexcept {
-    ++console_output_depth;
-}
-
-sd::ConsoleOutputScope::~ConsoleOutputScope() {
-    if (--console_output_depth == 0)
-        console_output().flush();
 }
 
 void pretty_console_progress(int step, int steps, float time, sd::ConsoleProgressLine* line) {
@@ -690,6 +676,6 @@ void sd_set_log_callback(sd_log_cb_t cb, void* data) {
         auto& output      = console_output();
         const auto update = output.submit(callback);
         if (update)
-            output.flush(update);
+            output.wait_until_written(update);
     }
 }
