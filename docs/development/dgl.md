@@ -60,7 +60,8 @@ The first two statements describe which model and conditions to evaluate and how
 to combine the predictions. They keep the model reachable. The sampling
 operation drives the solver and evaluates that predictor at each required
 step. The resource plan therefore accounts for diffusion weights during
-`sample`. Each sampling call owns its own prediction history and progress state.
+`sample`. Each sampling call owns its prediction history and reports sampling
+events through the run's shared progress dispatcher.
 
 ## What the context retains
 
@@ -71,6 +72,7 @@ context can release it after its last use. Releasing a script binding and
 evicting cached weights are therefore separate lifetime decisions.
 
 One context runs one program at a time. Each run gets a fresh placement plan
-and its own progress, preview and cancellation state. Two runs of the same
+and its own progress and cancellation state. The active sampling pass sends
+its selected previews with the completed step event. Two runs of the same
 source can choose different weight placement as cached resources or available
 memory change. See [context execution settings](../dgl.md#context-execution-settings).
