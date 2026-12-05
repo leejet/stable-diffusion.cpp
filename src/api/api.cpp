@@ -62,17 +62,6 @@ enum sd_type_t str_to_sd_type(const char* str) {
     return SD_TYPE_COUNT;
 }
 
-sd_status_t sd_set_preview_callback(sd_preview_cb_t cb, const char* mode, int interval, bool denoised, bool noisy, void* data) {
-    sd::api::clear_error();
-    if (!mode)
-        return sd::api::error(SD_STATUS_INVALID_ARGUMENT, "preview.mode", "mode is required");
-    const auto parsed = str_to_preview(mode);
-    if (parsed == PREVIEW_COUNT)
-        return sd::api::error(SD_STATUS_INVALID_ARGUMENT, "preview.mode", "unknown preview mode");
-    sd_set_preview_callback_impl(cb, parsed, interval, denoised, noisy, data);
-    return SD_STATUS_OK;
-}
-
 void sd_set_prompt_image_callback(sd_ctx_t* ctx, sd_prompt_image_cb_t callback, void* data) {
     if (!ctx || !ctx->engine)
         return;
@@ -84,16 +73,16 @@ void sd_set_prompt_image_callback(sd_ctx_t* ctx, sd_prompt_image_cb_t callback, 
     }
 }
 
-void sd_set_generation_progress_callback(sd_ctx_t* ctx, sd_generation_progress_cb_t callback, void* data) {
-    if (!ctx || !ctx->engine)
-        return;
-    auto& engine = *ctx->engine;
-    std::lock_guard<std::recursive_mutex> lock(engine.mutex);
-    if (!engine.executing) {
-        engine.progress      = callback;
-        engine.progress_data = data;
-        engine.sample_pass   = 0;
-    }
+sd_status_t sd_ctx_set_progress_callback(sd_ctx_t* ctx, sd_generation_progress_cb_t callback, void* userdata, const sd_progress_options_t* options) {
+    return sd::api::call([&] {
+        if (!ctx || !ctx->engine)
+            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "context is required");
+        auto& engine = *ctx->engine;
+        std::unique_lock<std::recursive_mutex> lock(engine.mutex, std::try_to_lock);
+        if (!lock.owns_lock() || engine.executing || engine.probing_model)
+            return sd::api::error(SD_STATUS_BUSY, nullptr, "context is busy");
+        return sd_dgl_ctx_set_progress_callback(&engine.execution, callback, userdata, options);
+    });
 }
 
 sd_status_t sd_ctx_create(const sd_ctx_opt_t* options, sd_ctx_t** out) {

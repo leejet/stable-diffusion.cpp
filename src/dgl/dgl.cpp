@@ -51,7 +51,7 @@ namespace {
         RunEvents events;
 
         explicit ActiveRun(Context& context)
-            : context_(context), events(context.callbacks, false) {
+            : context_(context), events(context.callbacks) {
             context_.active_run = &events;
         }
 
@@ -129,7 +129,7 @@ namespace {
         RunState state{ctx, events};
         ctx.models->clear_host_memory_error();
         try {
-            events.report("executing");
+            events.begin_execution();
             return std::make_unique<sd_dgl_result_t>(run(graph, state, std::move(inputs)));
         } catch (const std::exception& error) {
             events.check_cancelled();
@@ -196,26 +196,25 @@ bool sd_dgl_ctx_set_file_access_callback(sd_dgl_ctx_t* ctx, sd_dgl_file_access_c
            }) == SD_STATUS_OK;
 }
 
-sd_status_t sd_dgl_ctx_set_progress_callback(sd_dgl_ctx_t* ctx, sd_generation_progress_cb_t callback, void* userdata) {
+sd_status_t sd_dgl_ctx_set_progress_callback(sd_dgl_ctx_t* ctx, sd_generation_progress_cb_t callback, void* userdata, const sd_progress_options_t* options) {
     return api_call([&] {
-        auto lock                    = lock_idle(ctx);
-        ctx->callbacks.progress      = callback;
-        ctx->callbacks.progress_data = userdata;
-    });
-}
-
-sd_status_t sd_dgl_ctx_set_preview_callback(sd_dgl_ctx_t* ctx, sd_dgl_preview_cb_t callback, const char* mode, int interval, bool denoised, bool noisy, void* userdata) {
-    return api_call([&] {
-        auto lock          = lock_idle(ctx);
-        const auto preview = callback && mode ? str_to_preview(mode) : PREVIEW_NONE;
-        if (callback && (!mode || preview == PREVIEW_COUNT))
-            throw Error(SD_STATUS_INVALID_ARGUMENT, "preview mode must be none, proj, tae or vae");
-        ctx->callbacks.preview      = callback;
-        ctx->callbacks.preview_data = userdata;
-        ctx->callbacks.mode         = preview;
-        ctx->callbacks.interval     = interval;
-        ctx->callbacks.denoised     = denoised;
-        ctx->callbacks.noisy        = noisy;
+        auto lock = lock_idle(ctx);
+        RunCallbacks callbacks;
+        if (callback) {
+            callbacks.progress      = callback;
+            callbacks.progress_data = userdata;
+            if (options) {
+                const auto& preview = options->preview;
+                callbacks.mode      = preview.mode ? str_to_preview(preview.mode) : PREVIEW_NONE;
+                if (callbacks.mode == PREVIEW_COUNT)
+                    throw Error(SD_STATUS_INVALID_ARGUMENT, "preview mode must be none, proj, tae or vae");
+                callbacks.interval         = preview.interval;
+                callbacks.denoised         = preview.denoised;
+                callbacks.noisy            = preview.noisy;
+                callbacks.console_progress = options->console_progress;
+            }
+        }
+        ctx->callbacks = callbacks;
     });
 }
 

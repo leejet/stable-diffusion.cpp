@@ -148,17 +148,20 @@ namespace sd::api {
             throw dgl::Error(SD_STATUS_CANCELLED, "generation cancelled");
     }
 
-    GenerationRun::GenerationRun(GenerationContext& context)
-        : context_(context) {
-        std::unique_lock<std::recursive_mutex> lock(context_.mutex, std::try_to_lock);
-        if (!lock.owns_lock() || context_.executing || context_.probing_model)
+    dgl::RunCallbacks GenerationRun::begin(GenerationContext& context) {
+        std::unique_lock<std::recursive_mutex> lock(context.mutex, std::try_to_lock);
+        if (!lock.owns_lock() || context.executing || context.probing_model)
             throw dgl::Error(SD_STATUS_BUSY, "context is busy");
-        std::unique_lock<std::mutex> execution_lock(context_.execution.mutex, std::try_to_lock);
-        if (!execution_lock.owns_lock() || context_.execution.active_run)
+        std::unique_lock<std::mutex> execution_lock(context.execution.mutex, std::try_to_lock);
+        if (!execution_lock.owns_lock() || context.execution.active_run)
             throw dgl::Error(SD_STATUS_BUSY, "DGL context is busy");
-        context_.execution.generating = true;
-        context_.executing            = true;
+        context.execution.generating = true;
+        context.executing            = true;
+        return context.execution.callbacks;
     }
+
+    GenerationRun::GenerationRun(GenerationContext& context)
+        : context_(context), events_(begin(context)) {}
 
     GenerationRun::~GenerationRun() {
         std::lock_guard<std::recursive_mutex> lock(context_.mutex);
@@ -168,15 +171,8 @@ namespace sd::api {
         context_.executing = false;
     }
 
-    static void generation_progress(const sd_generation_progress_t* info, void* data) {
-        auto& context   = *static_cast<GenerationContext*>(data);
-        auto translated = *info;
-        translated.sample_pass += context.sample_pass;
-        if (context.progress)
-            context.progress(&translated, context.progress_data);
-    }
-
-    dgl::Value execute_program(GenerationContext& context, const GenerationProgram& program, const dgl::Graph* compiled) {
+    dgl::Value GenerationRun::execute_program(const GenerationProgram& program, const dgl::Graph* compiled) {
+        auto& context = context_;
         context.check_cancelled();
         FileAccessScope access(context.file_access);
         dgl::Graph graph;
@@ -185,31 +181,26 @@ namespace sd::api {
             compiled = &graph;
         }
         context.check_cancelled();
-        dgl::RunCallbacks callbacks;
-        callbacks.progress      = generation_progress;
-        callbacks.progress_data = &context;
-        dgl::RunEvents events(callbacks, true);
         struct ActiveRun {
             GenerationContext& context;
-            dgl::RunEvents& events;
             ~ActiveRun() {
                 std::lock_guard<std::recursive_mutex> lock(context.mutex);
                 std::lock_guard<std::mutex> execution_lock(context.execution.mutex);
-                context.sample_pass += events.preview_info().sample_pass;
                 context.active_run           = nullptr;
                 context.execution.active_run = nullptr;
             }
-        } active{context, events};
+        } active{context};
         {
             std::lock_guard<std::recursive_mutex> lock(context.mutex);
             std::lock_guard<std::mutex> execution_lock(context.execution.mutex);
-            context.active_run           = &events;
-            context.execution.active_run = &events;
+            context.active_run           = &events_;
+            context.execution.active_run = &events_;
             if (context.cancellation.load() == SD_CANCEL_ALL)
-                events.cancel();
+                events_.cancel();
         }
-        dgl::RunEventsScope scope(events);
-        dgl::RunState state{context.execution, events};
+        dgl::RunEventsScope scope(events_);
+        dgl::RunState state{context.execution, events_};
+        events_.begin_execution();
         LOG_DEBUG("Executing DGL program:\n%s", compiled->source.c_str());
         return dgl::run(*compiled, state, program.inputs);
     }
@@ -236,7 +227,7 @@ namespace sd::api {
             if (context.cancellation.load() == SD_CANCEL_NEW_LATENTS)
                 break;
             auto program = image_program(context, config.image, snapshot.get(), int64_t((uint64_t(seed) + uint64_t(i)) & INT64_MAX));
-            auto value   = execute_program(context, program);
+            auto value   = request.execute_program(program);
             append_program_image(*result, value, program.source);
         }
         if (result->images.empty())
@@ -254,7 +245,7 @@ namespace sd::api {
         if (status != SD_STATUS_OK)
             return status;
         auto program = video_program(context, config.video, snapshot.get(), resolved_seed(config.video.seed));
-        auto value   = execute_program(context, program);
+        auto value   = request.execute_program(program);
         auto result  = std::make_unique<sd_result_t>();
         set_program_video(*result, value, program.source);
         context.check_cancelled();

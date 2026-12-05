@@ -175,18 +175,46 @@ The bundled CLI and server retain these modes as strings and pass them directly
 to setters. Enum parsers, enum name helpers, parameter configuration layouts and
 name tables are internal and are not exported by the shared library.
 
-Preview registration also uses strings:
+## Progress and previews
+
+Register a progress callback on an idle context. Both context types use the
+same event and options. A DGL context borrowed from `sd_ctx_get_dgl_ctx()`
+shares the registration with its owning context.
 
 ```c
-sd_status_t status = sd_set_preview_callback(callback, "proj", 5,
-                                             true, false, user_data);
-/* Disable registration when the context is idle. */
-sd_set_preview_callback(NULL, "none", 1, false, false, NULL);
+const sd_progress_options_t options = {
+    .console_progress = true,
+    .preview = { .mode = "proj", .interval = 5, .denoised = true },
+};
+sd_status_t status = sd_ctx_set_progress_callback(ctx, callback, user_data, &options);
+/* For a DGL context, call sd_dgl_ctx_set_progress_callback with the same options. */
+/* Clear registration when idle. */
+sd_ctx_set_progress_callback(ctx, NULL, NULL, NULL);
 ```
 
-Preview modes are `none`, `proj`, `tae` and `vae`. A null or unknown mode returns
-`SD_STATUS_INVALID_ARGUMENT` and preserves the previous registration. See the
-public header for interval, noisy/denoised and callback lifetime semantics.
+With a callback registered, set `console_progress` to keep the library's
+progress bars visible. A null options pointer subscribes to progress with
+previews and console output disabled. When the callback is cleared, console
+output resumes.
+
+The event's `stage` is a string. On `sampling`, cast `stage_data` to
+`const sd_sampling_progress_t*` for the sampling pass, step time and optional
+frames. On counted `loading` events, it points to `sd_loading_progress_t` with
+bytes processed and elapsed seconds. Other stages can be displayed using the
+common fields. A `total` of zero means the total is unknown.
+
+Sampling emits one event at the start of each pass and one per completed
+logical step. A step can carry both denoised and noisy frames. A positive
+preview interval selects every Nth step, a negative interval selects one
+step by its absolute value, and zero selects the last step of the first
+pass. Pass numbers start at one for each request and continue across the
+images of a batch. Preview modes are `none`, `proj`, `tae` and `vae`. A null
+preview mode disables previews. An unknown mode preserves the previous
+registration and returns `SD_STATUS_INVALID_ARGUMENT`.
+
+Events run synchronously on the executing thread. Callbacks must not throw.
+Data is borrowed for the duration of the callback. Use `sd_tensor_retain()`
+to keep an individual frame.
 
 ## Tensor data
 
