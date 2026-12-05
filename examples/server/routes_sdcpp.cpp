@@ -1,7 +1,9 @@
 #include "routes.h"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <iterator>
 #include <utility>
 
 #include "async_jobs.h"
@@ -460,6 +462,14 @@ static bool parse_vid_gen_request(const json& body,
 }
 
 bool parse_native_job_request(const json& body, ServerRuntime& runtime, AsyncGenerationJob& job, std::string& error_message) {
+    if (const auto preview = body.find("preview"); preview != body.end()) {
+        const auto* mode  = preview->get_ptr<const std::string*>();
+        const auto& modes = example_options::preview_modes;
+        if (!mode || std::find(std::begin(modes), std::end(modes), *mode) == std::end(modes)) {
+            error_message = "preview must be none, proj, tae or vae";
+            return false;
+        }
+    }
     if (job.kind != AsyncJobKind::VidGen)
         return parse_img_gen_request(body, runtime, job.img_gen, error_message);
     if (!parse_vid_gen_request(body, runtime, job.vid_gen, error_message))

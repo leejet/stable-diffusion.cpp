@@ -194,8 +194,8 @@ sd_ctx_set_progress_callback(ctx, NULL, NULL, NULL);
 
 With a callback registered, set `console_progress` to keep the library's
 progress bars visible. A null options pointer subscribes to progress with
-previews and console output disabled. When the callback is cleared, console
-output resumes.
+previews and console output disabled. Passing a null callback clears the
+registration, ignores the options, and restores console progress.
 
 The event's `stage` is a string. On `sampling`, cast `stage_data` to
 `const sd_sampling_progress_t*` for the sampling pass, step time and optional

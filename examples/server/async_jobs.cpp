@@ -119,6 +119,7 @@ static void job_progress_callback(const sd_generation_progress_t* progress, void
 
 class JobProgressGuard {
     sd_ctx_t* ctx_;
+    sd_status_t status_;
 
 public:
     JobProgressGuard(sd_ctx_t* ctx, AsyncGenerationJob& job)
@@ -129,14 +130,15 @@ public:
             options.preview = {job.img_gen.preview_mode.c_str(), std::max(1, job.img_gen.preview_interval), true, false};
         else if (job.kind == AsyncJobKind::VidGen)
             options.preview = {job.vid_gen.preview_mode.c_str(), std::max(1, job.vid_gen.preview_interval), true, false};
-        if (sd_ctx_set_progress_callback(ctx_, job_progress_callback, &job, &options) != SD_STATUS_OK)
-            throw std::runtime_error(sd_get_last_error());
+        status_ = sd_ctx_set_progress_callback(ctx_, job_progress_callback, &job, &options);
     }
 
     ~JobProgressGuard() {
-        if (sd_ctx_set_progress_callback(ctx_, nullptr, nullptr, nullptr) != SD_STATUS_OK)
+        if (status_ == SD_STATUS_OK && sd_ctx_set_progress_callback(ctx_, nullptr, nullptr, nullptr) != SD_STATUS_OK)
             LOG_WARN("could not clear job progress callback: %s", sd_get_last_error());
     }
+
+    sd_status_t status() const { return status_; }
 
     JobProgressGuard(const JobProgressGuard&)            = delete;
     JobProgressGuard& operator=(const JobProgressGuard&) = delete;
@@ -380,6 +382,10 @@ bool execute_img_gen_job(ServerRuntime& runtime,
         }
         JobCancellationMonitor cancellation(runtime.sd_ctx, job);
         JobProgressGuard progress(runtime.sd_ctx, job);
+        if (progress.status() != SD_STATUS_OK) {
+            error_message = sd_get_last_error();
+            return false;
+        }
         if (!generate_server_images(runtime.sd_ctx, job.img_gen, results, error_message) || job.cancel_requested.load()) {
             return false;
         }
@@ -452,6 +458,10 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
         auto params = job.vid_gen.to_video_opt();
         JobCancellationMonitor cancellation(runtime.sd_ctx, job);
         JobProgressGuard progress(runtime.sd_ctx, job);
+        if (progress.status() != SD_STATUS_OK) {
+            error_message = sd_get_last_error();
+            return false;
+        }
         PromptImageCallbackGuard prompt_images(runtime.sd_ctx, job.vid_gen.gen_params);
         sd_result_t* generated = nullptr;
         if (generate_sd_video(runtime.sd_ctx, params, &generated)) {
@@ -762,6 +772,10 @@ static sd_status_t execute_dgl_job(ServerRuntime& runtime,
                 return SD_STATUS_CANCELLED;
             auto* ctx = sd_ctx_get_dgl_ctx(runtime.sd_ctx);
             JobProgressGuard progress(runtime.sd_ctx, job);
+            if (progress.status() != SD_STATUS_OK) {
+                error_message = sd_get_last_error();
+                return progress.status();
+            }
             JobCancellationMonitor cancellation(job, [ctx]() {
                 sd_dgl_ctx_cancel(ctx);
             });

@@ -326,10 +326,10 @@ typedef struct {
     sd_preview_options_t preview;
 } sd_progress_options_t;
 
-// Register or clear while idle. A NULL callback clears registration. A NULL
-// options pointer uses defaults. Options are copied. Invalid options preserve
-// the previous registration. Built-in progress is shown when no callback is
-// registered or console_progress is true.
+// Register or clear while idle. A NULL callback clears registration and ignores
+// options. When registering, a NULL options pointer uses defaults. Options are
+// copied. Invalid options preserve the previous registration. Built-in progress
+// is shown when no callback is registered or console_progress is true.
 // Callbacks run synchronously on the executing thread and must not throw.
 // The event, strings, payloads and frames are borrowed until the callback
 // returns. Use sd_tensor_retain() to keep a frame. total == 0 means unknown.

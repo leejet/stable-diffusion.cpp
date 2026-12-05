@@ -195,8 +195,7 @@ namespace sd::api {
             std::lock_guard<std::mutex> execution_lock(context.execution.mutex);
             context.active_run           = &events_;
             context.execution.active_run = &events_;
-            if (context.cancellation.load() == SD_CANCEL_ALL)
-                events_.cancel();
+            events_.set_cancelled(context.cancellation.load() == SD_CANCEL_ALL);
         }
         dgl::RunEventsScope scope(events_);
         dgl::RunState state{context.execution, events_};
