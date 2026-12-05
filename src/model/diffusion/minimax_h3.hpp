@@ -23,6 +23,12 @@ namespace MiniMaxH3 {
 
     constexpr int H3_GRAPH_SIZE                   = 131072;
     constexpr float DEFAULT_ATTN_CHUNK_BUDGET_GIB = 2.f;
+    // Optional token-chunk budget for the MiniMax-H3 MLP projections (GiB; 0 disables extra chunking).
+    // Set via --model-args minimax_h3_mlp_chunk_budget_gib=<GiB>. Process-wide by design: one model per process.
+    static inline float& h3_mlp_chunk_budget_gib() {
+        static float value = 0.f;
+        return value;
+    }
     constexpr float FRAME_RESCALE                 = 5.f / 3.f;
     constexpr float VISUAL_COND_TIMESTEP          = 0.999f;
 
@@ -276,6 +282,11 @@ namespace MiniMaxH3 {
                 size_t alignment    = ggml_backend_buft_get_alignment(buft);
                 size_t chunk_budget = ggml_backend_buft_get_max_size(buft);
                 chunk_budget -= chunk_budget % alignment;
+                if (h3_mlp_chunk_budget_gib() > 0.f) {
+                    size_t cap = static_cast<size_t>(h3_mlp_chunk_budget_gib() * (1024.f * 1024.f * 1024.f));
+                    cap       -= cap % alignment;
+                    chunk_budget = std::min(chunk_budget, cap);
+                }
                 // Use the backend's preferred allocation size as a conservative chunk budget.
                 // Matmul outputs are F32 even for quantized weights.
                 size_t token_bytes = ggml_row_size(GGML_TYPE_F32, std::max(x->ne[0], 2 * ffn_hidden_size)) * x->ne[2] * x->ne[3];
@@ -366,6 +377,11 @@ namespace MiniMaxH3 {
                 // This is a conservative chunk budget, not an operation support limit.
                 size_t chunk_budget = ggml_backend_buft_get_max_size(buft);
                 chunk_budget -= chunk_budget % alignment;
+                if (h3_mlp_chunk_budget_gib() > 0.f) {
+                    size_t cap = static_cast<size_t>(h3_mlp_chunk_budget_gib() * (1024.f * 1024.f * 1024.f));
+                    cap       -= cap % alignment;
+                    chunk_budget = std::min(chunk_budget, cap);
+                }
                 size_t token_bytes = ggml_row_size(GGML_TYPE_F32, 3 * heads * head_dim) * inputs[0]->ne[2] * inputs[0]->ne[3];
                 chunk_size         = static_cast<int64_t>(std::min<size_t>(chunk_size, std::max<size_t>(1, chunk_budget / token_bytes)));
             }
@@ -1268,6 +1284,14 @@ namespace MiniMaxH3 {
                     float parsed = 0.f;
                     if (parse_strict_float(value, parsed) && std::isfinite(parsed) && parsed >= 0.f) {
                         head_chunk_budget_gib = parsed;
+                    } else {
+                        LOG_WARN("ignoring invalid MiniMax-H3 model arg '%s=%s': expected a finite non-negative GiB budget", key.c_str(), value.c_str());
+                    }
+                } else if (key == "minimax_h3_mlp_chunk_budget_gib") {
+                    float parsed = 0.f;
+                    if (parse_strict_float(value, parsed) && std::isfinite(parsed) && parsed >= 0.f) {
+                        h3_mlp_chunk_budget_gib() = parsed;
+                        LOG_INFO("MiniMax-H3 MLP chunk budget: %.3g GiB (0 disables token chunking)", parsed);
                     } else {
                         LOG_WARN("ignoring invalid MiniMax-H3 model arg '%s=%s': expected a finite non-negative GiB budget", key.c_str(), value.c_str());
                     }
