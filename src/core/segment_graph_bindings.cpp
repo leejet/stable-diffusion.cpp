@@ -7,6 +7,7 @@
 #include "core/runner_cache.h"
 #include "core/util.h"
 #include "ggml.h"
+#include "ggml-backend.h"
 
 namespace sd {
     SegmentGraphBindings::SegmentGraphBindings(GraphCutTensorCache& tensor_cache,
@@ -103,7 +104,8 @@ namespace sd {
 
     bool SegmentGraphBindings::bind_cached_inputs(
         const ggml_graph_cut::Segment& segment,
-        const char* log_desc) {
+        const char* log_desc,
+        ggml_backend_t consumer_backend) {
         std::unordered_map<ggml_tensor*, ggml_tensor*> cached_view_sources;
         for (const auto& input : segment.input_refs) {
             if (input.type != ggml_graph_cut::Segment::INPUT_PREVIOUS_CUT) {
@@ -113,7 +115,7 @@ namespace sd {
             if (input_tensor == nullptr) {
                 continue;
             }
-            ggml_tensor* cached_tensor = tensor_cache_.get(input.display_name);
+            ggml_tensor* cached_tensor = tensor_cache_.get_local(consumer_backend, input.display_name);
             if (cached_tensor == nullptr) {
                 LOG_ERROR("%s missing graph cut cache tensor: %s",
                           log_desc,

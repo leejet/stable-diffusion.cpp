@@ -177,8 +177,53 @@ namespace sd {
         return cached_tensor(tensors_, name);
     }
 
+    ggml_tensor* GraphCutTensorCache::local_copy(ggml_backend_t consumer, const std::string& name, ggml_tensor* source) {
+        auto& per_backend = local_copies_[consumer];
+        auto found        = per_backend.find(name);
+        if (found != per_backend.end()) {
+            return found->second->tensor;
+        }
+        ggml_status status;
+        auto entry = CachedTensor::copy(consumer, name, source, status);
+        if (entry == nullptr || status != GGML_STATUS_SUCCESS) {
+            LOG_ERROR("graph cut cache failed to copy tensor to consumer backend: %s", name.c_str());
+            per_backend.erase(name);
+            return nullptr;
+        }
+        ggml_tensor* result = entry->tensor;
+        per_backend[name]   = std::move(entry);
+        return result;
+    }
+
+    ggml_tensor* GraphCutTensorCache::get_local(ggml_backend_t consumer, const std::string& name) {
+        ggml_tensor* tensor = get(name);
+        if (tensor == nullptr || consumer == nullptr) {
+            return tensor;
+        }
+        ggml_backend_buffer_t buffer = ggml_graph_cut::tensor_buffer(tensor);
+        if (buffer == nullptr) {
+            return tensor;
+        }
+        ggml_backend_dev_t source_device   = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
+        ggml_backend_dev_t consumer_device = ggml_backend_get_device(consumer);
+        if (source_device == nullptr || source_device == consumer_device) {
+            return tensor;
+        }
+        return local_copy(consumer, name, tensor);
+    }
+
+    void GraphCutTensorCache::invalidate_local_copies(const std::string& name) {
+        for (auto& per_backend : local_copies_) {
+            per_backend.second.erase(name);
+        }
+    }
+
     size_t GraphCutTensorCache::resident_bytes(ggml_backend_dev_t device) const {
-        return sd::resident_bytes(tensors_, device);
+        size_t bytes = sd::resident_bytes(tensors_, device);
+        for (const auto& per_backend : local_copies_) {
+            bytes += sd::resident_bytes(per_backend.second, device);
+        }
+        return bytes;
     }
 
     bool GraphCutTensorCache::can_bind_output(ggml_backend_t backend, const ggml_tensor* tensor) {
@@ -186,19 +231,27 @@ namespace sd {
                ggml_is_contiguous(tensor) && ggml_backend_supports_op(backend, tensor);
     }
 
-    bool GraphCutTensorCache::bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs, CachedTensors* unused_outputs) {
+    bool GraphCutTensorCache::bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs,
+                                           CachedTensors* unused_outputs,
+                                           const BackendResolver& backend_for_output) {
         for (const ggml_tensor* output : outputs) {
             auto tensor       = const_cast<ggml_tensor*>(output);
             const auto cached = get(tensor->name);
             if (cached != nullptr && tensor->buffer == cached->buffer && tensor->data == cached->data) {
                 continue;
             }
+            ggml_backend_t target = backend_for_output ? backend_for_output(tensor) : nullptr;
+            if (target == nullptr) {
+                target = backend_;
+            }
             std::unique_ptr<CachedTensor> entry;
             if (unused_outputs != nullptr) {
-                auto match = std::find_if(unused_outputs->begin(), unused_outputs->end(), [&](const auto& item) {
+                const auto target_device = ggml_backend_get_device(target);
+                auto match               = std::find_if(unused_outputs->begin(), unused_outputs->end(), [&](const auto& item) {
                     const auto* previous = item.second->tensor;
                     return tensor->type == previous->type && ggml_are_same_shape(tensor, previous) &&
-                           std::equal(std::begin(tensor->nb), std::end(tensor->nb), std::begin(previous->nb));
+                           std::equal(std::begin(tensor->nb), std::end(tensor->nb), std::begin(previous->nb)) &&
+                           ggml_backend_buft_get_device(ggml_backend_buffer_get_type(item.second->buffer)) == target_device;
                 });
                 if (match != unused_outputs->end()) {
                     entry = std::move(match->second);
@@ -207,7 +260,7 @@ namespace sd {
                 }
             }
             if (entry == nullptr) {
-                entry = CachedTensor::allocate(backend_, tensor->name, tensor, unused_outputs != nullptr);
+                entry = CachedTensor::allocate(target, tensor->name, tensor, unused_outputs != nullptr);
             }
             if (entry == nullptr) {
                 if (unused_outputs != nullptr) {
@@ -218,6 +271,7 @@ namespace sd {
             tensor->buffer         = entry->tensor->buffer;
             tensor->data           = entry->tensor->data;
             tensor->extra          = entry->tensor->extra;
+            invalidate_local_copies(tensor->name);
             tensors_[tensor->name] = std::move(entry);
         }
         return true;
@@ -259,12 +313,18 @@ namespace sd {
                 unused_outputs.insert(tensors_.extract(current));
             }
         }
+        for (auto& per_backend : local_copies_) {
+            for (auto it = per_backend.second.begin(); it != per_backend.second.end();) {
+                it = keep_names.count(it->first) ? std::next(it) : per_backend.second.erase(it);
+            }
+        }
         return unused_outputs;
     }
 
     ggml_status GraphCutTensorCache::capture(ggml_cgraph* graph,
                                              const ggml_graph_cut::Segment& segment,
-                                             const char* log_desc) {
+                                             const char* log_desc,
+                                             const BackendResolver& backend_for_output) {
         size_t copied_bytes = 0;
         size_t copied_count = 0;
         for (int index : segment.output_node_indices) {
@@ -277,8 +337,12 @@ namespace sd {
             if (cached != nullptr && output->buffer == cached->buffer && output->data == cached->data) {
                 continue;
             }
+            ggml_backend_t target = backend_for_output ? backend_for_output(output) : nullptr;
+            if (target == nullptr) {
+                target = backend_;
+            }
             ggml_status status;
-            auto entry = CachedTensor::copy(backend_, output->name, ggml_graph_cut::cache_source_tensor(output), status);
+            auto entry = CachedTensor::copy(target, output->name, ggml_graph_cut::cache_source_tensor(output), status);
             if (entry == nullptr) {
                 LOG_ERROR("%s failed to capture graph cut tensor: %s", log_desc, output->name);
                 return status;
@@ -286,6 +350,7 @@ namespace sd {
             const size_t size = ggml_backend_buffer_get_size(entry->buffer);
             copied_bytes      = size > SIZE_MAX - copied_bytes ? SIZE_MAX : copied_bytes + size;
             ++copied_count;
+            invalidate_local_copies(output->name);
             tensors_[output->name] = std::move(entry);
         }
         ggml_backend_synchronize(backend_);
