@@ -346,7 +346,6 @@ namespace sd::dgl::models {
         Model::ExecutionScope scope(*this);
         scope.require_ready();
         LetterboxInput input  = make_letterbox_input(image, params.input_size);
-        int64_t start         = ggml_time_ms();
         sd::Tensor<float> raw = detector->compute(n_threads, input.tensor);
         detector->runner_end();
         if (raw.empty()) {
@@ -354,9 +353,7 @@ namespace sd::dgl::models {
             return {};
         }
         auto detections = decode_detections(raw, detector->config, input, image, params);
-        LOG_INFO("ADetailer detected %zu object(s), taking %.2fs",
-                 detections.size(),
-                 (ggml_time_ms() - start) / 1000.f);
+        LOG_INFO("ADetailer detected %zu object(s)", detections.size());
         for (size_t i = 0; i < detections.size(); ++i) {
             const auto& detection = detections[i];
             std::string object    = "class_" + std::to_string(detection.class_id);
