@@ -100,6 +100,7 @@ sd_status_t sd_ctx_create(const sd_ctx_opt_t* options, sd_ctx_t** out) {
 }
 
 void sd_ctx_free(sd_ctx_t* context) {
+    const sd::ConsoleOutputScope output;
     delete context;
 }
 

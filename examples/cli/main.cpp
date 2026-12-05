@@ -571,8 +571,11 @@ int main(int argc, const char* argv[]) {
     SDGenerationParams gen_params;
     gen_params.seed = 42;
 
-    sd_set_log_callback(sd_log_cb, (void*)&cli_params);
     parse_args(argc, argv, cli_params, ctx_params, gen_params);
+    sd_set_log_callback(sd_log_cb, &cli_params);
+    struct ClearLogCallback {
+        ~ClearLogCallback() { sd_set_log_callback(nullptr, nullptr); }
+    } clear_log_callback;
 
     const bool preview_enabled = cli_params.preview_method != "none" && cli_params.preview_method != "off";
     sd_progress_options_t progress_options{

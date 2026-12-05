@@ -323,6 +323,7 @@ bool add_rpc_devices(const std::string& servers) {
 }
 
 bool sd_add_rpc_servers(const char* servers) {
+    const sd::ConsoleOutputScope output;
     return add_rpc_devices(servers ? servers : "");
 }
 
@@ -484,6 +485,7 @@ static ggml_backend_t init_named_backend(const std::string& name) {
 }
 
 bool sd_device_memory(const char* device, size_t* free_bytes, size_t* total_bytes) {
+    const sd::ConsoleOutputScope output;
     if (device == nullptr || free_bytes == nullptr || total_bytes == nullptr) {
         return false;
     }
@@ -742,6 +744,7 @@ ggml_backend_buffer_t sd_backend_try_alloc_buffer_from_cache(ggml_backend_buffer
 }
 
 const char* sd_get_system_info() {
+    const sd::ConsoleOutputScope output;
     static std::string cache_info = []() -> std::string {
         ggml_backend_load_all_once();
         std::stringstream ss;
