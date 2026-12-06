@@ -76,6 +76,7 @@ enum SDVersion {
     VERSION_SEEDVR2,
     VERSION_KANDINSKY_IMAGESR,
     VERSION_NUCLEUS_IMAGE,
+    VERSION_FASTWAN2_2_TI2V,
     VERSION_COUNT,
 };
 
@@ -181,6 +182,13 @@ static inline bool sd_version_is_minimax_h3_image(SDVersion version) {
 
 static inline bool sd_version_is_wan(SDVersion version) {
     if (version == VERSION_WAN2 || version == VERSION_WAN2_2_I2V || version == VERSION_WAN2_2_TI2V || version == VERSION_WAN2_2_S2V) {
+        return true;
+    }
+    return false;
+}
+
+static inline bool sd_version_is_fastwan(SDVersion version) {
+    if (version == VERSION_FASTWAN2_2_TI2V) {
         return true;
     }
     return false;

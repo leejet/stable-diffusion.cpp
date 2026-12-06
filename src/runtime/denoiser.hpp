@@ -1478,6 +1478,37 @@ private:
     }
 };
 
+struct FastWanFlowDenoiser : public DiscreteFlowDenoiser {
+    FastWanFlowDenoiser() = default;
+
+    // FastWan2.2 TI2V-5B is DMD-distilled. FastVideo runs it via DmdDenoisingStage with
+    // hardcoded timesteps [1000, 757, 522] (FastVideo/fastvideo/configs/pipelines/wan.py:
+    // FastWan2_2_TI2V_5B_Config.dmd_denoising_steps).
+    //
+    // The flow shift is irrelevant here and must NOT be applied. FastVideo constructs
+    // FlowMatchEulerDiscreteScheduler(shift=8) but never calls set_timesteps, so the
+    // scheduler keeps its __init__ schedule where timesteps = shift(sigma)*1000 and
+    // sigmas = shift(sigma). Both x0 recovery (pred_noise_to_pred_video) and re-noise
+    // (add_noise) look up the sigma via argmin(|scheduler.timesteps - dmd_step|). Since
+    // scheduler.timesteps == scheduler.sigmas*1000, that lookup chooses the nearest
+    // sigma to dmd_step/1000 rather than applying another shift to the raw label.
+    // The finite grid depends on shift: shift=8 yields [1.0, 0.7567567, 0.5217391].
+    // We retain the continuous targets [1.0, 0.757, 0.522], paired with raw timesteps
+    // [1000, 757, 522]. Applying a second shift to these sigmas (as an earlier version
+    // did) injects too much noise per step and produces garbage.
+    static constexpr float DMD_SIGMAS[3] = {1.0f, 0.757f, 0.522f};
+
+    std::vector<float> get_sigmas(uint32_t /*n*/, int /*image_seq_len*/, scheduler_t /*scheduler_type*/, SDVersion /*version*/, const char* /*extra_sample_args*/ = nullptr) override {
+        std::vector<float> sigmas(std::begin(DMD_SIGMAS), std::end(DMD_SIGMAS));
+        sigmas.push_back(0.0f);
+        return sigmas;
+    }
+
+    float sigma_to_t(float sigma) override {
+        return sigma * 1000.0f;
+    }
+};
+
 struct FluxFlowDenoiser : public DiscreteFlowDenoiser {
     FluxFlowDenoiser() = default;
 
@@ -1892,6 +1923,37 @@ static sd::Tensor<float> sample_euler(denoise_cb_t model,
         sd::Tensor<float> denoised = std::move(denoised_opt.pred);
         sd::Tensor<float> d        = (x - denoised) / sigma;
         x += d * (sigmas[i + 1] - sigma);
+    }
+    return x;
+}
+
+// DMD (Distribution Matching Distillation) sampling for FastVideo-style distilled
+// flow-matching models. Matches FastVideo's DmdDenoisingStage: at each step, take
+// the model's clean-sample prediction (x0), then re-noise to the next sigma level
+// with fresh Gaussian noise. This is not ODE integration — each step throws away
+// the current state in favor of x0_pred, so the trajectory is discontinuous.
+//
+// The caller supplies a fixed sigma schedule (e.g. FastWanFlowDenoiser::get_sigmas()).
+// --steps is ignored because a DMD-distilled model is trained for one specific list.
+static sd::Tensor<float> sample_dmd(denoise_cb_t model,
+                                    sd::Tensor<float> x,
+                                    const std::vector<float>& sigmas,
+                                    std::shared_ptr<RNG> rng) {
+    int steps = static_cast<int>(sigmas.size()) - 1;
+    for (int i = 0; i < steps; i++) {
+        float sigma       = sigmas[i];
+        auto denoised_opt = model(x, sigma, i + 1);
+        if (denoised_opt.pred.empty()) {
+            return {};
+        }
+        sd::Tensor<float> x0_pred = std::move(denoised_opt.pred);
+        float sigma_next          = sigmas[i + 1];
+        if (sigma_next > 0.0f) {
+            sd::Tensor<float> noise = sd::Tensor<float>::randn_like(x0_pred, rng);
+            x                       = x0_pred * (1.0f - sigma_next) + noise * sigma_next;
+        } else {
+            x = std::move(x0_pred);
+        }
     }
     return x;
 }
@@ -3170,6 +3232,8 @@ static sd::Tensor<float> sample_k_diffusion(sample_method_t method,
             return sample_euler_ancestral_cfg_pp(model, std::move(x), sigmas, *noise_sampler, eta);
         case EULER_GE_SAMPLE_METHOD:
             return sample_gradient_estimation(model, std::move(x), sigmas, *noise_sampler, is_flow_denoiser, eta, extra_args);
+        case DMD_SAMPLE_METHOD:
+            return sample_dmd(model, std::move(x), sigmas, rng);
         default:
             return {};
     }

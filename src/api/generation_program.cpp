@@ -207,8 +207,22 @@ namespace sd::api {
         if (!supports_generation(definition, video != nullptr))
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "this model requires a video or dedicated DGL workflow");
         const auto components = component_bindings(settings, definition);
-        const auto method     = image.sample_params.sample_method == SAMPLE_METHOD_COUNT ? definition.sampling.default_sample_method : image.sample_params.sample_method;
-        auto scheduler        = image.sample_params.scheduler;
+        const bool fastwan    = sd_version_is_fastwan(definition.version);
+        const auto method     = fastwan ? DMD_SAMPLE_METHOD : image.sample_params.sample_method == SAMPLE_METHOD_COUNT ? definition.sampling.default_sample_method
+                                                                                                                       : image.sample_params.sample_method;
+        if (fastwan) {
+            if (image.sample_params.sample_method != SAMPLE_METHOD_COUNT && image.sample_params.sample_method != DMD_SAMPLE_METHOD)
+                LOG_WARN("FastWan requires the dmd sampler; overriding %s -> dmd", sd_sample_method_name(image.sample_params.sample_method));
+            if (image.sample_params.sample_steps != 3)
+                LOG_WARN("FastWan uses a fixed 3-step DMD schedule; overriding sample-steps %d -> 3", image.sample_params.sample_steps);
+            if (image.sample_params.guidance.txt_cfg != 1.f)
+                LOG_WARN("FastWan does not use CFG; forcing cfg-scale=1.0 (was %.2f)", image.sample_params.guidance.txt_cfg);
+            if (image.sample_params.custom_sigmas_count)
+                LOG_WARN("FastWan uses a fixed DMD schedule; ignoring custom sigmas");
+            if (image.hires.custom_sigmas_count)
+                LOG_WARN("FastWan uses a fixed DMD schedule; ignoring hires custom sigmas");
+        }
+        auto scheduler = image.sample_params.scheduler;
         if (scheduler == SCHEDULER_COUNT) {
             scheduler = (settings.prediction == EDM_V_PRED || (settings.prediction == PREDICTION_COUNT && model.default_prediction == EDM_V_PRED)) ? EXPONENTIAL_SCHEDULER : method == LCM_SAMPLE_METHOD || method == TCD_SAMPLE_METHOD ? LCM_SCHEDULER
                                                                                                                                                                          : method == DDIM_TRAILING_SAMPLE_METHOD                        ? SIMPLE_SCHEDULER
@@ -222,7 +236,7 @@ namespace sd::api {
                                                                                                       : method == EULER_A_SAMPLE_METHOD || method == DPMPP2S_A_SAMPLE_METHOD || method == ER_SDE_SAMPLE_METHOD || method == EULER_A_CFG_PP_SAMPLE_METHOD || method == DPMPP2M_SDE_SAMPLE_METHOD || method == DPMPP2M_SDE_BT_SAMPLE_METHOD ? 1.0
                                                                                                                                                                                                                                                                                                                                           : 0.0;
         auto values                  = components.values;
-        values.update({{"prompt", text(image.prompt)}, {"negative_prompt", text(image.negative_prompt)}, {"seed", seed}, {"width", image.width}, {"height", image.height}, {"steps", image.sample_params.sample_steps}, {"cfg_scale", image.sample_params.guidance.txt_cfg}, {"method", sd_sample_method_name(method)}, {"scheduler", sd_scheduler_name(scheduler)}, {"eta", eta}, {"rng_type", sd_rng_type_name(settings.rng_type)}});
+        values.update({{"prompt", text(image.prompt)}, {"negative_prompt", text(image.negative_prompt)}, {"seed", seed}, {"width", image.width}, {"height", image.height}, {"steps", fastwan ? 3 : image.sample_params.sample_steps}, {"cfg_scale", fastwan ? 1.f : image.sample_params.guidance.txt_cfg}, {"method", sd_sample_method_name(method)}, {"scheduler", sd_scheduler_name(scheduler)}, {"eta", eta}, {"rng_type", sd_rng_type_name(settings.rng_type)}});
         const auto vae_version = definition.traits.vae_format_override && !components.tae ? sd::vae::version_for_format(settings.vae_format, definition.version) : definition.version;
         const int scale        = sd_version_is_pid(definition.version) ? 1 : sd::vae::spatial_scale(vae_version);
         const int multiple     = scale * definition.geometry.diffusion_down_factor;
@@ -234,7 +248,7 @@ namespace sd::api {
             schedule_options["flow_shift"] = image.sample_params.flow_shift;
         if (image.sample_params.extra_sample_args && *image.sample_params.extra_sample_args)
             schedule_options["extra_args"] = image.sample_params.extra_sample_args;
-        if (image.sample_params.custom_sigmas_count) {
+        if (!fastwan && image.sample_params.custom_sigmas_count) {
             values["custom_sigmas"] = std::vector<float>(image.sample_params.custom_sigmas, image.sample_params.custom_sigmas + image.sample_params.custom_sigmas_count);
             if (!video)
                 values["steps"] = image.sample_params.custom_sigmas_count - 1;
@@ -270,6 +284,8 @@ namespace sd::api {
             guidance_options["schedule"] = guidance_schedule;
         if (use_apg)
             guidance_options.update({{"eta", apg.eta}, {"momentum", apg.momentum}, {"norm_threshold", apg.norm_threshold}, {"norm_threshold_smoothing", apg.norm_threshold_smoothing}});
+        if (fastwan)
+            guidance_options.clear();
         std::map<std::string, std::string> fields{{"patched_model", patches.model},
                                                   {"patched_text", patches.text},
                                                   {"references", ""},
@@ -286,7 +302,7 @@ namespace sd::api {
                                                   {"negative_predictor_options", predictor_options},
                                                   {"guidance_options", arguments(guidance_options)},
                                                   {"guidance_core", arguments(guidance_options)},
-                                                  {"guidance_function", use_apg ? "apg" : "cfg"},
+                                                  {"guidance_function", !fastwan && use_apg ? "apg" : "cfg"},
                                                   {"sample_options", sample_options},
                                                   {"sample_core", sample_options},
                                                   {"result_latent", "latent"},
@@ -311,9 +327,9 @@ namespace sd::api {
                 throw dgl::Error(SD_STATUS_UNSUPPORTED, "SenseNova U1.5 does not support inline prompt images or embeddings");
             values["negative_prompt_raw"] = "<|im_start|>user\n" + sd::prompt_input_text(input) + "<|im_end|>\n<|im_start|>assistant\n<img>";
         }
-        request.flags["encode_negative"] = image.sample_params.guidance.txt_cfg != 1.f || use_apg || request.flags.value("image_guidance", false) ||
-                                           method == EULER_CFG_PP_SAMPLE_METHOD || method == EULER_A_CFG_PP_SAMPLE_METHOD ||
-                                           std::any_of(guidance_schedule.begin(), guidance_schedule.end(), [](float scale) { return scale != 1.f; });
+        request.flags["encode_negative"] = !fastwan && (image.sample_params.guidance.txt_cfg != 1.f || use_apg || request.flags.value("image_guidance", false) ||
+                                                        method == EULER_CFG_PP_SAMPLE_METHOD || method == EULER_A_CFG_PP_SAMPLE_METHOD ||
+                                                        std::any_of(guidance_schedule.begin(), guidance_schedule.end(), [](float scale) { return scale != 1.f; }));
         request.flags["shared_rng"]      = sampler_type == settings.rng_type;
         if (sampler_type != settings.rng_type)
             values["sampler_rng_type"] = sd_rng_type_name(sampler_type);

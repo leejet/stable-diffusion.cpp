@@ -58,7 +58,7 @@ namespace sd::dgl::ops {
                     return;
                 }
             } else if (channels == 48) {
-                if (sd_version_is_wan(version)) {
+                if (sd_version_is_wan(version) || sd_version_is_fastwan(version)) {
                     latent_rgb_proj = wan_22_latent_rgb_proj;
                     latent_rgb_bias = wan_22_latent_rgb_bias;
                 } else {

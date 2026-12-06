@@ -88,6 +88,7 @@ API and command-line option may change frequently.***
     - [Fibo 2.0 Dev / Edit Turbo](./docs/models/fibo2.md#fibo-20-edit-turbo)
     - [MOSS-Image Edit](./docs/models/moss_image.md#moss-image-edit)
   - Video Models
+    - [FastWan2.2 TI2V](./docs/models/fastwan.md)
     - [Wan2.1/Wan2.2](./docs/models/wan.md)
     - [MiniMax-H3](./docs/models/minimax_h3.md)
     - [LTX-2.3/LTX-2.5](./docs/models/ltx2.md)

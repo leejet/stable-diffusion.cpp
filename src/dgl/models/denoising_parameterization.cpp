@@ -64,8 +64,13 @@ namespace sd::dgl::models {
                 set_denoiser(std::make_shared<EDMVDenoiser>());
                 break;
             case FLOW_PRED: {
-                LOG_INFO("running in FLOW mode");
-                set_denoiser(std::make_shared<DiscreteFlowDenoiser>());
+                if (sd_version_is_fastwan(version_)) {
+                    LOG_INFO("running in FastWan FLOW mode");
+                    set_denoiser(std::make_shared<FastWanFlowDenoiser>());
+                } else {
+                    LOG_INFO("running in FLOW mode");
+                    set_denoiser(std::make_shared<DiscreteFlowDenoiser>());
+                }
                 break;
             }
             case FLUX_FLOW_PRED: {

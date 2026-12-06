@@ -492,6 +492,8 @@ SDVersion ModelLoader::get_sd_version() const {
     bool has_single_block_47         = false;
     bool is_wan                      = false;
     bool is_s2v                      = false;
+    bool is_fastwan                  = false;
+    bool is_lingbot_video            = false;
     int64_t patch_embedding_channels = 0;
     bool has_img_emb                 = false;
     bool has_middle_block_1          = false;
@@ -631,11 +633,14 @@ SDVersion ModelLoader::get_sd_version() const {
             // S2V and T2V-14B share patch_embedding shapes.
             is_s2v = true;
         }
+        if (tensor_storage.name.find("model.diffusion_model.blocks.0.attn1.norm_k.weight") != std::string::npos) {
+            is_fastwan = true;
+        }
         if (tensor_storage.name.find("model.diffusion_model.patch_embedder.weight") != std::string::npos) {
-            return VERSION_LINGBOT_VIDEO;
+            is_lingbot_video = true;
         }
         if (tensor_storage.name.find("model.diffusion_model.patch_embedding.weight") != std::string::npos) {
-            patch_embedding_channels = tensor_storage.ne[3];
+            patch_embedding_channels = tensor_storage.ne[3] * (tensor_storage.n_dims == 5 ? tensor_storage.ne[4] : 1);
         }
         if (tensor_storage.name.find("model.diffusion_model.img_emb") != std::string::npos) {
             has_img_emb = true;
@@ -703,6 +708,9 @@ SDVersion ModelLoader::get_sd_version() const {
             context_ebedding_weight = tensor_storage;
         }
     }
+    if (is_fastwan) {
+        return VERSION_FASTWAN2_2_TI2V;
+    }
     if (is_wan) {
         LOG_DEBUG("patch_embedding_channels %d", patch_embedding_channels);
         if (is_s2v) {
@@ -715,6 +723,9 @@ SDVersion ModelLoader::get_sd_version() const {
             return VERSION_WAN2_2_TI2V;
         }
         return VERSION_WAN2;
+    }
+    if (is_lingbot_video) {
+        return VERSION_LINGBOT_VIDEO;
     }
     bool is_inpaint = input_block_weight.ne[2] == 9;
     bool is_ip2p    = input_block_weight.ne[2] == 8;

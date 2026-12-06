@@ -45,7 +45,7 @@ namespace WAN {
         float eps                               = 1e-6f;
         int64_t flf_pos_embed_token_number      = 0;
         int theta                               = 10000;
-        // wan2.1 1.3B: 1536/12, wan2.1/2.2 14B: 5120/40, wan2.2 5B: 3074/24
+        // wan2.1 1.3B: 1536/12, wan2.1/2.2 14B: 5120/40, wan2.2 5B: 3072/24
         std::vector<int> axes_dim = {44, 42, 42};
         int64_t axes_dim_sum      = 128;
 
