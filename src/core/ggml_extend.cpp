@@ -1,6 +1,7 @@
 #include "core/ggml_extend.h"
 
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -825,6 +826,124 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     kqv = ggml_reshape_3d(ctx, kqv, d_head * n_head, L_q, N);  // [N, L_q, C]
 
     return kqv;
+}
+
+static GGMLAttentionKV make_tiled_kv(ggml_context* c, int64_t inner, int64_t tokens, int64_t batch) {
+    return {ggml_new_tensor_3d(c, GGML_TYPE_F16, inner, tokens, batch),
+            ggml_new_tensor_3d(c, GGML_TYPE_F16, inner, tokens, batch)};
+}
+
+static GGMLAttentionKV tiled_kv_views(ggml_context* c, GGMLAttentionKV kv, int64_t head_dim, int64_t heads) {
+    auto view = [&](ggml_tensor* rows) {
+        return ggml_permute(c, ggml_reshape_4d(c, rows, head_dim, heads, rows->ne[1], rows->ne[2]), 0, 2, 1, 3);
+    };
+    return {view(kv.key), view(kv.value)};
+}
+
+static GGMLAttentionKV write_tiled_kv(ggml_context* c, GGMLAttentionKV kv, GGMLAttentionKV update, ggml_tensor* indices) {
+    return {ggml_set_rows(c, kv.key, update.key, indices), ggml_set_rows(c, kv.value, update.value, indices)};
+}
+
+static ggml_tensor* attend_tiled_query(ggml_context* c, ggml_tensor* q, GGMLAttentionKV kv, float scale) {
+    auto attention = ggml_flash_attn_ext(c, q, kv.key, kv.value, nullptr, scale, 0.f, 0.f);
+    ggml_prec_set_acc(attention, GGML_PREC_F32);
+    return attention;
+}
+
+bool ggml_ext_supports_tiled_flash_attention(ggml_backend_t backend,
+                                             int64_t head_dim,
+                                             int64_t heads,
+                                             int64_t tokens,
+                                             int64_t batch,
+                                             const std::vector<int64_t>& tile_lengths) {
+    if (backend == nullptr || sd_backend_is_cpu(backend) || head_dim <= 0 || heads <= 0 ||
+        tokens <= 0 || batch <= 0 || tile_lengths.empty()) {
+        return false;
+    }
+    const auto tensors = 6 + 6 * tile_lengths.size();
+    const std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
+        ggml_init({tensors * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+    auto c = context.get();
+    if (c == nullptr) {
+        return false;
+    }
+
+    const int64_t inner = heads * head_dim;
+    const auto storage  = make_tiled_kv(c, inner, tokens, batch);
+    const auto kv       = tiled_kv_views(c, storage, head_dim, heads);
+    for (int64_t rows : tile_lengths) {
+        if (rows <= 0 || rows > tokens) {
+            return false;
+        }
+        auto indices   = ggml_new_tensor_1d(c, GGML_TYPE_I32, rows);
+        auto update    = ggml_new_tensor_3d(c, GGML_TYPE_F32, inner, rows, batch);
+        auto written   = write_tiled_kv(c, storage, {update, update}, indices);
+        auto q         = ggml_new_tensor_4d(c, GGML_TYPE_F32, head_dim, rows, heads, batch);
+        auto attention = attend_tiled_query(c, q, kv, 1.f);
+        if (!ggml_backend_supports_op(backend, written.key) || !ggml_backend_supports_op(backend, written.value) ||
+            !ggml_backend_supports_op(backend, attention)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ggml_ext_flash_attention_tiled(
+    GGMLRunnerContext* ctx,
+    const std::vector<ggml_tensor*>& inputs,
+    ggml_tensor* token_indices,
+    int64_t head_dim,
+    int64_t heads,
+    int64_t tile_rows,
+    float kv_scale,
+    const std::function<GGMLAttentionKV(const GGMLAttentionTile&)>& project_kv,
+    const std::function<ggml_tensor*(const GGMLAttentionTile&)>& project_query,
+    const std::function<ggml_tensor*(const GGMLAttentionTile&, ggml_tensor*)>& consume_output) {
+    GGML_ASSERT(ctx->graph != nullptr && !inputs.empty() && token_indices != nullptr);
+    GGML_ASSERT(ggml_is_vector(token_indices) && head_dim > 0 && heads > 0 && kv_scale > 0.f);
+    auto c               = ctx->ggml_ctx;
+    const int64_t tokens = token_indices->ne[0];
+    const int64_t batch  = inputs.front()->ne[2];
+    const int64_t inner  = heads * head_dim;
+    kv_scale             = ctx->attn_scale > 0.f ? ctx->attn_scale : kv_scale;
+    const float scale    = (1.f / std::sqrt(static_cast<float>(head_dim))) / kv_scale;
+
+    auto for_each_tile = [&](const auto& visit) {
+        int64_t offset = 0;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            auto input = inputs[i];
+            GGML_ASSERT(input->ne[2] == batch && input->ne[3] == 1);
+            ggml_ext_for_each_token_tile(ctx, input, 0, input->ne[1], tile_rows, true,
+                                         [&](ggml_tensor* part, int64_t start, int64_t stop) {
+                                             auto indices = ggml_ext_slice(ctx, token_indices, 0, offset + start, offset + stop, false);
+                                             visit(GGMLAttentionTile{part, i, offset + start, indices});
+                                         });
+            offset += input->ne[1];
+        }
+        GGML_ASSERT(offset == tokens);
+    };
+
+    // Write projection tiles straight into the FP16 K/V that Flash Attention reads.
+    auto storage = make_tiled_kv(c, inner, tokens, batch);
+    for_each_tile([&](const GGMLAttentionTile& tile) {
+        const auto kv        = project_kv(tile);
+        const int64_t length = tile.input->ne[1];
+        auto key             = ggml_cont(c, ggml_permute(c, kv.key, 0, 2, 1, 3));
+        key                  = ggml_reshape_3d(c, key, inner, length, batch);
+        auto value           = ggml_reshape_3d(c, ggml_ext_cont(ctx, kv.value), inner, length, batch);
+        storage = write_tiled_kv(c, storage, {ggml_ext_scale(ctx, key, kv_scale), ggml_ext_scale(ctx, value, kv_scale)}, tile.indices);
+        ctx->expand_graph(storage.key);
+        ctx->expand_graph(storage.value);
+    });
+    const auto kv = tiled_kv_views(c, storage, head_dim, heads);
+
+    for_each_tile([&](const GGMLAttentionTile& tile) {
+        auto q      = project_query(tile);
+        auto output = attend_tiled_query(c, q, kv, scale);
+        output = ggml_ext_scale(ctx, output, 1.f / kv_scale);
+        output = ggml_reshape_3d(c, output, inner, tile.input->ne[1], batch);
+        ctx->expand_graph(consume_output(tile, output));
+    });
 }
 
 ggml_tensor* ggml_ext_layer_norm(GGMLRunnerContext* runner_ctx,

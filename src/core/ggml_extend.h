@@ -1,7 +1,9 @@
 #ifndef __SD_CORE_GGML_EXTEND_H__
 #define __SD_CORE_GGML_EXTEND_H__
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "core/ggml_extensions.h"
@@ -33,6 +35,17 @@ ggml_tensor* ggml_ext_slice(GGMLRunnerContext* runner_ctx,
                             int64_t start,
                             int64_t end,
                             bool cont = true);
+
+// Keep a producer and its tile-local consumers together up to their final write.
+template <typename Visit>
+void ggml_ext_for_each_token_tile(GGMLRunnerContext* ctx, ggml_tensor* input, int64_t begin, int64_t end, int64_t rows, bool contiguous, Visit&& visit) {
+    GGML_ASSERT(rows > 0 && begin >= 0 && begin <= end && end <= input->ne[1]);
+    for (int64_t start = begin; start < end;) {
+        const int64_t stop = start + std::min(rows, end - start);
+        visit(ggml_ext_slice(ctx, input, 1, start, stop, contiguous), start, stop);
+        start = stop;
+    }
+}
 
 // example: [N, 3*C, H, W] => ([N, C, H, W], [N, C, H, W], [N, C, H, W])
 std::vector<ggml_tensor*> ggml_ext_chunk(GGMLRunnerContext* runner_ctx,
@@ -183,6 +196,44 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     bool flash_attn       = false,
                                     float kv_scale        = 1.0f,
                                     bool* used_flash_attn = nullptr);
+
+struct GGMLAttentionTile {
+    ggml_tensor* input;  // contiguous rows of inputs[input_index]
+    size_t input_index;
+    int64_t sequence_offset;
+    ggml_tensor* indices;  // token_indices for these rows
+};
+
+struct GGMLAttentionKV {
+    ggml_tensor* key;
+    ggml_tensor* value;
+};
+
+// Probe the actual K/V storage and query tile shapes.
+bool ggml_ext_supports_tiled_flash_attention(ggml_backend_t backend,
+                                             int64_t head_dim,
+                                             int64_t heads,
+                                             int64_t tokens,
+                                             int64_t batch,
+                                             const std::vector<int64_t>& tile_lengths);
+
+// Dense self-attention on backends where ggml_ext_supports_tiled_flash_attention holds.
+// Input spans are consecutive [features, tokens, batch] tensors. token_indices
+// is a vector of consecutive row indices starting at zero. In GGML dimension order, the
+// projection callbacks return F32 Q/K as [head_dim, tokens, heads, batch] and V as
+// [head_dim, heads, tokens, batch]. The consumer receives [head_dim * heads,
+// tokens, batch] and returns its final node to schedule before the next tile.
+void ggml_ext_flash_attention_tiled(
+    GGMLRunnerContext* ctx,
+    const std::vector<ggml_tensor*>& inputs,
+    ggml_tensor* token_indices,
+    int64_t head_dim,
+    int64_t heads,
+    int64_t tile_rows,
+    float kv_scale,
+    const std::function<GGMLAttentionKV(const GGMLAttentionTile&)>& project_kv,
+    const std::function<ggml_tensor*(const GGMLAttentionTile&)>& project_query,
+    const std::function<ggml_tensor*(const GGMLAttentionTile&, ggml_tensor*)>& consume_output);
 
 ggml_tensor* ggml_ext_layer_norm(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* x,
