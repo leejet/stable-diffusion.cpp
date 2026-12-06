@@ -162,6 +162,7 @@ struct SDContextParams {
     std::optional<std::string> sampler_rng_type;
     bool offload_params_to_cpu = false;
     std::optional<std::string> max_vram;
+    std::optional<std::string> max_ram;
     std::optional<bool> disable_prefetch;
     std::optional<bool> disable_segmented_compute;
     std::optional<bool> eager_load;
