@@ -237,8 +237,7 @@ private:
     // Steps of prepare_params().
     bool ready_for_compute(const TensorState& state) const;
     // Loads and stages the weights so the compute device can read them.
-    // capacity_failure reports that staging ran out of device memory.
-    bool ensure_copies(const std::vector<TensorState*>& states, bool* capacity_failure = nullptr, uintptr_t prefetch_owner = 0);
+    sd::AllocStatus ensure_copies(const std::vector<TensorState*>& states, uintptr_t prefetch_owner = 0);
     void release_unprepared(const std::vector<TensorState*>& states);
     // Returns the use epoch; 0 starts a new one.
     uint64_t lease_states(const std::vector<TensorState*>& states, uint64_t use_epoch = 0);
@@ -263,7 +262,7 @@ private:
     // Merges the pending LoRA versions of a request's weights; reports whether device memory stopped it, and why.
     using MergeFn = std::function<bool(const std::vector<TensorState*>&, bool& capacity_failure, std::string& capacity_error)>;
     // Merges the request's pending LoRA versions a batch of targets at a time, then loads every copy.
-    bool merge_in_batches(const std::vector<TensorState*>& states, const MergeFn& merge);
+    sd::AllocStatus merge_in_batches(const std::vector<TensorState*>& states, const MergeFn& merge);
     // A weight that should hold the current LoRA version but does not.
     const TensorState* unmerged_weight(const std::vector<TensorState*>& states) const;
     bool mmap_params(const std::vector<TensorState*>& states,
@@ -443,7 +442,7 @@ public:
 
     bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors,
                                 ggml_backend_t compute_backend) override;
-    bool prepare_params(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) override;
+    sd::AllocStatus prepare_params_status(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) override;
     bool ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit = 0, bool require_available = false) override;
     void register_runtime_owner(uintptr_t owner_id) override;
     void remove_runtime_owner(uintptr_t owner_id) override;
@@ -575,8 +574,8 @@ public:
         return manager_->assign_compute_backend(tensors, backend);
     }
     ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const override { return manager_->resolve_param_tensor(tensor); }
-    bool prepare_params(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) override {
-        return manager_->prepare_params(tensors, prefetch_owner);
+    sd::AllocStatus prepare_params_status(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) override {
+        return manager_->prepare_params_status(tensors, prefetch_owner);
     }
     void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors) override {
         manager_->release_compute_backend_params(tensors);

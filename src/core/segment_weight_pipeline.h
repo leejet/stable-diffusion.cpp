@@ -54,7 +54,7 @@ namespace sd {
         AllocStatus ensure_segment_capacity(size_t segment_index,
                                      const std::vector<DeviceMemoryRequest>& requests,
                                      std::string* device_memory_error);
-        bool segment_start(size_t segment_index, const std::function<bool()>& ensure_capacity);
+        AllocStatus segment_start(size_t segment_index, const std::function<AllocStatus()>& ensure_capacity);
         void segment_end();
         // Prefetch is best effort; segment_start falls back to synchronous loading.
         void enqueue_next(size_t segment_index,

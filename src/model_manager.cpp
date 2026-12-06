@@ -1074,8 +1074,9 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
                 // prepare_params() loads released weights of this request again after staging.
                 DeviceMemoryRequest request{compute_backend, 0, bytes};
                 request.reloadable_params = &protected_params;
-                if (reserve_device_capacity(request, {}, {}, protected_params) != sd::AllocStatus::Success) {
-                    capacity_failure = true;
+                const auto status = reserve_device_capacity(request, {}, {}, protected_params);
+                if (status != sd::AllocStatus::Success) {
+                    capacity_failure = status == sd::AllocStatus::DeviceAllocFailed;
                     return false;
                 }
             }
@@ -1604,8 +1605,9 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                 for (const auto& [device, limit] : devices) {
                     DeviceMemoryRequest request{device, 0, chunk_size, 0, limit, reused_bytes};
                     request.recoverable = capacity_failure != nullptr;
-                    if (device && reserve_device_capacity(request, {}, {}, protected_params) != sd::AllocStatus::Success) {
-                        if (capacity_failure) {
+                    const auto status = device ? reserve_device_capacity(request, {}, {}, protected_params) : sd::AllocStatus::Success;
+                    if (status != sd::AllocStatus::Success) {
+                        if (capacity_failure && status == sd::AllocStatus::DeviceAllocFailed) {
                             *capacity_failure = true;
                             LOG_INFO("model manager cannot fit params buffer on %s", ggml_backend_name(device));
                         } else {

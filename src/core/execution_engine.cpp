@@ -699,7 +699,7 @@ namespace sd {
                     }
                 }
                 if (fits(requests, weights.params(index), DeviceMemoryCheck::Inspect)) {
-                    return true;
+                    return AllocStatus::Success;
                 }
                 // Shrinking the retained workspace is the last resort; later segments regrow it.
                 auto quiet_requests = requests;
@@ -707,20 +707,17 @@ namespace sd {
                     request.quiet = true;
                 }
                 if (weights.ensure_segment_capacity(index, quiet_requests, nullptr) == AllocStatus::Success) {
-                    return true;
+                    return AllocStatus::Success;
                 }
                 if (session_.workspace_.release_excess(measurement)) {
                     sync_runtime_residency();
                     requests = memory_requests(measurement.buffers, new_cache_bytes);
                 }
-                const auto status = weights.ensure_segment_capacity(index, requests, &device_memory_error_);
-                if (status != AllocStatus::Success) {
-                    record_failure(status);
-                    return false;
-                }
-                return true;
+                return weights.ensure_segment_capacity(index, requests, &device_memory_error_);
             };
-            if (!weights.segment_start(index, ensure_capacity)) {
+            const auto prepared = weights.segment_start(index, ensure_capacity);
+            if (prepared != AllocStatus::Success) {
+                record_failure(prepared);
                 return fail_segment("weight preparation");
             }
             segment_progress.weights_ready(index + 1);
@@ -729,7 +726,9 @@ namespace sd {
                 last_compute_status_ = GGML_STATUS_ALLOC_FAILED;
                 return fail_segment("workspace preparation");
             }
-            if (!ensure_capacity()) {
+            const auto capacity = ensure_capacity();
+            if (capacity != AllocStatus::Success) {
+                record_failure(capacity);
                 return fail_segment("workspace capacity check");
             }
             const auto bound = session_.cut_cache_.bind_outputs(cache_outputs);
@@ -765,7 +764,9 @@ namespace sd {
             if (session_.workspace_.scheduler() != nullptr) {
                 track_compute_buffer(session_.workspace_.cpu_backend());
             }
-            if (!ensure_capacity()) {
+            const auto allocated_capacity = ensure_capacity();
+            if (allocated_capacity != AllocStatus::Success) {
+                record_failure(allocated_capacity);
                 return fail_segment("allocated capacity check");
             }
             copy_data_to_backend_tensor(segment_graph);

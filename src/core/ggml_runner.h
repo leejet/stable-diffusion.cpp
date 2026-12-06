@@ -328,6 +328,7 @@ public:
                                              const std::function<bool()>& read_outputs = {});
 
     ggml_status last_compute_status() const { return last_compute_status_; }
+    bool device_capacity_failure() const { return last_compute_failure_ == sd::AllocStatus::DeviceAllocFailed; }
     const std::string& device_memory_error() const { return device_memory_error_; }
     void clear_device_memory_error() { device_memory_error_.clear(); }
 
