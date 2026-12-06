@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "core/alloc_status.h"
 #include "ggml-backend.h"
 
 struct ggml_tensor;
@@ -197,7 +198,16 @@ public:
     virtual void update_runtime_residency(uintptr_t owner_id,
                                           ggml_backend_t compute_backend,
                                           size_t resident_bytes) = 0;
-    virtual bool ensure_compute_backend_capacity(
+    bool ensure_compute_backend_capacity(
+        const DeviceMemoryRequest& request,
+        const std::vector<ggml_tensor*>& required_params,
+        const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+        const std::vector<ggml_tensor*>& protected_params,
+        std::string* device_memory_error = nullptr) {
+        return reserve_compute_backend_capacity(request, required_params, preferred_eviction_order, protected_params,
+                                                device_memory_error) == sd::AllocStatus::Success;
+    }
+    virtual sd::AllocStatus reserve_compute_backend_capacity(
         const DeviceMemoryRequest& request,
         const std::vector<ggml_tensor*>& required_params,
         const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,

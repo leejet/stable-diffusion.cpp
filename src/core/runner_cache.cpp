@@ -26,8 +26,8 @@ namespace sd {
         ggml_free(context);
     }
 
-    std::unique_ptr<CachedTensor> CachedTensor::allocate(ggml_backend_t backend, const std::string& name, ggml_tensor* source, TensorCacheStatus& status, bool reuse_only) {
-        status         = TensorCacheStatus::AllocationFailed;
+    std::unique_ptr<CachedTensor> CachedTensor::allocate(ggml_backend_t backend, const std::string& name, ggml_tensor* source, AllocStatus& status, bool reuse_only) {
+        status         = AllocStatus::AllocFailed;
         auto entry     = std::make_unique<CachedTensor>();
         entry->context = ggml_init({2 * ggml_tensor_overhead(), nullptr, true});
         if (entry->context == nullptr) {
@@ -39,7 +39,7 @@ namespace sd {
         ggml_set_name(entry->tensor, name.c_str());
         auto buft = ggml_backend_get_default_buffer_type(backend);
         if (buft == nullptr) {
-            status = TensorCacheStatus::Failed;
+            status = AllocStatus::Failed;
             return nullptr;
         }
         if (reuse_only) {
@@ -59,21 +59,19 @@ namespace sd {
             entry->buffer = ggml_backend_buft_alloc_buffer_n(buft, &entry->tensor, 1);
 #endif
             if (entry->buffer == nullptr) {
-                if (!ggml_backend_buft_is_host(buft)) {
-                    status = TensorCacheStatus::DeviceAllocationFailed;
-                }
+                status = backend_alloc_failure(backend);
                 return nullptr;
             }
         }
-        status = TensorCacheStatus::Success;
+        status = AllocStatus::Success;
         return entry;
     }
 
     std::unique_ptr<CachedTensor> CachedTensor::copy(ggml_backend_t backend,
                                                      const std::string& name,
                                                      ggml_tensor* source,
-                                                     TensorCacheStatus& status) {
-        status = TensorCacheStatus::Failed;
+                                                     AllocStatus& status) {
+        status = AllocStatus::Failed;
         if (ggml_graph_cut::tensor_buffer(source) == nullptr) {
             return nullptr;
         }
@@ -144,9 +142,9 @@ namespace sd {
         return pending > SIZE_MAX - committed ? SIZE_MAX : committed + pending;
     }
 
-    TensorCacheStatus RunnerCache::capture(ggml_cgraph* graph) {
+    AllocStatus RunnerCache::capture(ggml_cgraph* graph) {
         if (outputs_.empty()) {
-            return TensorCacheStatus::Success;
+            return AllocStatus::Success;
         }
         const auto tensors = cache_graph_tensors(graph);
         for (const auto& output : outputs_) {
@@ -154,7 +152,7 @@ namespace sd {
                 continue;
             }
             GGML_ASSERT(ggml_is_contiguous(output.second));
-            TensorCacheStatus status;
+            AllocStatus status;
             auto entry = CachedTensor::copy(backend_, output.first, output.second, status);
             if (entry == nullptr) {
                 return status;
@@ -162,7 +160,7 @@ namespace sd {
             pending_[output.first] = std::move(entry);
         }
         ggml_backend_synchronize(backend_);
-        return TensorCacheStatus::Success;
+        return AllocStatus::Success;
     }
 
     void RunnerCache::graph_end(bool success) {
@@ -194,7 +192,7 @@ namespace sd {
                ggml_is_contiguous(tensor) && ggml_backend_supports_op(backend, tensor);
     }
 
-    TensorCacheStatus GraphCutTensorCache::bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs, CachedTensors* unused_outputs) {
+    AllocStatus GraphCutTensorCache::bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs, CachedTensors* unused_outputs) {
         for (const ggml_tensor* output : outputs) {
             auto tensor       = const_cast<ggml_tensor*>(output);
             const auto cached = get(tensor->name);
@@ -215,7 +213,7 @@ namespace sd {
                 }
             }
             if (entry == nullptr) {
-                TensorCacheStatus status;
+                AllocStatus status;
                 entry = CachedTensor::allocate(backend_, tensor->name, tensor, status, unused_outputs != nullptr);
                 if (entry == nullptr) {
                     if (unused_outputs != nullptr) {
@@ -229,7 +227,7 @@ namespace sd {
             tensor->extra          = entry->tensor->extra;
             tensors_[tensor->name] = std::move(entry);
         }
-        return TensorCacheStatus::Success;
+        return AllocStatus::Success;
     }
 
     size_t GraphCutTensorCache::estimate_output_bytes(
@@ -271,7 +269,7 @@ namespace sd {
         return unused_outputs;
     }
 
-    TensorCacheStatus GraphCutTensorCache::capture(ggml_cgraph* graph,
+    AllocStatus GraphCutTensorCache::capture(ggml_cgraph* graph,
                                                    const ggml_graph_cut::Segment& segment,
                                                    const char* log_desc) {
         size_t copied_bytes = 0;
@@ -286,7 +284,7 @@ namespace sd {
             if (cached != nullptr && output->buffer == cached->buffer && output->data == cached->data) {
                 continue;
             }
-            TensorCacheStatus status;
+            AllocStatus status;
             auto entry = CachedTensor::copy(backend_, output->name, ggml_graph_cut::cache_source_tensor(output), status);
             if (entry == nullptr) {
                 LOG_ERROR("%s failed to capture graph cut tensor: %s", log_desc, output->name);
@@ -302,6 +300,6 @@ namespace sd {
             LOG_DEBUG("%s graph cut cache added %6.2f MB (%zu tensors)",
                       log_desc, copied_bytes / (1024.f * 1024.f), copied_count);
         }
-        return TensorCacheStatus::Success;
+        return AllocStatus::Success;
     }
 }

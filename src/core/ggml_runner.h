@@ -142,7 +142,7 @@ private:
     sd::ExecutionSession& execution_session_;
     ggml_status last_compute_status_ = GGML_STATUS_SUCCESS;
     std::string device_memory_error_;
-    sd::ComputeFailure last_compute_failure_ = sd::ComputeFailure::None;
+    sd::AllocStatus last_compute_failure_ = sd::AllocStatus::Failed;
 
     struct TokenTileHint {
         std::vector<int64_t> shape_key;

@@ -71,26 +71,27 @@ namespace sd {
         queued_segment_ = SIZE_MAX;
     }
 
-    bool SegmentWeightPipeline::ensure_segment_capacity(
+    AllocStatus SegmentWeightPipeline::ensure_segment_capacity(
         size_t segment_index,
         const std::vector<DeviceMemoryRequest>& requests,
         std::string* device_memory_error) {
         if (segment_index >= segment_params_.size()) {
-            return false;
+            return AllocStatus::Failed;
         }
         auto manager = residency_manager_.lock();
         if (manager == nullptr) {
-            return segment_params_[segment_index].empty();
+            return segment_params_[segment_index].empty() ? AllocStatus::Success : AllocStatus::Failed;
         }
         std::vector<ggml_tensor*> protected_params = segment_params_[segment_index];
         protected_params.insert(protected_params.end(), queued_params_.begin(), queued_params_.end());
         for (const auto& request : requests) {
-            if (!manager->ensure_compute_backend_capacity(request, segment_params_[segment_index],
-                                                          preferred_eviction_order(), protected_params, device_memory_error)) {
-                return false;
+            const auto status = manager->reserve_compute_backend_capacity(request, segment_params_[segment_index],
+                                                                          preferred_eviction_order(), protected_params, device_memory_error);
+            if (status != AllocStatus::Success) {
+                return status;
             }
         }
-        return true;
+        return AllocStatus::Success;
     }
 
     bool SegmentWeightPipeline::segment_start(size_t segment_index, const std::function<bool()>& ensure_capacity) {

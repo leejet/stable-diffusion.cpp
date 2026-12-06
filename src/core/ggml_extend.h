@@ -209,14 +209,13 @@ struct GGMLAttentionKV {
     ggml_tensor* value;
 };
 
-// Probe the actual K/V storage and query tile shapes, including optional in-place residual writes.
+// Probe the actual K/V storage and query tile shapes.
 bool ggml_ext_supports_tiled_flash_attention(ggml_backend_t backend,
                                              int64_t head_dim,
                                              int64_t heads,
                                              int64_t tokens,
                                              int64_t batch,
-                                             const std::vector<int64_t>& tile_lengths,
-                                             int64_t residual_features = 0);
+                                             const std::vector<int64_t>& tile_lengths);
 
 // Dense self-attention on backends where ggml_ext_supports_tiled_flash_attention holds.
 // Input spans are consecutive [features, tokens, batch] tensors. token_indices

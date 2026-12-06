@@ -304,12 +304,10 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute_with_token_tiles(
         capacity_failure_recoverable = recoverable_scope.saved || next != 0;
         auto result                  = compute([&] { return build_graph(rows); }, n_threads, false);
         if (last_compute_status_ == GGML_STATUS_SUCCESS) {
-            if (!cached || rows != token_tile_hint_->rows) {
-                token_tile_hint_ = TokenTileHint{shape_key, budget, rows};
-            }
+            token_tile_hint_ = TokenTileHint{shape_key, budget, rows};
             return result;
         }
-        if (last_compute_failure_ != sd::ComputeFailure::DeviceCapacity || next == 0) {
+        if (last_compute_failure_ != sd::AllocStatus::DeviceAllocFailed || next == 0) {
             return result;
         }
         LOG_INFO("%s retrying device allocation with %lld tokens per tile", get_desc().c_str(), static_cast<long long>(next));
@@ -323,7 +321,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
                                                      bool no_return,
                                                      const std::function<bool()>& read_outputs) {
     last_compute_status_  = GGML_STATUS_FAILED;
-    last_compute_failure_ = sd::ComputeFailure::Other;
+    last_compute_failure_ = sd::AllocStatus::Failed;
     clear_device_memory_error();
     if (graph_active_) {
         LOG_ERROR("%s does not support reentrant graph execution", get_desc().c_str());

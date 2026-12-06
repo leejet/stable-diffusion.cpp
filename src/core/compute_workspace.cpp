@@ -12,7 +12,7 @@
 #include "core/util.h"
 
 namespace sd {
-    struct ComputeWorkspace::MeasurementGraph {
+    struct MeasurementGraph {
         ggml_context* context = nullptr;
         std::map<std::pair<ggml_backend_t, const void*>, ggml_backend_buffer_t> external_buffers;
 
@@ -22,6 +22,17 @@ namespace sd {
             }
             ggml_free(context);
         }
+    };
+
+    struct ComputeWorkspace::MeasurementScheduler {
+        ggml_backend_sched_t scheduler;
+        size_t capacity;
+        std::unique_ptr<MeasurementGraph> graph;
+
+        MeasurementScheduler(ggml_backend_sched_t scheduler, size_t capacity)
+            : scheduler(scheduler), capacity(capacity) {}
+
+        ~MeasurementScheduler() { ggml_backend_sched_free(scheduler); }
     };
 
     ComputeWorkspace::ComputeWorkspace(ggml_backend_t backend)
@@ -104,7 +115,7 @@ namespace sd {
         return false;
     }
 
-    ComputeWorkspace::AllocateStatus ComputeWorkspace::allocate(ggml_cgraph* graph, const Measurement& measurement, const AssignNodes& assign_nodes, const CheckHostMemory& ensure_host_memory) {
+    AllocStatus ComputeWorkspace::allocate(ggml_cgraph* graph, const Measurement& measurement, const AssignNodes& assign_nodes, const CheckHostMemory& ensure_host_memory) {
         GGML_ASSERT(!active_);
         const size_t capacity = static_cast<size_t>(ggml_graph_n_nodes(graph) + ggml_graph_n_leafs(graph)) + 8;
         if (scheduler_ == nullptr || capacity > scheduler_capacity_) {
@@ -124,7 +135,7 @@ namespace sd {
             }
         }
         if (scheduler_ == nullptr) {
-            return AllocateStatus::Failed;
+            return AllocStatus::AllocFailed;
         }
         size_t host_bytes = 0;
         for (const auto& size : measurement.buffers) {
@@ -134,20 +145,20 @@ namespace sd {
             }
         }
         if (ensure_host_memory && !ensure_host_memory(host_bytes, false))
-            return AllocateStatus::Failed;
+            return AllocStatus::AllocFailed;
         ggml_backend_sched_reset(scheduler_);
         assign_nodes(scheduler_, graph);
         // Scheduler allocation rewrites sources. Split the execution graph only once.
         if (!ggml_backend_sched_alloc_graph(scheduler_, graph)) {
             release();
-            return AllocateStatus::BackendFailed;
+            return backend_alloc_failure(backend_);
         }
         peak_scheduler_bytes_.resize(measurement.buffers.size());
         for (size_t i = 0; i < measurement.buffers.size(); ++i) {
             peak_scheduler_bytes_[i] = std::max(peak_scheduler_bytes_[i], bytes(measurement.buffers[i].backend));
         }
         active_ = true;
-        return AllocateStatus::Success;
+        return AllocStatus::Success;
     }
 
     ComputeWorkspace::Measurement ComputeWorkspace::measure(
@@ -281,28 +292,29 @@ namespace sd {
             return found == mapped.end() ? nullptr : found->second;
         };
         GGML_ASSERT(ggml_graph_cpy_mapped(graph, copy_graph, map_tensor, &copies));
-        std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> temporary(nullptr, ggml_backend_sched_free);
-        if (!reuse_scheduler) {
-            temporary.reset(make_scheduler(graph_size, ensure_host_memory));
-        } else if (measurement_scheduler_ == nullptr || graph_size > measurement_scheduler_capacity_) {
-            ggml_backend_sched_free(measurement_scheduler_);
-            measurement_scheduler_ = nullptr;
-            measurement_graph_.reset();
-            measurement_scheduler_          = make_scheduler(graph_size, ensure_host_memory);
-            measurement_scheduler_capacity_ = graph_size;
+        std::unique_ptr<MeasurementScheduler> temporary;
+        auto& measurement = reuse_scheduler ? measurement_ : temporary;
+        if (!measurement || graph_size > measurement->capacity) {
+            measurement.reset();
+            measurement = std::make_unique<MeasurementScheduler>(nullptr, graph_size);
+            measurement->scheduler = make_scheduler(graph_size, ensure_host_memory);
+            if (measurement->scheduler == nullptr) {
+                measurement.reset();
+                return {};
+            }
         }
-        auto scheduler = reuse_scheduler ? measurement_scheduler_ : temporary.get();
-        if (scheduler == nullptr) {
-            return {};
-        }
+        auto scheduler = measurement->scheduler;
         ggml_backend_sched_reset(scheduler);
         assign_nodes(scheduler, copy_graph);
         std::vector<size_t> sizes(extra_backends_.size() + 2);
-        ggml_backend_sched_reserve_size(scheduler, copy_graph, sizes.data());
-        if (reuse_scheduler) {
-            // Splitting releases the previous plans, which may still refer to their shadow graph.
-            measurement_graph_ = std::move(shadow);
+        try {
+            ggml_backend_sched_reserve_size(scheduler, copy_graph, sizes.data());
+        } catch (...) {
+            measurement.reset();
+            throw;
         }
+        // Reserve releases the previous plans, which can refer to the previous graph.
+        measurement->graph = std::move(shadow);
         Measurement result;
         result.buffers.push_back({backend_, sizes[0]});
         for (size_t i = 0; i < extra_backends_.size(); ++i) {
@@ -347,10 +359,7 @@ namespace sd {
             return false;
         }
         scheduler_capacity_ = 0;
-        ggml_backend_sched_free(measurement_scheduler_);
-        measurement_scheduler_          = nullptr;
-        measurement_scheduler_capacity_ = 0;
-        measurement_graph_.reset();
+        measurement_.reset();
         measurement_cache_ = {};
         return true;
     }

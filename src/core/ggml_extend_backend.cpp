@@ -1,4 +1,6 @@
 #include "core/ggml_extend_backend.h"
+
+#include "core/alloc_status.h"
 #include "core/ggml_extensions.h"
 
 #include <algorithm>
@@ -531,6 +533,13 @@ bool sd_backend_is_cpu(ggml_backend_t backend) {
         it = is_cpu_by_device.emplace(dev, ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU).first;
     }
     return it->second;
+}
+
+sd::AllocStatus sd::backend_alloc_failure(ggml_backend_t backend) {
+    if (backend == nullptr) {
+        return AllocStatus::Failed;
+    }
+    return sd_backend_is_cpu(backend) ? AllocStatus::AllocFailed : AllocStatus::DeviceAllocFailed;
 }
 
 static int cuda_compiled_arch(ggml_backend_t backend) {

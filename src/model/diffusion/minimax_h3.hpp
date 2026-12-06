@@ -343,15 +343,15 @@ namespace MiniMaxH3 {
             return ggml_concat(ctx->ggml_ctx, ggml_concat(ctx->ggml_ctx, q, k, 0), v, 0);
         }
 
+        ggml_tensor* packed_heads(GGMLRunnerContext* ctx, ggml_tensor* projected, int part) {
+            return ggml_view_4d(ctx->ggml_ctx, projected, head_dim, heads,
+                                projected->ne[1], projected->ne[2] * projected->ne[3],
+                                head_dim * projected->nb[0], projected->nb[1], projected->nb[2],
+                                part * heads * head_dim * projected->nb[0]);
+        }
+
         std::vector<ggml_tensor*> split_qkv(GGMLRunnerContext* ctx, ggml_tensor* projected) {
-            std::vector<ggml_tensor*> result;
-            for (int i = 0; i < 3; ++i) {
-                result.push_back(ggml_view_4d(ctx->ggml_ctx, projected, head_dim, heads,
-                                              projected->ne[1], projected->ne[2] * projected->ne[3],
-                                              head_dim * projected->nb[0], projected->nb[1], projected->nb[2],
-                                              i * heads * head_dim * projected->nb[0]));
-            }
-            return result;
+            return {packed_heads(ctx, projected, 0), packed_heads(ctx, projected, 1), packed_heads(ctx, projected, 2)};
         }
 
         std::vector<ggml_tensor*> project_qkv(GGMLRunnerContext* ctx,
@@ -432,16 +432,21 @@ namespace MiniMaxH3 {
                 key   = project_heads(ctx, input, "k_proj");
                 value = project_heads(ctx, input, "v_proj");
             } else {
-                auto qkv = split_qkv(ctx, project_packed_qkv(ctx, input));
-                key      = qkv[1];
-                value    = qkv[2];
+                const int64_t inner = head_dim * heads;
+                auto linear         = std::dynamic_pointer_cast<Linear>(blocks["qkv_proj"]);
+                auto kv             = linear->forward_rows(ctx, input, inner, 3 * inner);
+                key                 = packed_heads(ctx, kv, 0);
+                value               = packed_heads(ctx, kv, 1);
             }
             return {position_projected_heads(ctx, key, pe, offset, "k_norm"), value};
         }
 
         ggml_tensor* project_query(GGMLRunnerContext* ctx, ggml_tensor* input, ggml_tensor* pe, int64_t offset) {
-            auto query = split_projections ? project_heads(ctx, input, "q_proj")
-                                           : split_qkv(ctx, project_packed_qkv(ctx, input))[0];
+            if (split_projections) {
+                return position_projected_heads(ctx, project_heads(ctx, input, "q_proj"), pe, offset, "q_norm");
+            }
+            auto linear = std::dynamic_pointer_cast<Linear>(blocks["qkv_proj"]);
+            auto query  = packed_heads(ctx, linear->forward_rows(ctx, input, 0, head_dim * heads), 0);
             return position_projected_heads(ctx, query, pe, offset, "q_norm");
         }
 
@@ -670,6 +675,7 @@ namespace MiniMaxH3 {
                 return modulate(norm1->forward(ctx, input), rows[i], 0, 1);
             };
             if (token_indices != nullptr) {
+                GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1);
                 // Keeps H3 K/V activations inside FP16 range in the shared K/V buffers.
                 constexpr float tiled_kv_scale = 1.f / 128.f;
                 auto residual                  = x;
@@ -691,6 +697,7 @@ namespace MiniMaxH3 {
                         residual = ggml_set_rows(ctx->ggml_ctx, residual, updated, tile.indices);
                         return residual;
                     });
+                // Keep K/V construction and query tiles together while the input residual is updated in place.
                 const auto attention_group = block_name + ".attn";
                 sd::ggml_graph_cut::mark_graph_cut(mods, attention_group, "mods");
                 sd::ggml_graph_cut::mark_graph_cut(residual, attention_group, "residual");
@@ -1626,23 +1633,8 @@ namespace MiniMaxH3 {
                 return whole_graph();
             }
 
-            // Modulation rows can merge or separate across timesteps without changing
-            // the token slices. The allocator still checks the actual graph on every step.
-            std::vector<int64_t> shape_key{extra->audio_length};
-            auto append_shape = [&](const sd::Tensor<float>& tensor) {
-                shape_key.push_back(tensor.dim());
-                shape_key.insert(shape_key.end(), tensor.shape().begin(), tensor.shape().end());
-            };
-            append_shape(*params.x);
-            append_shape(*params.context);
-            shape_key.push_back(static_cast<int64_t>(conditions.size()));
-            for (const auto& condition : conditions) {
-                append_shape(condition);
-            }
-            shape_key.push_back(static_cast<int64_t>(audio_conditions.size()));
-            for (const auto& condition : audio_conditions) {
-                append_shape(condition);
-            }
+            // Span boundaries come from the input sequence layout. Only modulation row indices vary with timestep.
+            std::vector<int64_t> shape_key{tokens};
             for (const auto& segment : layout.segments) {
                 shape_key.insert(shape_key.end(), {segment.start, segment.end});
             }
@@ -1660,9 +1652,24 @@ namespace MiniMaxH3 {
                 }
                 std::sort(lengths.begin(), lengths.end());
                 lengths.erase(std::unique(lengths.begin(), lengths.end()), lengths.end());
-                return ggml_ext_supports_tiled_flash_attention(runtime_backend,
-                                                               config.attention_head_dim, config.num_attention_heads,
-                                                               tokens, 1, lengths, config.hidden_size);
+                // build_graph unpacks one video and one audio stream into a single sequence.
+                constexpr int64_t batch = 1;
+                if (!ggml_ext_supports_tiled_flash_attention(runtime_backend, config.attention_head_dim,
+                                                             config.num_attention_heads, tokens, batch, lengths)) {
+                    return false;
+                }
+                const std::unique_ptr<ggml_context, decltype(&ggml_free)> probe(
+                    ggml_init({(1 + 3 * lengths.size()) * ggml_tensor_overhead(), nullptr, true}), ggml_free);
+                if (!probe) {
+                    return false;
+                }
+                auto c        = probe.get();
+                auto residual = ggml_new_tensor_3d(c, GGML_TYPE_F32, config.hidden_size, tokens, batch);
+                return std::all_of(lengths.begin(), lengths.end(), [&](int64_t length) {
+                    auto update  = ggml_new_tensor_3d(c, GGML_TYPE_F32, config.hidden_size, length, batch);
+                    auto indices = ggml_new_tensor_1d(c, GGML_TYPE_I32, length);
+                    return ggml_backend_supports_op(runtime_backend, ggml_set_rows(c, residual, update, indices));
+                });
             };
             return restore_trailing_singleton_dims(compute_with_token_tiles(get_graph, supports_tile, shape_key, max_rows, min_rows, n_threads),
                                                    params.x->dim());

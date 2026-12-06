@@ -33,18 +33,11 @@ namespace sd {
         std::function<bool()> read_outputs;
     };
 
-    enum class ComputeFailure {
-        None,
-        // A device allocation fell short; a smaller graph may fit.
-        DeviceCapacity,
-        Other,
-    };
-
     struct ComputeResult {
         ggml_status status = GGML_STATUS_FAILED;
         Tensor<float> output;
         std::string device_memory_error;
-        ComputeFailure failure = ComputeFailure::Other;
+        AllocStatus failure = AllocStatus::Failed;
     };
 
     class ExecutionSession {
@@ -110,19 +103,20 @@ namespace sd {
         void end(ExecutionSession& session);
         void clear_cache(ExecutionSession& session);
         void discard_graph(ExecutionSession& session);
-        bool ensure_capacity(DeviceResidencyManager& manager,
+        AllocStatus ensure_capacity(DeviceResidencyManager& manager,
                              const DeviceMemoryRequest& request,
                              const std::vector<ggml_tensor*>& required_params,
                              const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
                              const std::vector<ggml_tensor*>& protected_params,
                              std::string* device_memory_error = nullptr);
-        bool reserve(const DeviceMemoryRequest& request,
+        AllocStatus reserve(const DeviceMemoryRequest& request,
                      const std::vector<ggml_tensor*>& required_params,
                      const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
                      const std::vector<ggml_tensor*>& protected_params,
                      std::string* device_memory_error) override {
-            return manager_ && ensure_capacity(*manager_, request, required_params, preferred_eviction_order, protected_params,
-                                               device_memory_error);
+            return manager_ ? ensure_capacity(*manager_, request, required_params, preferred_eviction_order, protected_params,
+                                              device_memory_error)
+                            : AllocStatus::Failed;
         }
         // Graphs, input data and output callbacks remain borrowed until execute returns.
         ComputeResult execute(ExecutionSession& session, const ComputeTask& task);
