@@ -284,9 +284,10 @@ typedef void (*sd_log_cb_t)(enum sd_log_level_t level, const char* text, void* d
 // Set use_output_thread to queue callbacks on the library's output thread.
 // Otherwise, each callback runs on its emitting thread and may run concurrently
 // with other log callbacks. A NULL callback clears the registration.
-// Calls outside the output thread drain queued logs before returning. Keep data
-// valid until the callback is cleared or replaced. Call outside locks the
-// previous callback may need.
+// Ordinary calls drain queued logs and wait for the previous callback to finish.
+// Calls from a log callback or the output thread skip these waits and discard
+// pending deliveries to the previous callback. Keep its data valid until any
+// invocations already in flight finish. Call outside locks the callback may need.
 SD_API void sd_set_log_callback(sd_log_cb_t sd_log_cb, void* data, bool use_output_thread);
 
 typedef struct {

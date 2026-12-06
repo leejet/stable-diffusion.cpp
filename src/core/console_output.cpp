@@ -84,13 +84,9 @@ struct SegmentConsoleFrame {
     std::shared_ptr<const sd::ConsoleProgressLine> sampling;
 };
 
-class ConsoleLogCallback {
-    struct Invocation {
-        const ConsoleLogCallback* callback;
-        Invocation* previous;
-    };
+static thread_local bool wait_for_log_delivery = true;
 
-    static thread_local Invocation* current_;
+class ConsoleLogCallback {
     std::mutex mutex_;
     std::condition_variable completed_;
     const sd_log_cb_t callback_;
@@ -110,14 +106,13 @@ public:
             ++active_;
         }
 
-        Invocation invocation{this, current_};
-        current_ = &invocation;
+        const bool previous_wait = std::exchange(wait_for_log_delivery, false);
         try {
             callback_(level, message, data_);
         } catch (...) {
             // A diagnostic callback must not interrupt library execution.
         }
-        current_ = invocation.previous;
+        wait_for_log_delivery = previous_wait;
 
         std::lock_guard<std::mutex> lock(mutex_);
         --active_;
@@ -125,20 +120,13 @@ public:
             completed_.notify_all();
     }
 
-    void clear() {
-        // A callback can unregister itself while its own invocations are on the stack.
-        size_t active_here = 0;
-        for (auto* invocation = current_; invocation; invocation = invocation->previous) {
-            if (invocation->callback == this)
-                ++active_here;
-        }
+    void clear(bool wait) {
         std::unique_lock<std::mutex> lock(mutex_);
         enabled_ = false;
-        completed_.wait(lock, [&] { return active_ == active_here; });
+        if (wait)
+            completed_.wait(lock, [&] { return active_ == 0; });
     }
 };
-
-thread_local ConsoleLogCallback::Invocation* ConsoleLogCallback::current_ = nullptr;
 
 struct ConsoleLog {
     sd_log_level_t level;
@@ -455,8 +443,6 @@ public:
     }
 };
 
-static thread_local bool on_console_worker = false;
-
 class ConsoleOutput {
     std::mutex mutex_;
     std::condition_variable ready_;
@@ -484,7 +470,7 @@ class ConsoleOutput {
 
     void run() {
         ConsoleWriter writer;
-        on_console_worker = true;
+        wait_for_log_delivery = false;
         std::deque<ConsoleEvent> batch;
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
@@ -520,7 +506,6 @@ class ConsoleOutput {
             }
         }
         lock.unlock();
-        on_console_worker = false;
     }
 
     size_t submit_locked(ConsoleEvent event) noexcept {
@@ -584,13 +569,15 @@ public:
         const bool flush    = use_output_thread_ || use_output_thread;
         use_output_thread_  = callback && use_output_thread;
         console_log_enabled.store(callback != nullptr, std::memory_order_relaxed);
-        if (flush && !on_console_worker) {
+        // Reentrant registration can be part of the delivery another caller is draining.
+        if (flush && wait_for_log_delivery) {
             const auto end = submit_locked(ConsoleLogFlush{});
             completed_.wait(lock, [&] { return written_ >= end; });
         }
-        lock.unlock();
+        if (wait_for_log_delivery)
+            lock.unlock();
         if (previous)
-            previous->clear();
+            previous->clear(wait_for_log_delivery);
     }
 };
 

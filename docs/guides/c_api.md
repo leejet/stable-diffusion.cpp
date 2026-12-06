@@ -185,9 +185,14 @@ Register a process-wide log callback with
 `sd_set_log_callback(callback, user_data, use_output_thread)`. Pass `false` to
 receive logs synchronously on their emitting threads, which can call the
 callback concurrently. Pass `true` to queue logs on the library's output
-thread. Replacing or clearing a callback from outside the output thread
-drains its queued logs. Keep `user_data` valid until the callback is cleared
-or replaced.
+thread. Normally, replacing or clearing a callback drains its queued logs and
+waits for its active invocations before returning. The caller can then release
+the previous `user_data`.
+
+Replacing or clearing a callback from inside a log callback or on the output
+thread discards pending deliveries to the previous callback and returns without
+waiting for its active invocations. Keep its `user_data` valid until those
+invocations finish.
 
 ## Progress and previews
 
