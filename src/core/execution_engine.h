@@ -33,10 +33,18 @@ namespace sd {
         std::function<bool()> read_outputs;
     };
 
+    enum class ComputeFailure {
+        None,
+        // A device allocation fell short; a smaller graph may fit.
+        DeviceCapacity,
+        Other,
+    };
+
     struct ComputeResult {
         ggml_status status = GGML_STATUS_FAILED;
         Tensor<float> output;
         std::string device_memory_error;
+        ComputeFailure failure = ComputeFailure::Other;
     };
 
     class ExecutionSession {
@@ -74,7 +82,9 @@ namespace sd {
 
         RunnerCache& cache() { return cache_; }
         bool started() const { return started_; }
+        bool can_segment_graph() const { return segmented_compute_ && extra_backends_.empty(); }
         size_t compute_bytes() const { return workspace_.bytes(backend_); }
+        size_t max_backend_bytes() const { return max_backend_bytes_; }
         void clear_plan_cache() { plan_cache_.graph_cut_plans.clear(); }
         void set_max_backend_bytes(size_t bytes) { max_backend_bytes_ = bytes; }
         void set_layer_split_enabled(bool enabled);

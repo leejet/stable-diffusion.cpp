@@ -13,16 +13,23 @@ namespace sd::ggml_graph_cut {
 }
 
 namespace sd {
+    enum class TensorCacheStatus {
+        Success,
+        Failed,
+        AllocationFailed,
+        DeviceAllocationFailed,
+    };
+
     struct CachedTensor {
         ggml_context* context        = nullptr;
         ggml_backend_buffer_t buffer = nullptr;
         ggml_tensor* tensor          = nullptr;
         ~CachedTensor();
-        static std::unique_ptr<CachedTensor> allocate(ggml_backend_t backend, const std::string& name, ggml_tensor* source, bool reuse_only = false);
+        static std::unique_ptr<CachedTensor> allocate(ggml_backend_t backend, const std::string& name, ggml_tensor* source, TensorCacheStatus& status, bool reuse_only = false);
         static std::unique_ptr<CachedTensor> copy(ggml_backend_t backend,
                                                   const std::string& name,
                                                   ggml_tensor* source,
-                                                  ggml_status& status);
+                                                  TensorCacheStatus& status);
     };
     using CachedTensors = std::map<std::string, std::unique_ptr<CachedTensor>>;
 
@@ -44,7 +51,7 @@ namespace sd {
         size_t pending_bytes(ggml_cgraph* graph) const;
         size_t resident_bytes(ggml_backend_dev_t device) const;
         bool empty() const { return committed_.empty(); }
-        ggml_status capture(ggml_cgraph* graph);
+        TensorCacheStatus capture(ggml_cgraph* graph);
         void graph_end(bool success);
         void clear();
     };
@@ -61,8 +68,8 @@ namespace sd {
         size_t estimate_output_bytes(ggml_cgraph* graph,
                                      const ggml_graph_cut::Segment& segment) const;
         static bool can_bind_output(ggml_backend_t backend, const ggml_tensor* tensor);
-        bool bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs, CachedTensors* unused_outputs = nullptr);
-        ggml_status capture(ggml_cgraph* graph, const ggml_graph_cut::Segment& segment, const char* log_desc);
+        TensorCacheStatus bind_outputs(const std::unordered_set<const ggml_tensor*>& outputs, CachedTensors* unused_outputs = nullptr);
+        TensorCacheStatus capture(ggml_cgraph* graph, const ggml_graph_cut::Segment& segment, const char* log_desc);
         CachedTensors prune(const std::unordered_set<std::string>& keep_names);
         void clear() { tensors_.clear(); }
     };
