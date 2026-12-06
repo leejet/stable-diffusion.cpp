@@ -1,10 +1,17 @@
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 // cpp-httplib must include Winsock2 before other headers include windows.h.
 #include "server_access.h"
@@ -22,8 +29,74 @@
 
 static bool is_unix_socket_path(const std::string& address) {
     const std::string suffix = ".sock";
-    return address.size() > suffix.size() &&
+    return address.size() >= suffix.size() &&
            address.compare(address.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// cpp-httplib treats a leading '@' as a Linux abstract socket; keep it a filesystem path.
+static std::string unix_socket_bind_path(const std::string& address) {
+    return address[0] == '@' ? "./" + address : address;
+}
+
+static std::filesystem::path bound_unix_socket_path;
+
+static void remove_bound_unix_socket() {
+#ifdef _WIN32
+    DeleteFileW(bound_unix_socket_path.c_str());
+#else
+    unlink(bound_unix_socket_path.c_str());
+#endif
+}
+
+#ifdef _WIN32
+static BOOL WINAPI remove_unix_socket_on_console_exit(DWORD event) {
+    // Logoff and shutdown events do not stop a console program running as a service.
+    if (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT || event == CTRL_CLOSE_EVENT) {
+        remove_bound_unix_socket();
+    }
+    // Return FALSE so the default handler still terminates the process.
+    return FALSE;
+}
+#else
+static const int unix_socket_cleanup_signals[] = {SIGINT, SIGTERM, SIGHUP};
+static struct sigaction previous_signal_actions[std::size(unix_socket_cleanup_signals)];
+
+static void remove_unix_socket_on_signal(int sig) {
+    remove_bound_unix_socket();
+    raise(sig);
+    // The default action is dropped for PID 1 in a container, so exit here.
+    _exit(128 + sig);
+}
+#endif
+
+static void install_unix_socket_cleanup(const std::string& path) {
+    bound_unix_socket_path = std::filesystem::u8path(path);
+#ifdef _WIN32
+    SetConsoleCtrlHandler(remove_unix_socket_on_console_exit, TRUE);
+#else
+    struct sigaction action = {};
+    action.sa_handler       = remove_unix_socket_on_signal;
+    // Restore the default action and keep the signal unblocked, so raise() acts at once.
+    action.sa_flags = SA_RESETHAND | SA_NODEFER;
+    sigemptyset(&action.sa_mask);
+    for (size_t i = 0; i < std::size(unix_socket_cleanup_signals); i++) {
+        sigaction(unix_socket_cleanup_signals[i], nullptr, &previous_signal_actions[i]);
+        // Keep signals the parent ignores, such as SIGINT for background jobs or SIGHUP under nohup.
+        if (previous_signal_actions[i].sa_handler != SIG_IGN) {
+            sigaction(unix_socket_cleanup_signals[i], &action, nullptr);
+        }
+    }
+#endif
+}
+
+static void uninstall_unix_socket_cleanup() {
+#ifdef _WIN32
+    SetConsoleCtrlHandler(remove_unix_socket_on_console_exit, FALSE);
+#else
+    for (size_t i = 0; i < std::size(unix_socket_cleanup_signals); i++) {
+        sigaction(unix_socket_cleanup_signals[i], &previous_signal_actions[i], nullptr);
+    }
+#endif
 }
 
 static void print_usage(const char* argv0, const std::vector<ArgOptions>& options_list) {
@@ -165,22 +238,31 @@ int main(int argc, const char** argv) {
     register_dgl_endpoints(svr, runtime);
     register_model_endpoints(svr, runtime);
 
-    const bool unix_socket = is_unix_socket_path(svr_params.listen_ip);
+    const bool unix_socket      = is_unix_socket_path(svr_params.listen_ip);
+    const std::string bind_host = unix_socket ? unix_socket_bind_path(svr_params.listen_ip) : svr_params.listen_ip;
     if (unix_socket) {
         svr.set_address_family(AF_UNIX);
     }
     const std::string listen_address =
-        unix_socket ? "unix:" + svr_params.listen_ip
-                    : "http://" + svr_params.listen_ip + ":" + std::to_string(svr_params.listen_port);
+        unix_socket ? "unix:" + bind_host
+                    : "http://" + bind_host + ":" + std::to_string(svr_params.listen_port);
 
     // cpp-httplib ignores the port for AF_UNIX, but port 0 makes it query the
     // bound IP port and fail.
     const int bind_port = unix_socket ? 1 : svr_params.listen_port;
 
     int exit_code = 0;
-    if (svr.bind_to_port(svr_params.listen_ip, bind_port)) {
+    if (svr.bind_to_port(bind_host, bind_port)) {
+        // Only clean up a socket this instance created; an occupied path fails to bind above.
+        if (unix_socket) {
+            install_unix_socket_cleanup(bind_host);
+        }
         LOG_INFO("listening on: %s\n", listen_address.c_str());
         svr.listen_after_bind();
+        if (unix_socket) {
+            uninstall_unix_socket_cleanup();
+            remove_bound_unix_socket();
+        }
     } else {
         LOG_ERROR("failed to listen on: %s", listen_address.c_str());
         exit_code = 1;
