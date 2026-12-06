@@ -304,7 +304,7 @@ int DGLModeParams::run(const SDContextParams& options,
         }
         check_dgl(sd_dgl_ctx_set(context.get(), "embed_metadata", embed_metadata ? "on" : "off"));
         sd_dgl_result_t* raw_result = nullptr;
-        const auto status = sd_dgl_run(context.get(), source.c_str(), nullptr, 0, &raw_result);
+        const auto status           = sd_dgl_run(context.get(), source.c_str(), nullptr, 0, &raw_result);
         log_callback.flush();
         check_dgl(status == SD_STATUS_OK);
         std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_free)> result(raw_result, sd_dgl_result_free);
