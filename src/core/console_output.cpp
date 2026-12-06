@@ -84,16 +84,71 @@ struct SegmentConsoleFrame {
     std::shared_ptr<const sd::ConsoleProgressLine> sampling;
 };
 
+class ConsoleLogCallback {
+    struct Invocation {
+        const ConsoleLogCallback* callback;
+        Invocation* previous;
+    };
+
+    static thread_local Invocation* current_;
+    std::mutex mutex_;
+    std::condition_variable completed_;
+    const sd_log_cb_t callback_;
+    void* const data_;
+    size_t active_ = 0;
+    bool enabled_  = true;
+
+public:
+    ConsoleLogCallback(sd_log_cb_t callback, void* data)
+        : callback_(callback), data_(data) {}
+
+    void deliver(sd_log_level_t level, const char* message) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!enabled_)
+                return;
+            ++active_;
+        }
+
+        Invocation invocation{this, current_};
+        current_ = &invocation;
+        try {
+            callback_(level, message, data_);
+        } catch (...) {
+            // A diagnostic callback must not interrupt library execution.
+        }
+        current_ = invocation.previous;
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        --active_;
+        if (!enabled_)
+            completed_.notify_all();
+    }
+
+    void clear() {
+        // A callback can unregister itself while its own invocations are on the stack.
+        size_t active_here = 0;
+        for (auto* invocation = current_; invocation; invocation = invocation->previous) {
+            if (invocation->callback == this)
+                ++active_here;
+        }
+        std::unique_lock<std::mutex> lock(mutex_);
+        enabled_ = false;
+        completed_.wait(lock, [&] { return active_ == active_here; });
+    }
+};
+
+thread_local ConsoleLogCallback::Invocation* ConsoleLogCallback::current_ = nullptr;
+
 struct ConsoleLog {
     sd_log_level_t level;
     std::string message;
+    std::shared_ptr<ConsoleLogCallback> callback;
+
+    void deliver() const { callback->deliver(level, message.c_str()); }
 };
 
-struct ConsoleLogCallback {
-    sd_log_cb_t callback = nullptr;
-    void* data           = nullptr;
-};
-
+struct ConsoleLogFlush {};
 struct ConsoleNewline {};
 
 using ConsoleClock = std::chrono::steady_clock;
@@ -109,7 +164,7 @@ struct ConsoleSampleEnd {
     bool newline;
 };
 
-using ConsoleEvent = std::variant<ConsoleLine, SegmentConsoleFrame, ConsoleLog, ConsoleLogCallback, ConsoleNewline, ConsoleSampleBegin, ConsoleSampleEnd>;
+using ConsoleEvent = std::variant<ConsoleLine, SegmentConsoleFrame, ConsoleLog, ConsoleLogFlush, ConsoleNewline, ConsoleSampleBegin, ConsoleSampleEnd>;
 
 class SamplingCursor {
     std::thread::id owner_;
@@ -272,26 +327,15 @@ class ConsoleWriter {
     SegmentConsole segment_;
     std::optional<SegmentConsoleFrame> frame_;
     std::optional<FirstSample> first_sample_;
-    ConsoleLogCallback sink_;
     std::vector<ConsoleLog> deferred_debug_;
     bool frame_dirty_ = false;
-
-    void deliver(const ConsoleLog& log) const noexcept {
-        if (sink_.callback) {
-            try {
-                sink_.callback(log.level, log.message.c_str(), sink_.data);
-            } catch (...) {
-                // A diagnostic callback must not stop the output worker.
-            }
-        }
-    }
 
     void split_output() {
         segment_.clear();
         frame_dirty_        = frame_.has_value();
         const auto deferred = std::exchange(deferred_debug_, {});
         for (const auto& log : deferred)
-            deliver(log);
+            log.deliver();
     }
 
     bool end_first_sample(std::thread::id owner) {
@@ -322,21 +366,15 @@ public:
     }
 
     void write(ConsoleLog log) {
-        if (!sink_.callback)
-            return;
         if (frame_ && log.level == SD_LOG_DEBUG) {
             deferred_debug_.push_back(std::move(log));
         } else {
             split_output();
-            deliver(log);
+            log.deliver();
         }
     }
 
-    void write(ConsoleLogCallback sink) {
-        split_output();
-        sink_ = sink;
-        console_log_enabled.store(sink.callback != nullptr, std::memory_order_relaxed);
-    }
+    void write(ConsoleLogFlush) { split_output(); }
 
     void write(ConsoleLine output) {
         const bool sampling = output.sampler != std::thread::id{};
@@ -417,7 +455,7 @@ public:
     }
 };
 
-static thread_local ConsoleWriter* current_console_writer = nullptr;
+static thread_local bool on_console_worker = false;
 
 class ConsoleOutput {
     std::mutex mutex_;
@@ -425,9 +463,11 @@ class ConsoleOutput {
     std::condition_variable completed_;
     std::deque<ConsoleEvent> events_;
     std::thread worker_;
-    size_t submitted_ = 0;
-    size_t written_   = 0;
-    bool stopping_    = false;
+    std::shared_ptr<ConsoleLogCallback> log_callback_;
+    size_t submitted_       = 0;
+    size_t written_         = 0;
+    bool stopping_          = false;
+    bool use_output_thread_ = false;
 
     static bool can_replace(const ConsoleEvent& previous, const ConsoleEvent& next) {
         if (const auto* frame = std::get_if<SegmentConsoleFrame>(&previous)) {
@@ -444,7 +484,7 @@ class ConsoleOutput {
 
     void run() {
         ConsoleWriter writer;
-        current_console_writer = &writer;
+        on_console_worker = true;
         std::deque<ConsoleEvent> batch;
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
@@ -480,23 +520,11 @@ class ConsoleOutput {
             }
         }
         lock.unlock();
-        current_console_writer = nullptr;
+        on_console_worker = false;
     }
 
-public:
-    ~ConsoleOutput() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stopping_ = true;
-        }
-        ready_.notify_one();
-        if (worker_.joinable())
-            worker_.join();
-    }
-
-    size_t submit(ConsoleEvent event) noexcept {
+    size_t submit_locked(ConsoleEvent event) noexcept {
         try {
-            std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_)
                 return 0;
             if (!worker_.joinable())
@@ -513,9 +541,56 @@ public:
         }
     }
 
-    void wait_until_written(size_t end) {
+public:
+    ~ConsoleOutput() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        ready_.notify_one();
+        if (worker_.joinable())
+            worker_.join();
+    }
+
+    size_t submit(ConsoleEvent event) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return submit_locked(std::move(event));
+        } catch (...) {
+            return 0;
+        }
+    }
+
+    void write_log(ConsoleLog log) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_ || !log_callback_)
+                return;
+            log.callback = log_callback_;
+            if (use_output_thread_) {
+                submit_locked(std::move(log));
+                return;
+            }
+        }
+        log.deliver();
+    }
+
+    void set_log_callback(sd_log_cb_t callback, void* data, bool use_output_thread) {
+        auto next = callback ? std::make_shared<ConsoleLogCallback>(callback, data) : nullptr;
         std::unique_lock<std::mutex> lock(mutex_);
-        completed_.wait(lock, [&] { return written_ >= end; });
+        if (stopping_)
+            return;
+        const auto previous = std::exchange(log_callback_, std::move(next));
+        const bool flush    = use_output_thread_ || use_output_thread;
+        use_output_thread_  = callback && use_output_thread;
+        console_log_enabled.store(callback != nullptr, std::memory_order_relaxed);
+        if (flush && !on_console_worker) {
+            const auto end = submit_locked(ConsoleLogFlush{});
+            completed_.wait(lock, [&] { return written_ >= end; });
+        }
+        lock.unlock();
+        if (previous)
+            previous->clear();
     }
 };
 
@@ -634,7 +709,7 @@ static void sd_log_dispatch(sd_log_level_t level, const std::string& origin, con
     } else {
         message += " --- " + origin + '\n';
     }
-    console_output().submit(ConsoleLog{level, std::move(message)});
+    console_output().write_log(ConsoleLog{level, std::move(message), {}});
 }
 
 void log_printf(sd_log_level_t level, const char* file, int line, const char* format, ...) {
@@ -668,14 +743,9 @@ void sd_ggml_log_callback(ggml_log_level level, const char* text, void*) {
     sd_log_dispatch(sd_level, "ggml", text);
 }
 
-void sd_set_log_callback(sd_log_cb_t cb, void* data) {
-    const ConsoleLogCallback callback{cb, data};
-    if (current_console_writer) {
-        current_console_writer->write(callback);
-    } else {
-        auto& output      = console_output();
-        const auto update = output.submit(callback);
-        if (update)
-            output.wait_until_written(update);
+void sd_set_log_callback(sd_log_cb_t cb, void* data, bool use_output_thread) {
+    try {
+        console_output().set_log_callback(cb, data, use_output_thread);
+    } catch (...) {
     }
 }
