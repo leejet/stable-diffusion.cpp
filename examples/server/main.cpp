@@ -20,6 +20,12 @@
 #include "frontend/dist/gen_index_html.h"
 #endif
 
+static bool is_unix_socket_path(const std::string& address) {
+    const std::string suffix = ".sock";
+    return address.size() > suffix.size() &&
+           address.compare(address.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
 static void print_usage(const char* argv0, const std::vector<ArgOptions>& options_list) {
     std::cout << version_string() << "\n";
     std::cout << "Usage: " << argv0 << " [options]\n\n";
@@ -159,8 +165,26 @@ int main(int argc, const char** argv) {
     register_dgl_endpoints(svr, runtime);
     register_model_endpoints(svr, runtime);
 
-    LOG_INFO("listening on: http://%s:%d\n", svr_params.listen_ip.c_str(), svr_params.listen_port);
-    svr.listen(svr_params.listen_ip, svr_params.listen_port);
+    const bool unix_socket = is_unix_socket_path(svr_params.listen_ip);
+    if (unix_socket) {
+        svr.set_address_family(AF_UNIX);
+    }
+    const std::string listen_address =
+        unix_socket ? "unix:" + svr_params.listen_ip
+                    : "http://" + svr_params.listen_ip + ":" + std::to_string(svr_params.listen_port);
+
+    // cpp-httplib ignores the port for AF_UNIX, but port 0 makes it query the
+    // bound IP port and fail.
+    const int bind_port = unix_socket ? 1 : svr_params.listen_port;
+
+    int exit_code = 0;
+    if (svr.bind_to_port(svr_params.listen_ip, bind_port)) {
+        LOG_INFO("listening on: %s\n", listen_address.c_str());
+        svr.listen_after_bind();
+    } else {
+        LOG_ERROR("failed to listen on: %s", listen_address.c_str());
+        exit_code = 1;
+    }
 
     {
         std::lock_guard<std::mutex> lock(async_job_manager.mutex);
@@ -168,5 +192,5 @@ int main(int argc, const char** argv) {
     }
     async_job_manager.cv.notify_all();
     async_worker.join();
-    return 0;
+    return exit_code;
 }
