@@ -896,12 +896,9 @@ namespace WAN {
                   std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
             : DiffusionModelRunner(backend, prefix, weight_manager),
               config(WanConfig::detect_from_weights(tensor_storage_map, prefix)) {
-            if (sd_version_is_fastwan(version) && config.num_layers != 30) {
-                throw std::runtime_error("FastWan 2.2 TI2V requires 30 transformer layers; found " + std::to_string(config.num_layers));
-            }
             if (config.num_layers == 30) {
-                if (version == VERSION_WAN2_2_TI2V || sd_version_is_fastwan(version)) {
-                    desc             = sd_version_is_fastwan(version) ? "FastWan2.2-TI2V-5B" : "Wan2.2-TI2V-5B";
+                if (version == VERSION_WAN2_2_TI2V) {
+                    desc             = "Wan2.2-TI2V-5B";
                     config.dim       = 3072;
                     config.eps       = 1e-06f;
                     config.ffn_dim   = 14336;

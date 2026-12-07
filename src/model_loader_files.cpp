@@ -56,7 +56,7 @@ void ModelLoader::invalidate_file_data() {
 }
 
 static std::pair<int64_t, int64_t> normalize_tensor_shape(TensorStorage& tensor, SDVersion version) {
-    if ((sd_version_is_wan(version) || sd_version_is_fastwan(version)) && tensor.n_dims == 5 &&
+    if (sd_version_is_wan(version) && tensor.n_dims == 5 &&
         ends_with(tensor.name, "patch_embedding.weight")) {
         const auto channels = std::make_pair(tensor.ne[3], tensor.ne[4]);
         tensor.ne[3] *= tensor.ne[4];

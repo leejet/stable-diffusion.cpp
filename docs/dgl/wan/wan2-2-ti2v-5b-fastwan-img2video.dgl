@@ -1,5 +1,5 @@
 # version: 0.0.0
-# docs/models/fastwan.md — I2V
+# docs/models/wan.md — FastWan three-step I2V preset
 
 var {
     model_path = "../models/diffusion_models/fastwan_ti2v_5b_q8_0.gguf"
@@ -30,9 +30,9 @@ fn fit_canvas(input, width, height, mode) {
 fn main() {
     first_frame = image::load(first_frame_path)
 
-    model = load_dit(model_path, family = "fastwan2_2_ti2v", params_backend = "cpu", flash_attn_mode = "on")
-    text = load_text_encoder(text_path, family = "fastwan2_2_ti2v", params_backend = "cpu", t5_path = text_path, flash_attn_mode = "off")
-    vae = load_vae(vae_path, family = "fastwan2_2_ti2v", params_backend = "cpu", flash_attn_mode = "off")
+    model = load_dit(model_path, family = "wan2_2_ti2v", params_backend = "cpu", flash_attn_mode = "on")
+    text = load_text_encoder(text_path, family = "wan2_2_ti2v", params_backend = "cpu", t5_path = text_path, flash_attn_mode = "off")
+    vae = load_vae(vae_path, family = "wan2_2_ti2v", params_backend = "cpu", flash_attn_mode = "off")
 
     rng = make_rng(rng_type, seed = seed)
     vae_tiling = tiling(tile_size_w = 256, tile_size_h = 256)
@@ -45,7 +45,7 @@ fn main() {
     video_mask = tensor::index_fill(mask_blank, axis = 2, indices = [0], value = 0)
     positive = encode_prompt(text, prompt, width = width, height = height)
     predict = predictor(model, positive)
-    sigmas = make_sigmas(predict, latent = base, steps = 3)
+    sigmas = tensor::vector([1.0, 0.757, 0.522, 0.0])
     start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = predict, method = "lcm", rng = rng, base = base, denoise_mask = video_mask, mask_input = true)
     output_frames = vae_decode(vae, dit_to_vae_latents(vae, latent), tiling = vae_tiling)

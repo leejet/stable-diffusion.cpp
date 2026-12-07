@@ -435,9 +435,6 @@ bool ModelLoader::init_from_diffusers_file(const std::string& file_path, const s
 }
 
 SDVersion ModelLoader::get_sd_version() const {
-    // Distilled weights share Wan's architecture; retain an explicitly selected family.
-    if (sd_version_is_fastwan(version_))
-        return version_;
     TensorStorage token_embedding_weight, input_block_weight, context_ebedding_weight;
 
     for (const std::string prefix : {"", "model.diffusion_model.", "diffusion_model.", "transformer.", "unet.", "diffusion.", "wan."}) {

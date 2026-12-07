@@ -88,7 +88,7 @@ and [NumPy tensor files](../dgl.md#tensor-files).
 | --- | --- |
 | [AnimateDiff – text to video](../models/animatediff.md) | [Text to video with CPU offload](animatediff/animatediff-realisticvision-v6-txt2video-cpu-offload.dgl) · [Text to video, 16 frames](animatediff/animatediff-realisticvision-v6-txt2video-16-frames.dgl) · [Text to video with a VRAM budget](animatediff/animatediff-realisticvision-v6-txt2video-vram-budget.dgl) (`--max-vram 2.0`) · [Domain Adapter LoRA](animatediff/animatediff-realisticvision-v6-domain-lora.dgl) |
 | [AnimateDiff – image to video](../models/animatediff.md) | [Generate the initial image](animatediff/realisticvision-v6-txt2img.dgl) · [Image to video](animatediff/animatediff-realisticvision-v6-img2video.dgl) |
-| [FastWan 2.2 TI2V 5B](../models/fastwan.md) | [Text to video](fastwan/fastwan2-2-ti2v-5b-txt2video.dgl) · [Image to video](fastwan/fastwan2-2-ti2v-5b-img2video.dgl) |
+| [FastWan 2.2 TI2V 5B sampling preset](../models/wan.md#fastwan22-ti2v-5b-three-step-preset) | [Text to video](wan/wan2-2-ti2v-5b-fastwan-txt2video.dgl) · [Image to video](wan/wan2-2-ti2v-5b-fastwan-img2video.dgl) |
 | [HunyuanVideo 1.5](../models/hunyuan_video.md) | [720p text to video](hunyuan_video/hunyuanvideo1-5-720p-txt2video.dgl) |
 | [LingBot-Video](../models/lingbot_video.md) | [Dens 1.3B text to video](lingbot_video/lingbot-video-dens-1-3b-txt2video.dgl) |
 | [LTX-2.3](../models/ltx2.md) | [2.3 text to video](ltx2/ltx-2-3-dev-txt2video.dgl) · [2.3 image to video](ltx2/ltx-2-3-dev-img2video.dgl) · [2.3 first/last frames](ltx2/ltx-2-3-dev-first-last-frame.dgl) · [2.3 spatial latent upscale](ltx2/ltx-2-3-spatial-upscale.dgl) |

@@ -1478,23 +1478,6 @@ private:
     }
 };
 
-struct FastWanFlowDenoiser : public DiscreteFlowDenoiser {
-    FastWanFlowDenoiser() = default;
-
-    // DMD labels [1000, 757, 522] are already flow timesteps; do not shift them again.
-    static constexpr float DMD_SIGMAS[3] = {1.0f, 0.757f, 0.522f};
-
-    std::vector<float> get_sigmas(uint32_t /*n*/, int /*image_seq_len*/, scheduler_t /*scheduler_type*/, SDVersion /*version*/, const char* /*extra_sample_args*/ = nullptr) override {
-        std::vector<float> sigmas(std::begin(DMD_SIGMAS), std::end(DMD_SIGMAS));
-        sigmas.push_back(0.0f);
-        return sigmas;
-    }
-
-    float sigma_to_t(float sigma) override {
-        return sigma * 1000.0f;
-    }
-};
-
 struct FluxFlowDenoiser : public DiscreteFlowDenoiser {
     FluxFlowDenoiser() = default;
 

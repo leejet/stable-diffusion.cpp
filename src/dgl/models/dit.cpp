@@ -248,9 +248,7 @@ namespace sd::dgl::models {
     std::vector<float> DiT::process_timesteps(const std::vector<float>& timesteps,
                                               const sd::Tensor<float>& init_latent,
                                               const sd::Tensor<float>& denoise_mask) {
-        if (sd_version_is_fastwan(version()) && denoise_mask.empty())
-            return timesteps;
-        if (diffusion_model->get_desc() == "Wan2.2-TI2V-5B" || sd_version_is_fastwan(version())) {
+        if (diffusion_model->get_desc() == "Wan2.2-TI2V-5B") {
             int64_t frame_count = init_latent.shape()[2];
             auto new_timesteps  = std::vector<float>(static_cast<size_t>(frame_count), timesteps[0]);
 
@@ -320,7 +318,7 @@ namespace sd::dgl::models {
                                                const std::vector<sd::Tensor<float>>& references,
                                                const DiffusionPredictionOptions& options,
                                                const DiffusionPredictionStep& step) {
-        if ((sd_version_is_wan(version()) || sd_version_is_fastwan(version())) && condition.c_crossattn.empty()) {
+        if (sd_version_is_wan(version()) && condition.c_crossattn.empty()) {
             throw Error(SD_STATUS_INVALID_ARGUMENT, "Wan predictions require crossattn text conditioning; encode a prompt first");
         }
         const auto& shape       = x.shape();
@@ -402,7 +400,7 @@ namespace sd::dgl::models {
             params.extra = QwenImage21DiffusionExtra{&condition.c_token_types, step.qwen_prefix_id};
         } else if (sd_version_is_anima(version())) {
             params.extra = AnimaDiffusionExtra{present(condition.c_t5_ids), present(condition.c_t5_weights)};
-        } else if (sd_version_is_wan(version()) || sd_version_is_fastwan(version())) {
+        } else if (sd_version_is_wan(version())) {
             params.extra = WanDiffusionExtra{present(options.vace_context), options.vace_strength, present(options.audio_embedding)};
         } else if (sd_version_is_hunyuan_video(version())) {
             params.extra = HunyuanVideoDiffusionExtra{&guidance, first(condition.extra_c_crossattns), params.y, present(lookahead_time)};

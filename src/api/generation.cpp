@@ -87,17 +87,6 @@ namespace sd::api {
                 ModelLoader::Dependencies dependencies;
                 ModelLoader metadata;
                 auto detected = dgl::models::resolve_family(VERSION_COUNT, path, &dependencies, &metadata);
-                for (const auto& [key, value] : parse_key_value_args(settings.model_args, "model arg")) {
-                    if (key != "fastwan")
-                        continue;
-                    if (value != "true" && value != "false")
-                        throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "fastwan model arg must be true or false");
-                    if (value == "true") {
-                        if (detected != VERSION_WAN2_2_TI2V)
-                            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "fastwan model arg requires Wan 2.2 TI2V 5B weights");
-                        detected = VERSION_FASTWAN2_2_TI2V;
-                    }
-                }
                 ModelLoader vae_metadata;
                 bool inspected_vae = false;
                 if (detected == VERSION_MINIMAX_H3 && settings.vae_path && *settings.vae_path && std::string(settings.vae_path) != path) {

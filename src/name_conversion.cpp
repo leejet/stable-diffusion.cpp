@@ -1188,7 +1188,7 @@ std::string convert_diffusion_model_name(std::string name, std::string prefix, S
         name = convert_diffusers_dit_to_original_krea2(name);
     } else if (sd_version_is_pixart(version)) {
         name = convert_diffusers_dit_to_original_pixart(name);
-    } else if (sd_version_is_wan(version) || sd_version_is_fastwan(version)) {
+    } else if (sd_version_is_wan(version)) {
         name = convert_diffusers_to_original_wan(name);
     } else if (sd_version_is_minimax_h3(version)) {
         name = convert_diffusers_dit_to_original_minimax_h3(name);

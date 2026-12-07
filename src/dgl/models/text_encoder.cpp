@@ -66,7 +66,7 @@ namespace sd::dgl::models {
         auto resolved      = params;
         resolved.clip_skip = cond_stage_model->resolve_clip_skip(params.clip_skip);
         // Wan attends all UMT5 slots, so padding must contain zero embeddings.
-        if (sd_version_is_wan(version()) || sd_version_is_fastwan(version()) || sd_version_is_lingbot_video(version()))
+        if (sd_version_is_wan(version()) || sd_version_is_lingbot_video(version()))
             resolved.zero_out_masked = true;
         return conditioning_cache_->get(*cond_stage_model, n_threads, resolved);
     }

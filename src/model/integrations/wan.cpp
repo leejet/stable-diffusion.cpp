@@ -144,20 +144,6 @@ const std::vector<ModelDefinition>& wan_definitions() {
             definition.build                            = build_wan;
             result.push_back(std::move(definition));
         }
-        {
-            ModelDefinition definition;
-            definition.version                          = VERSION_FASTWAN2_2_TI2V;
-            definition.geometry                         = {2, 48, 3};
-            definition.name                             = "FastWan 2.2 TI2V";
-            definition.id                               = "fastwan2_2_ti2v";
-            definition.traits.is_dit                    = true;
-            definition.traits.supports_video_generation = true;
-            definition.traits.vae_kind                  = ModelVAEKind::WAN;
-            definition.traits.video_tae                 = true;
-            definition.sampling                         = {FLOW_PRED, 5.f, LCM_SAMPLE_METHOD};
-            definition.build                            = build_wan;
-            result.push_back(std::move(definition));
-        }
         return result;
     }();
     return definitions;

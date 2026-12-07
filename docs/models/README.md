@@ -103,7 +103,6 @@ model guide.
 
 ## Video generation
 
-- [FastWan 2.2 TI2V 5B](fastwan.md)
 - [HunyuanVideo 1.5](hunyuan_video.md)
 - [LingBot-Video](lingbot_video.md)
 - [LTX-2.3 / LTX-2.5](ltx2.md)

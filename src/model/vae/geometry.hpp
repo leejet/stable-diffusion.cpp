@@ -24,7 +24,7 @@ namespace sd::vae {
     inline int spatial_scale(SDVersion version) {
         if (version == VERSION_LTXAV)
             return 32;
-        if (version == VERSION_WAN2_2_TI2V || sd_version_is_fastwan(version) || version == VERSION_QWEN_IMAGE_2_1 ||
+        if (version == VERSION_WAN2_2_TI2V || version == VERSION_QWEN_IMAGE_2_1 ||
             sd_version_is_hunyuan_video(version) || sd_version_is_mage_flow(version) ||
             sd_version_is_minimax_h3(version) || sd_version_uses_flux2_vae(version))
             return 16;
@@ -42,7 +42,7 @@ namespace sd::vae {
             return sd::align_video_frame_count(frames, 17, 5);
         if (sd_version_is_ltxav(version))
             return sd::align_video_frame_count(frames, 8);
-        if (sd_version_is_wan(version) || sd_version_is_fastwan(version) || sd_version_is_lingbot_video(version) ||
+        if (sd_version_is_wan(version) || sd_version_is_lingbot_video(version) ||
             sd_version_is_hunyuan_video(version) || version == VERSION_SEEDVR2)
             return sd::align_video_frame_count(frames, 4);
         return frames;
