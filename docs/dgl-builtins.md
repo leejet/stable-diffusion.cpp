@@ -220,3 +220,4 @@ Pass the ID as the component loader's `family` argument. The default is `"auto"`
 | `seedvr2` | SeedVR2 |
 | `kandinsky_imagesr` | Kandinsky ImageSR 2.0 |
 | `nucleus_image` | Nucleus-Image |
+| `fastwan2_2_ti2v` | FastWan 2.2 TI2V |

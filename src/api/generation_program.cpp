@@ -208,11 +208,11 @@ namespace sd::api {
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "this model requires a video or dedicated DGL workflow");
         const auto components = component_bindings(settings, definition);
         const bool fastwan    = sd_version_is_fastwan(definition.version);
-        const auto method     = fastwan ? DMD_SAMPLE_METHOD : image.sample_params.sample_method == SAMPLE_METHOD_COUNT ? definition.sampling.default_sample_method
+        const auto method     = fastwan ? LCM_SAMPLE_METHOD : image.sample_params.sample_method == SAMPLE_METHOD_COUNT ? definition.sampling.default_sample_method
                                                                                                                        : image.sample_params.sample_method;
         if (fastwan) {
-            if (image.sample_params.sample_method != SAMPLE_METHOD_COUNT && image.sample_params.sample_method != DMD_SAMPLE_METHOD)
-                LOG_WARN("FastWan requires the dmd sampler; overriding %s -> dmd", sd_sample_method_name(image.sample_params.sample_method));
+            if (image.sample_params.sample_method != SAMPLE_METHOD_COUNT && image.sample_params.sample_method != LCM_SAMPLE_METHOD)
+                LOG_WARN("FastWan uses flow-LCM for DMD sampling; overriding %s -> lcm", sd_sample_method_name(image.sample_params.sample_method));
             if (image.sample_params.sample_steps != 3)
                 LOG_WARN("FastWan uses a fixed 3-step DMD schedule; overriding sample-steps %d -> 3", image.sample_params.sample_steps);
             if (image.sample_params.guidance.txt_cfg != 1.f)
@@ -272,7 +272,7 @@ namespace sd::api {
             preview_decoder        = "load_tae(" + literal(settings.taesd_path) + arguments(options) + ")";
         }
         auto sample_options = cache_options(explicit_options) + ", observer = preview(decoder = " + preview_decoder + arguments({{"circular_x", image.circular_x}, {"circular_y", image.circular_y}}) + ")";
-        if (image.sample_params.extra_sample_args && *image.sample_params.extra_sample_args)
+        if (!fastwan && image.sample_params.extra_sample_args && *image.sample_params.extra_sample_args)
             sample_options += ", extra_args = " + literal(image.sample_params.extra_sample_args);
         const auto to_vae            = sd_version_is_unet(definition.version) ? "unet_to_vae_latents" : "dit_to_vae_latents";
         const auto patches           = lora_bindings(settings, definition.version, image.loras, image.lora_count);

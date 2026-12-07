@@ -5,6 +5,7 @@
 #include <cinttypes>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_tensor_utils.h"
@@ -895,9 +896,12 @@ namespace WAN {
                   std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
             : DiffusionModelRunner(backend, prefix, weight_manager),
               config(WanConfig::detect_from_weights(tensor_storage_map, prefix)) {
+            if (sd_version_is_fastwan(version) && config.num_layers != 30) {
+                throw std::runtime_error("FastWan 2.2 TI2V requires 30 transformer layers; found " + std::to_string(config.num_layers));
+            }
             if (config.num_layers == 30) {
-                if (version == VERSION_WAN2_2_TI2V) {
-                    desc             = "Wan2.2-TI2V-5B";
+                if (version == VERSION_WAN2_2_TI2V || sd_version_is_fastwan(version)) {
+                    desc             = sd_version_is_fastwan(version) ? "FastWan2.2-TI2V-5B" : "Wan2.2-TI2V-5B";
                     config.dim       = 3072;
                     config.eps       = 1e-06f;
                     config.ffn_dim   = 14336;
@@ -957,7 +961,7 @@ namespace WAN {
                 config.out_dim   = 16;
                 config.text_len  = 512;
             } else {
-                GGML_ABORT("invalid num_layers(%d) of wan", config.num_layers);
+                throw std::runtime_error("invalid Wan transformer layer count: " + std::to_string(config.num_layers));
             }
 
             LOG_INFO("%s", desc.c_str());
@@ -984,6 +988,9 @@ namespace WAN {
                                  float vace_strength                             = 1.f,
                                  const sd::Tensor<float>& audio_embed_tensor     = {},
                                  const sd::Tensor<float>& ref_latent_tensor      = {}) {
+            if (context_tensor.empty()) {
+                throw std::invalid_argument("Wan predictions require text conditioning; encode a prompt first");
+            }
             ggml_cgraph* gf = new_graph_custom(WAN_GRAPH_SIZE);
 
             ggml_tensor* x               = make_input(x_tensor);

@@ -15,7 +15,6 @@ const std::vector<ModelDefinition>& ltxav_definitions();
 const std::vector<ModelDefinition>& minimax_h3_definitions();
 const std::vector<ModelDefinition>& hunyuan_video_definitions();
 const std::vector<ModelDefinition>& wan_definitions();
-const std::vector<ModelDefinition>& fastwan_definitions();
 const std::vector<ModelDefinition>& lingbot_video_definitions();
 const std::vector<ModelDefinition>& qwen_image_definitions();
 const std::vector<ModelDefinition>& pixart_definitions();
@@ -82,7 +81,6 @@ static const std::array<const ModelDefinition*, VERSION_COUNT>& model_definition
         append(minimax_h3_definitions());
         append(hunyuan_video_definitions());
         append(wan_definitions());
-        append(fastwan_definitions());
         append(lingbot_video_definitions());
         append(qwen_image_definitions());
         append(pixart_definitions());

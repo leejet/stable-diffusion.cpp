@@ -55,6 +55,15 @@ void ModelLoader::invalidate_file_data() {
     model_files_processed = false;
 }
 
+static void normalize_tensor_shape(TensorStorage& tensor, SDVersion version) {
+    if ((sd_version_is_wan(version) || sd_version_is_fastwan(version)) && tensor.n_dims == 5 &&
+        ends_with(tensor.name, "patch_embedding.weight")) {
+        tensor.ne[3] *= tensor.ne[4];
+        tensor.ne[4]  = 1;
+        tensor.n_dims = 4;
+    }
+}
+
 static String2TensorStorage prefixed_tensors(const String2TensorStorage& source, const std::string& prefix) {
     String2TensorStorage result;
     std::map<std::string, std::string> original_names;
@@ -93,8 +102,9 @@ void ModelLoader::rebuild_catalog() {
             if (file.scope != FileScope::Catalog)
                 continue;
             for (auto& entry : prefixed_tensors(file.tensors, file.prefix)) {
-                TensorStorage tensor            = std::move(entry.second);
-                tensor.name                     = convert_tensor_name(tensor.name, version);
+                TensorStorage tensor = std::move(entry.second);
+                tensor.name          = convert_tensor_name(tensor.name, version);
+                normalize_tensor_shape(tensor, version);
                 tensor_storage_map[tensor.name] = std::move(tensor);
             }
         }
@@ -114,13 +124,15 @@ void ModelLoader::rebuild_catalog() {
                 if (target == tensor_storage_map.end())
                     continue;
                 const auto& base = target->second;
-                if (tensor->logical_ne0() != base.logical_ne0() ||
-                    !std::equal(tensor->ne + 1, tensor->ne + SD_MAX_DIMS, base.ne + 1)) {
+                auto replacement = *tensor;
+                replacement.name = name;
+                normalize_tensor_shape(replacement, version);
+                if (replacement.logical_ne0() != base.logical_ne0() ||
+                    !std::equal(replacement.ne + 1, replacement.ne + SD_MAX_DIMS, base.ne + 1)) {
                     throw std::runtime_error("weight override '" + file.path + "' has an incompatible shape for '" + name + "'");
                 }
-                target->second      = *tensor;
-                target->second.name = name;
-                matched             = true;
+                target->second = std::move(replacement);
+                matched        = true;
                 if (!ends_with(name, ".weight"))
                     continue;
                 if (tensor->is_int8_tensorwise && !replacements.count(name + "_scale")) {

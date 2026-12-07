@@ -28,7 +28,7 @@ fn main() {
     sigmas = make_sigmas(predict, latent = base, steps = 3)
     rng = make_rng(rng_type, seed = seed)
     start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
-    latent = sample(start, sigmas, predict = predict, method = "dmd", rng = rng)
+    latent = sample(start, sigmas, predict = predict, method = "lcm", rng = rng)
     output_frames = vae_decode(vae, dit_to_vae_latents(vae, latent), tiling = tiling(tile_size_w = 256, tile_size_h = 256))
     video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1})
     return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = latent}
