@@ -9,13 +9,15 @@ eg.:
  - flux 768x768 ~600mb
  - SD2 768x768 ~1400mb
 
-`--flash-attn on|off|auto` controls flash attention. Its effect on speed depends
+`--attn-type auto|flash|off` controls flash attention. Its effect on speed depends
 on GPU architecture, backend, driver, model, and tensor shapes. Automatic
 selection uses backend rules and, for some paths, small probes; it does not
-guarantee the fastest end-to-end generation. Compare `on` and `off` with the
+guarantee the fastest end-to-end generation. Compare `flash` and `off` with the
 same model and generation settings over repeated runs, separating startup/probe
 time from steady-state generation time. See [backend selection](backend.md)
-for automatic selection rules and per-module overrides.
+for automatic selection rules and per-module overrides. On NVIDIA CUDA GPUs,
+`--attn-type sage` and `--attn-type int8` replace supported diffusion-model
+attention layers with quantized kernels; see [SageAttention](sage_attention.md).
 
 Watch for:
 ```

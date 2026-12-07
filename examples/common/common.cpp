@@ -603,10 +603,6 @@ ArgOptions SDContextParams::get_options() {
          "deprecated; use --backend vae=cpu",
          true, &vae_on_cpu},
         {"",
-         "--sage-attn",
-         "use native CUDA SageAttention in the diffusion model, with flash/default attention fallback",
-         true, &sage_attn},
-        {"",
          "--taesd-preview-only",
          "prevents usage of taesd for decoding the final image; the VAE keeps encoding / decoding and taesd is only used for step previews",
          true, &taesd_preview_only},
@@ -719,36 +715,62 @@ ArgOptions SDContextParams::get_options() {
              return 1;
          }},
         {"",
-         "--flash-attn",
-         "on|off|auto or module assignments (default: auto), e.g. auto,te=off,vae=on. Last repeated option wins",
+         "--attn-type",
+         "auto|flash|sage|int8|off (i8 is an alias of int8) or module assignments (default: auto), "
+         "e.g. auto,diffusion=int8,te=off. sage and int8 are diffusion-only and use flash attention "
+         "for unsupported layers. Repeated options and their aliases merge in order",
          [this](int argc, const char** argv, int index) {
-             if (++index >= argc) {
+             if (++index >= argc || argv[index][0] == '\0') {
+                 LOG_ERROR("--attn-type requires auto, flash, sage, int8, off, or module assignments");
+                 return -1;
+             }
+             return append_attn_type("--attn-type", argv[index]) ? 1 : -1;
+         }},
+        {"",
+         "--flash-attn",
+         "alias of --attn-type with on mapped to flash: on|off|auto or module assignments, e.g. auto,te=off,vae=on",
+         [this](int argc, const char** argv, int index) {
+             if (++index >= argc || argv[index][0] == '\0') {
                  LOG_ERROR("--flash-attn requires on, off, or auto");
                  return -1;
              }
-             const std::string value = argv[index];
-             if (value.empty()) {
-                 LOG_ERROR("--flash-attn requires a nonempty value");
-                 return -1;
+             std::string spec;
+             std::stringstream parts(argv[index]);
+             std::string part;
+             while (std::getline(parts, part, ',')) {
+                 const size_t eq  = part.find('=');
+                 std::string mode = eq == std::string::npos ? part : part.substr(eq + 1);
+                 mode.erase(0, mode.find_first_not_of(" \t"));
+                 mode.erase(mode.find_last_not_of(" \t") + 1);
+                 if (mode == "on") {
+                     mode = "flash";
+                 } else if (mode != "off" && mode != "auto") {
+                     LOG_ERROR("--flash-attn: invalid mode '%s': expected on, off, or auto", mode.c_str());
+                     return -1;
+                 }
+                 spec += (spec.empty() ? "" : ",") + (eq == std::string::npos ? mode : part.substr(0, eq + 1) + mode);
              }
-             flash_attn_mode = value;
-             return 1;
+             return append_attn_type("--flash-attn", spec) ? 1 : -1;
+         }},
+        {"",
+         "--sage-attn",
+         "alias of --attn-type diffusion=sage: native CUDA SageAttention in the diffusion model, with flash attention fallback",
+         [this](int, const char**, int) {
+             return append_attn_type("--sage-attn", "diffusion=sage") ? 0 : -1;
          }},
         {"",
          "--fa",
-         "deprecated; use --flash-attn on",
+         "deprecated; use --attn-type flash",
          [this](int, const char**, int) {
-             LOG_WARN("--fa is deprecated; use --flash-attn on instead.");
-             flash_attn_mode = "on";
-             return 0;
+             LOG_WARN("--fa is deprecated; use --attn-type flash instead.");
+             return append_attn_type("--fa", "flash") ? 0 : -1;
          }},
         {"",
          "--diffusion-fa",
-         "deprecated; use --flash-attn off,diffusion=on",
+         "deprecated; use --attn-type off,diffusion=flash",
          [this](int, const char**, int) {
-             LOG_WARN("--diffusion-fa is deprecated; use --flash-attn off,diffusion=on instead.");
-             flash_attn_mode = "off,diffusion=on";
-             return 0;
+             LOG_WARN("--diffusion-fa is deprecated; use --attn-type off,diffusion=flash instead.");
+             return append_attn_type("--diffusion-fa", "off,diffusion=flash") ? 0 : -1;
          }},
         {"",
          "--auto-fit",
@@ -790,6 +812,16 @@ ArgOptions SDContextParams::get_options() {
     };
 
     return options;
+}
+
+bool SDContextParams::append_attn_type(const char* option, const std::string& spec) {
+    SDOptPtr validation(sd_ctx_opt_create());
+    if (sd_opt_set_string(validation.get(), "attn_type", spec.c_str()) != SD_STATUS_OK) {
+        LOG_ERROR("%s: %s", option, sd_get_last_error());
+        return false;
+    }
+    attn_type = attn_type ? *attn_type + "," + spec : spec;
+    return true;
 }
 
 bool SDContextParams::register_rpc_devices() const {
@@ -967,9 +999,8 @@ std::string SDContextParams::to_string() const {
         << "  control_net_cpu: " << (control_net_cpu ? "true" : "false") << ",\n"
         << "  clip_on_cpu: " << (clip_on_cpu ? "true" : "false") << ",\n"
         << "  vae_on_cpu: " << (vae_on_cpu ? "true" : "false") << ",\n"
-        << "  flash_attn_mode: " << flash_attn_mode << ",\n"
+        << "  attn_type: " << attn_type << ",\n"
         << "  conv_direct_mode: " << conv_direct_mode << ",\n"
-        << "  sage_attn: " << sage_attn << ",\n"
         << "  linear_type: " << linear_type.value_or("auto") << ",\n"
         << "  linear_scale: " << linear_scale << ",\n"
         << "  attn_scale: " << attn_scale << ",\n"
@@ -1047,9 +1078,8 @@ SDOptPtr SDContextParams::to_context_opt() {
     opt.set_string("prediction", prediction);
     opt.set_string("lora_apply_mode", lora_apply_mode);
     opt.set_bool("enable_mmap", enable_mmap);
-    opt.set_string("flash_attn_mode", flash_attn_mode);
+    opt.set_string("attn_type", attn_type);
     opt.set_string("conv_direct_mode", conv_direct_mode);
-    opt.set_bool("sage_attn", sage_attn);
     opt.set_string("linear_type", linear_type);
     opt.set_float("linear_scale", linear_scale);
     opt.set_float("attn_scale", attn_scale);

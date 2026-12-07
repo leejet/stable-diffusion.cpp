@@ -104,16 +104,16 @@ namespace sd {
         void clear_cache(ExecutionSession& session);
         void discard_graph(ExecutionSession& session);
         AllocStatus ensure_capacity(DeviceResidencyManager& manager,
-                             const DeviceMemoryRequest& request,
-                             const std::vector<ggml_tensor*>& required_params,
-                             const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-                             const std::vector<ggml_tensor*>& protected_params,
-                             std::string* device_memory_error = nullptr);
+                                    const DeviceMemoryRequest& request,
+                                    const std::vector<ggml_tensor*>& required_params,
+                                    const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                                    const std::vector<ggml_tensor*>& protected_params,
+                                    std::string* device_memory_error = nullptr);
         AllocStatus reserve(const DeviceMemoryRequest& request,
-                     const std::vector<ggml_tensor*>& required_params,
-                     const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-                     const std::vector<ggml_tensor*>& protected_params,
-                     std::string* device_memory_error) override {
+                            const std::vector<ggml_tensor*>& required_params,
+                            const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                            const std::vector<ggml_tensor*>& protected_params,
+                            std::string* device_memory_error) override {
             return manager_ ? ensure_capacity(*manager_, request, required_params, preferred_eviction_order, protected_params,
                                               device_memory_error)
                             : AllocStatus::Failed;

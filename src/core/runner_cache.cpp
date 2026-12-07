@@ -270,8 +270,8 @@ namespace sd {
     }
 
     AllocStatus GraphCutTensorCache::capture(ggml_cgraph* graph,
-                                                   const ggml_graph_cut::Segment& segment,
-                                                   const char* log_desc) {
+                                             const ggml_graph_cut::Segment& segment,
+                                             const char* log_desc) {
         size_t copied_bytes = 0;
         size_t copied_count = 0;
         for (int index : segment.output_node_indices) {

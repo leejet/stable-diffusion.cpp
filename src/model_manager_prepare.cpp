@@ -229,7 +229,7 @@ sd::AllocStatus ModelManager::merge_in_batches(const std::vector<TensorState*>& 
             }
         } leases{*this, batch};
         bool capacity_failure = false;
-        leases.merged = merge(batch, capacity_failure, capacity_error);
+        leases.merged         = merge(batch, capacity_failure, capacity_error);
         if (leases.merged) {
             return sd::AllocStatus::Success;
         }

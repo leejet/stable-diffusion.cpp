@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/execution_engine.h"
+#include "core/ggml_extend.h"
 #include "core/tensor_ggml.hpp"
 #include "core/util.h"
 #include "device_residency_manager.h"
@@ -77,8 +78,7 @@ struct GGMLRunnerContext {
     ggml_backend_t backend                                           = nullptr;
     ggml_context* ggml_ctx                                           = nullptr;
     ggml_cgraph* graph                                               = nullptr;
-    bool flash_attn_enabled                                          = false;
-    bool sage_attn_enabled                                           = false;
+    SDAttentionType attn_type                                        = SDAttentionType::DEFAULT;
     bool requantize_to_i8                                            = false;
     float linear_scale                                               = 0.f;
     float conv_scale                                                 = 0.f;
@@ -96,6 +96,8 @@ struct GGMLRunnerContext {
     std::function<void(const std::string&, ggml_tensor*)> cache_tensor;
     std::function<void(ggml_tensor*, const void*)> set_backend_tensor_data;
     std::map<std::pair<ggml_tensor*, int>, ggml_tensor*> int8_convrot_cache;
+    // Attention mask -> its F16 copy and block classes for the quantized attention kernels.
+    std::map<std::pair<ggml_tensor*, int>, std::pair<ggml_tensor*, ggml_tensor*>> sage_mask_cache;
 
     void capture_tensor(const std::string& name, ggml_tensor* tensor) {
         if (debug_tensors == nullptr || tensor == nullptr) {
@@ -176,8 +178,7 @@ protected:
     std::vector<std::pair<ggml_tensor*, std::string>> debug_tensors;
     const std::string final_result_name = "ggml_runner_final_result_tensor";
 
-    bool flash_attn_enabled = false;
-    bool sage_attn_enabled  = false;
+    SDAttentionType attn_type = SDAttentionType::DEFAULT;
     // The caller retries capacity failures with less work, so they are not logged as errors.
     bool capacity_failure_recoverable = false;
     bool requantize_to_i8             = false;
@@ -336,15 +337,15 @@ public:
         capacity_failure_recoverable = recoverable;
     }
 
-    void set_flash_attention_enabled(bool enabled) {
-        flash_attn_enabled = enabled;
+    SDAttentionType attention_type() const {
+        return attn_type;
     }
 
-    void set_sage_attention_enabled(bool enabled) {
-        if (sage_attn_enabled != enabled) {
+    void set_attention_type(SDAttentionType type) {
+        if (attn_type != type) {
             free_cache_ctx_and_buffer();
             execution_session_.clear_plan_cache();
-            sage_attn_enabled = enabled;
+            attn_type = type;
         }
     }
 

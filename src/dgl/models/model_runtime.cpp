@@ -433,8 +433,27 @@ namespace sd::dgl::models {
         return {std::move(build_params), version, model_.model_weights->loader().get_tensor_storage_map(), backend_manager, model_.model_weights};
     }
 
-    bool ModelRuntime::flash_attention_for() {
-        return params.flash_attn_mode == OperatorMode::Auto ? supports_operation(BackendProbeOperation::FlashAttention) : params.flash_attn_mode == OperatorMode::On;
+    SDAttentionType ModelRuntime::attention_type_for() {
+        // Quantized attention exists only for diffusion attention; other components treat it as auto.
+        const bool diffusion = component == ModelComponent::Diffusion || component == ModelComponent::HighNoiseDiffusion ||
+                               component == ModelComponent::AnimateDiff;
+        switch (params.attn_type) {
+            case AttnType::Flash:
+                return SDAttentionType::FLASH;
+            case AttnType::Off:
+                return SDAttentionType::DEFAULT;
+            case AttnType::Sage:
+                if (diffusion)
+                    return SDAttentionType::SAGE;
+                break;
+            case AttnType::Int8:
+                if (diffusion)
+                    return SDAttentionType::INT8;
+                break;
+            case AttnType::Auto:
+                break;
+        }
+        return supports_operation(BackendProbeOperation::FlashAttention) ? SDAttentionType::FLASH : SDAttentionType::DEFAULT;
     }
 
     bool ModelRuntime::conv_direct_for(bool conv3d) {
@@ -459,7 +478,7 @@ namespace sd::dgl::models {
 
     void ModelRuntime::configure_runner(GGMLRunner& runner, bool conv_direct) {
         runner.set_scale_overrides(params.linear_scale, params.attn_scale, params.conv_scale);
-        runner.set_flash_attention_enabled(flash_attention_for());
+        runner.set_attention_type(attention_type_for());
         if (conv_direct) {
             runner.set_conv2d_direct_enabled(conv_direct_for(false));
             runner.set_conv3d_direct_enabled(conv_direct_for(true));

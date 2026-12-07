@@ -985,10 +985,10 @@ ggml_backend_t ModelManager::next_residency_backend(const TensorState& state, gg
 }
 
 sd::AllocStatus ModelManager::reserve_device_capacity(const DeviceMemoryRequest& request,
-                                          const std::vector<ggml_tensor*>& required_params,
-                                          const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-                                          const std::vector<ggml_tensor*>& protected_params,
-                                          std::string* device_memory_error) {
+                                                      const std::vector<ggml_tensor*>& required_params,
+                                                      const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                                                      const std::vector<ggml_tensor*>& protected_params,
+                                                      std::string* device_memory_error) {
     return capacity_provider().reserve(request, required_params, preferred_eviction_order, protected_params, device_memory_error);
 }
 
@@ -1074,7 +1074,7 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
                 // prepare_params() loads released weights of this request again after staging.
                 DeviceMemoryRequest request{compute_backend, 0, bytes};
                 request.reloadable_params = &protected_params;
-                const auto status = reserve_device_capacity(request, {}, {}, protected_params);
+                const auto status         = reserve_device_capacity(request, {}, {}, protected_params);
                 if (status != sd::AllocStatus::Success) {
                     capacity_failure = status == sd::AllocStatus::DeviceAllocFailed;
                     return false;
@@ -1605,7 +1605,7 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                 for (const auto& [device, limit] : devices) {
                     DeviceMemoryRequest request{device, 0, chunk_size, 0, limit, reused_bytes};
                     request.recoverable = capacity_failure != nullptr;
-                    const auto status = device ? reserve_device_capacity(request, {}, {}, protected_params) : sd::AllocStatus::Success;
+                    const auto status   = device ? reserve_device_capacity(request, {}, {}, protected_params) : sd::AllocStatus::Success;
                     if (status != sd::AllocStatus::Success) {
                         if (capacity_failure && status == sd::AllocStatus::DeviceAllocFailed) {
                             *capacity_failure = true;
@@ -2276,8 +2276,8 @@ sd::AllocStatus ModelManager::reserve_compute_backend_capacity(
                 DeviceMemoryRequest peer{backend, request.owner_id,
                                          pending > SIZE_MAX - missing ? SIZE_MAX : pending + missing,
                                          request.runtime_resident_bytes, limit};
-                peer.quiet       = request.quiet;
-                peer.recoverable = request.recoverable;
+                peer.quiet        = request.quiet;
+                peer.recoverable  = request.recoverable;
                 const auto status = reserve_device_capacity(peer, {}, preferred_eviction_order, protected_weights, device_memory_error);
                 if (status != sd::AllocStatus::Success) {
                     return status;
