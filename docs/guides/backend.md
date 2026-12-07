@@ -346,6 +346,9 @@ WMMA architectures (`gfx11xx`/`gfx12xx`). The CDNA shortcut requires
 support for the FA probe graph. Vulkan devices whose description identifies
 NVIDIA RTX hardware (GeForce RTX, TITAN RTX, Quadro RTX and professional RTX)
 also skip timing. This is a device-name heuristic and needs no CUDA runtime.
+Metal devices skip timing as well: only Apple GPUs support the FA probe graph
+there, and on them the two timed graphs are too small to separate the paths
+reliably, while at image sizes flash attention is faster and uses less memory.
 Unsupported graphs are disabled; other configurations, including older or
 unknown HIP architectures and other Vulkan devices, are benchmarked.
 
