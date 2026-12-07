@@ -302,8 +302,12 @@ implemented only for the diffusion model, including the high-noise model: as a
 default they apply to the diffusion model and other modules use `auto`, and an
 explicit assignment to another module is rejected. Layers that `sage` or `int8`
 cannot handle use flash attention; both kernels need CUDA devices on which `auto`
-selects flash attention anyway. If the selected quantized attention is
-unavailable on the device or build, context creation fails.
+selects flash attention anyway. The local window attention of the RelayVSR
+diffusion model keeps its dedicated CUDA window kernel under `sage` and `int8`,
+because it is faster than quantized attention over gathered, masked tiles. Context creation does not load models, so it
+succeeds even if the selected quantized attention is unavailable on the device
+or build; loading the diffusion model, normally in the first generation call,
+then fails.
 
 Repeated `--attn-type` options and the aliases below are merged in command-line
 order: each one is appended to the previous assignments, so later defaults and
@@ -326,7 +330,7 @@ wins for the diffusion model when both set it. For example,
 attention for unsupported layers, while
 `--sage-attn --flash-attn off,diffusion=off` disables both.
 
-Selection happens while creating the model context, before inference, and is
+Selection happens when a module is loaded, before its first inference, and is
 cached once per compute backend in that context. Parameter-storage backends are
 not benchmarked. Only modules that resolve to `auto`, `sage`, or `int8` need
 backend probing. An explicit `flash` or `off` for one module does not change

@@ -188,6 +188,10 @@ struct SDSageMaskClassParams {
 // masked entries for the INT8 attention kernel.
 ggml_ext_op_t sd_ggml_sage_mask_class_op();
 
+// Query rows per classified block that the INT8 attention kernel expects for a mask with
+// mask_rows rows: its CTA query count, or 1 for a key-only mask.
+int32_t sd_ggml_sage_mask_block_rows(int64_t head_dim, int64_t mask_rows);
+
 bool sd_ggml_sage_mask_class_describe(const ggml_tensor* node, SDSageMaskClassParams* params);
 
 struct SDSolAttentionParams {

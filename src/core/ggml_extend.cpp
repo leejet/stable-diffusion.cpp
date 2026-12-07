@@ -671,7 +671,7 @@ static ggml_tensor* ggml_ext_quantized_attention(GGMLRunnerContext* runner_ctx,
     ggml_tensor* mask_in = nullptr;
     ggml_tensor* classes = nullptr;
     if (mask != nullptr) {
-        const int32_t block_rows = mask->ne[1] == 1 ? 1 : (d_head > 128 ? 64 : 128);
+        const int32_t block_rows = sd_ggml_sage_mask_block_rows(d_head, mask->ne[1]);
         const auto key           = std::make_pair(mask, int(block_rows));
         auto cached              = runner_ctx->sage_mask_cache.find(key);
         if (cached != runner_ctx->sage_mask_cache.end()) {

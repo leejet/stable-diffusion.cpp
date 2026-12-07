@@ -845,7 +845,8 @@ namespace sageattention {
     // product to FP32. The base-2 logits are RS * scale with scale > 0, so row maxima are taken
     // on RS directly. RO is only rescaled when a row maximum changes. cap bounds the row's sum
     // of u8 probabilities, so |RO| <= 127 * cap; when another tile could exceed 2^24, the
-    // maximum is raised by one to halve the scale.
+    // maximum is raised to at least halve the scale: by one, or past 2^24 by one FP32 ulp, a
+    // power of two whose scale 2^-ulp is built from exponent bits.
     template <uint32_t num_tiles_q, uint32_t num_tiles_k, uint32_t num_tiles_v>
     __device__ __forceinline__ void update_mdo_int8(float RS[][num_tiles_k][8], int32_t RO[][num_tiles_v][8], float m[][2], float d[][2], float cap[][2], float scale) {
         constexpr float tile_cap  = 255.0f * num_tiles_k * 16;
@@ -861,15 +862,18 @@ namespace sageattention {
                     m_temp = max(m_temp, max(max(RS[fq][fk][k * 2 + 0], RS[fq][fk][k * 2 + 1]),
                                              max(RS[fq][fk][k * 2 + 4], RS[fq][fk][k * 2 + 5])));
                 }
-                m_temp *= scale;
+                // Rounded up, so every exponent below is <= 0 and no probability exceeds 1;
+                // 255 * p must not round to 256, which would wrap to 0 in RS_32_to_u8.
+                m_temp = __fmul_ru(m_temp, scale);
                 m_temp = max(m_temp, __shfl_xor_sync(0xffffffff, m_temp, 0x1));
                 m_temp = max(m_temp, __shfl_xor_sync(0xffffffff, m_temp, 0x2));
 
                 float m_new   = max(m_prev, m_temp);
                 float o_scale = math::ptx_exp2(m_prev - m_new);
                 if (fmaf(cap[fq][k], o_scale, tile_cap) > cap_limit) {
-                    m_new += 1.0f;
-                    o_scale *= 0.5f;
+                    const float raised = __fadd_ru(m_new, 1.0f);
+                    o_scale *= __int_as_float((127 - int(fminf(raised - m_new, 126.0f))) << 23);
+                    m_new = raised;
                 }
                 if (m_new != m_prev) {
                     d[fq][k] *= o_scale;
@@ -955,7 +959,7 @@ namespace sageattention {
 
     // Reads two neighboring additive mask values as FP32; columns at or past len read -inf.
     __device__ __forceinline__ float2 load_additive_mask2(const half* row, uint32_t col, uint32_t len) {
-        if ((len & 1) == 0 && col + 1 < len) {
+        if ((len & 1) == 0 && col + 1 < len && (reinterpret_cast<uintptr_t>(row) & 3) == 0) {
             return __half22float2(*reinterpret_cast<const half2*>(row + col));
         }
         float2 value;

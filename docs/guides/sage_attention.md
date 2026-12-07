@@ -39,7 +39,7 @@ cmake --build build --config Release
 No separate SageAttention build option is needed. Upstream GGML builds do not
 support it. A system GGML must include the matching patched API and CUDA
 backend. Requesting `sage` or `int8` with an unavailable build or diffusion
-device reports an error. Building with CUDA 12.4 selects SageAttention2 on an RTX 4090;
+device reports an error when the diffusion model loads. Building with CUDA 12.4 selects SageAttention2 on an RTX 4090;
 rebuild with CUDA 12.8 or newer to use SageAttention2++.
 
 ## Use
@@ -73,8 +73,8 @@ time, so short sequences may not benefit.
 
 Library callers set `attn_type` with
 `sd_opt_set_string(ctx_opt, "attn_type", "sage")` (or `"int8"`) before
-`sd_ctx_create()`. Context creation fails if the requested feature is
-unavailable. Create options with `sd_ctx_opt_create()`. The former
+`sd_ctx_create()`. Context creation loads no models, so an unavailable feature
+is reported by the generation call that loads the diffusion model. Create options with `sd_ctx_opt_create()`. The former
 `sd_opt_set_bool(ctx_opt, "sage_attn", true)` still works when `attn_type` is
 unset.
 

@@ -166,6 +166,7 @@ namespace VSR {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, int heads) const {
             auto c = ctx->ggml_ctx;
 #ifndef SD_USE_UPSTREAM_GGML
+            // Sage and INT8 also take the window kernel: it beats them on gathered, masked tiles.
             if (ctx->attn_type != SDAttentionType::DEFAULT && windows.size() <= 4) {
                 SDWindowAttentionParams params = {};
                 params.width                   = width;

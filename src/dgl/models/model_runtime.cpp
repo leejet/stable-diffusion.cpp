@@ -434,22 +434,20 @@ namespace sd::dgl::models {
     }
 
     SDAttentionType ModelRuntime::attention_type_for() {
-        // Quantized attention exists only for diffusion attention; other components treat it as auto.
         const bool diffusion = component == ModelComponent::Diffusion || component == ModelComponent::HighNoiseDiffusion ||
                                component == ModelComponent::AnimateDiff;
-        switch (params.attn_type) {
+        auto type            = params.attn_type;
+        if (!diffusion && (type == AttnType::Sage || type == AttnType::Int8))
+            type = params.fallback_attn_type;
+        switch (type) {
             case AttnType::Flash:
                 return SDAttentionType::FLASH;
             case AttnType::Off:
                 return SDAttentionType::DEFAULT;
             case AttnType::Sage:
-                if (diffusion)
-                    return SDAttentionType::SAGE;
-                break;
+                return SDAttentionType::SAGE;
             case AttnType::Int8:
-                if (diffusion)
-                    return SDAttentionType::INT8;
-                break;
+                return SDAttentionType::INT8;
             case AttnType::Auto:
                 break;
         }

@@ -555,11 +555,14 @@ Component loaders accept `backend`, `params_backend`,
 `wtype`, `tensor_type_rules`, `split_mode`, `attn_type` and `conv_direct_mode`.
 Pass one setting per loader parameter. `attn_type` accepts `"auto"`, `"flash"`,
 `"sage"`, `"int8"` (alias `"i8"`) or `"off"`; `"sage"` and `"int8"` select CUDA
-quantized attention in DiT models, and other loaders treat them as `"auto"`. See
-[SageAttention](guides/sage_attention.md). `conv_direct_mode` accepts `"auto"`,
-`"on"` or `"off"`. The former `flash_attn_mode` (`"auto"`, `"on"`, `"off"`) and
-`sage_attn` parameters remain as aliases; they are used when `attn_type` is
-`"auto"`, and a conflicting non-auto `attn_type` is an error.
+quantized attention in DiT and AnimateDiff models, and other loaders treat them as
+`"auto"`. See [SageAttention](guides/sage_attention.md). `conv_direct_mode` accepts
+`"auto"`, `"on"` or `"off"`. The former `flash_attn_mode` (`"auto"`, `"on"`, `"off"`)
+and `sage_attn` parameters remain as aliases; they are used when `attn_type` is
+`"auto"`, and each one that conflicts with a non-auto `attn_type` is an error;
+`flash_attn_mode = "on"` agrees with `"sage"` and `"int8"`. Alongside
+`sage_attn` or a quantized `attn_type`, `flash_attn_mode` selects attention for
+loaders without quantized attention.
 These options apply only to the model returned by that loader. For example:
 
 ```dgl

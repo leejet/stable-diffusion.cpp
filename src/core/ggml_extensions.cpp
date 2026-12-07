@@ -595,8 +595,8 @@ static bool sage_attn_infer(ggml_tensor* const* inputs, int count, const void* a
         if (!classes || classes->type != GGML_TYPE_I8 || !ggml_is_contiguous(classes))
             return false;
         int64_t ne[4];
-        sage_mask_class_shape(mask, 1, ne);
-        if (classes->ne[0] != ne[0] || classes->ne[2] != ne[2] || classes->ne[3] != 1 || (mask->ne[1] == 1 && classes->ne[1] != 1))
+        sage_mask_class_shape(mask, sd_ggml_sage_mask_block_rows(q->ne[0], mask->ne[1]), ne);
+        if (classes->ne[0] != ne[0] || classes->ne[1] != ne[1] || classes->ne[2] != ne[2] || classes->ne[3] != 1)
             return false;
     }
     *out = {GGML_TYPE_F32, {q->ne[0], q->ne[2], q->ne[1], q->ne[3]}};
@@ -638,6 +638,11 @@ static bool sage_mask_class_infer(ggml_tensor* const* inputs, int count, const v
     sage_mask_class_shape(inputs[0], params.block_rows, ne);
     *out = {GGML_TYPE_I8, {ne[0], ne[1], ne[2], ne[3]}};
     return true;
+}
+
+int32_t sd_ggml_sage_mask_block_rows(int64_t head_dim, int64_t mask_rows) {
+    return mask_rows == 1 ? 1 : head_dim > 128 ? 64
+                                               : 128;
 }
 
 ggml_ext_op_t sd_ggml_sage_mask_class_op() {
