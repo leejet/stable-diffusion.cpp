@@ -246,7 +246,7 @@ namespace sd::api {
         auto schedule_options  = nlohmann::json::object();
         if (std::isfinite(image.sample_params.flow_shift))
             schedule_options["flow_shift"] = image.sample_params.flow_shift;
-        if (image.sample_params.extra_sample_args && *image.sample_params.extra_sample_args)
+        if (!fastwan && image.sample_params.extra_sample_args && *image.sample_params.extra_sample_args)
             schedule_options["extra_args"] = image.sample_params.extra_sample_args;
         if (!fastwan && image.sample_params.custom_sigmas_count) {
             values["custom_sigmas"] = std::vector<float>(image.sample_params.custom_sigmas, image.sample_params.custom_sigmas + image.sample_params.custom_sigmas_count);

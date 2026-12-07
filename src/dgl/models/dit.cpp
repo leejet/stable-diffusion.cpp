@@ -254,9 +254,14 @@ namespace sd::dgl::models {
             int64_t frame_count = init_latent.shape()[2];
             auto new_timesteps  = std::vector<float>(static_cast<size_t>(frame_count), timesteps[0]);
 
-            if (!denoise_mask.empty() && denoise_mask.dim() >= 4 && denoise_mask.shape()[2] == frame_count) {
+            if (!denoise_mask.empty()) {
+                if (tensor_broadcast_shape(denoise_mask.shape(), init_latent.shape()) != init_latent.shape())
+                    throw Error(SD_STATUS_INVALID_ARGUMENT, "denoise mask shape differs from the Wan latent");
+                std::vector<int64_t> coord(static_cast<size_t>(denoise_mask.dim()), 0);
                 for (int64_t frame = 0; frame < frame_count; ++frame) {
-                    float value = denoise_mask.dim() == 5 ? denoise_mask.index(0, 0, frame, 0, 0) : denoise_mask.index(0, 0, frame, 0);
+                    if (denoise_mask.dim() > 2 && denoise_mask.shape()[2] != 1)
+                        coord[2] = frame;
+                    float value = denoise_mask.index(coord);
                     if (value == 0.f) {
                         new_timesteps[static_cast<size_t>(frame)] = 0.f;
                     }

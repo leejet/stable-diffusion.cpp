@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "core/util.h"
+#include "dgl/diagnostic.h"
 #include "model/diffusion/minimax_h3.hpp"
 #include "model_definition.h"
 #include "runtime/denoiser.hpp"
@@ -41,6 +42,8 @@ namespace sd::dgl::models {
         const auto* definition = find_model_definition(version);
         if (!definition)
             throw std::runtime_error("unknown diffusion model family");
+        if (sd_version_is_fastwan(version_) && prediction_ != FLOW_PRED)
+            throw Error(SD_STATUS_INVALID_ARGUMENT, "FastWan requires flow prediction");
         const auto& policy      = definition->sampling;
         default_flow_shift_     = policy.flow_shift_from_weights ? policy.flow_shift_from_weights(tensors) : policy.default_flow_shift;
         const auto set_denoiser = [&](auto instance) {
