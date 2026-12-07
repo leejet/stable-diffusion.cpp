@@ -193,7 +193,7 @@ public:
         return prepare_params_status(tensors, prefetch_owner) == sd::AllocStatus::Success;
     }
     virtual sd::AllocStatus prepare_params_status(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) = 0;
-    virtual void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors)               = 0;
+    virtual void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors)                                 = 0;
     // Drops compute copies of weights whose params location is not the compute device.
     virtual void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors) = 0;
     virtual WeightResidencyInfo inspect_compute_backend_params(

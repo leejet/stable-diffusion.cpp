@@ -230,10 +230,10 @@ private:
     bool demote_params_storage_block(ParamsStorageBlock* block, const std::vector<TensorState*>& protected_states);
     bool copy_params_storage_block(ParamsStorageBlock& block, ggml_backend_t target, const std::vector<TensorState*>& protected_states);
     sd::AllocStatus reserve_device_capacity(const DeviceMemoryRequest& request,
-                                const std::vector<ggml_tensor*>& required_params,
-                                const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-                                const std::vector<ggml_tensor*>& protected_params,
-                                std::string* device_memory_error = nullptr);
+                                            const std::vector<ggml_tensor*>& required_params,
+                                            const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
+                                            const std::vector<ggml_tensor*>& protected_params,
+                                            std::string* device_memory_error = nullptr);
     // Steps of prepare_params().
     bool ready_for_compute(const TensorState& state) const;
     // Loads and stages the weights so the compute device can read them.
@@ -593,10 +593,10 @@ public:
         return manager_->ensure_host_memory(pending, protected_params, pending_device_commit, require_available);
     }
     sd::AllocStatus reserve_compute_backend_capacity(const DeviceMemoryRequest& request,
-                                         const std::vector<ggml_tensor*>& required,
-                                         const std::vector<std::vector<ggml_tensor*>>& preferred,
-                                         const std::vector<ggml_tensor*>& protected_params,
-                                         std::string* device_memory_error) override {
+                                                     const std::vector<ggml_tensor*>& required,
+                                                     const std::vector<std::vector<ggml_tensor*>>& preferred,
+                                                     const std::vector<ggml_tensor*>& protected_params,
+                                                     std::string* device_memory_error) override {
         return manager_->reserve_compute_backend_capacity(request, required, preferred, protected_params, device_memory_error);
     }
     DeviceMemoryCapacity inspect_compute_backend_capacity(const DeviceMemoryRequest& request,

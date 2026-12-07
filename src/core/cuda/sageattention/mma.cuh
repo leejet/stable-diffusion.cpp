@@ -39,6 +39,7 @@ namespace sageattention {
 #if (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 750))
 #define MMA_F16F16F32_M16N8K8_ENABLED
 #define MMA_F16F16F16_M16N8K8_ENABLED
+#define MMA_X8S8S32_M8N8K16_ENABLED
 #define LDMATRIX_M8N8X2_ENABLED
 #define LDMATRIX_M8N8X4_ENABLED
 #endif
@@ -395,6 +396,70 @@ namespace sageattention {
 #else
             RUNTIME_ASSERT("Unsupported CUDA architecture for mma instruction");
 #endif
+        }
+
+        /*!
+         * \brief m16n8k32 8-bit integer MMA with a signed B operand. A is u8 when
+         *   a_unsigned is set and s8 otherwise. SM75 lacks the k32 shape, so the
+         *   product is split into four m8n8k16 instructions whose A, B and C register
+         *   fragments coincide with the m16n8k32 layout.
+         */
+        template <bool a_unsigned, MMAMode mma_mode = MMAMode::kInplaceUpdate>
+        __device__ __forceinline__ void mma_sync_m16n8k32_row_col_x8s8s32(int32_t* C, const uint32_t* A, uint32_t B0, uint32_t B1) {
+            const int32_t c0 = mma_mode == MMAMode::kInit ? 0 : C[0];
+            const int32_t c1 = mma_mode == MMAMode::kInit ? 0 : C[1];
+            const int32_t c2 = mma_mode == MMAMode::kInit ? 0 : C[2];
+            const int32_t c3 = mma_mode == MMAMode::kInit ? 0 : C[3];
+#if defined(MMA_S8S8S32_M16N8K32_ENABLED)
+            if constexpr (a_unsigned) {
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+                    "{%0,  %1,  %2,  %3},"
+                    "{%4,  %5,  %6,  %7},"
+                    "{%8,  %9},"
+                    "{%10, %11, %12, %13};\n"
+                    : "=r"(C[0]), "=r"(C[1]), "=r"(C[2]), "=r"(C[3])
+                    : "r"(A[0]), "r"(A[1]), "r"(A[2]), "r"(A[3]), "r"(B0), "r"(B1), "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+            } else {
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,  %1,  %2,  %3},"
+                    "{%4,  %5,  %6,  %7},"
+                    "{%8,  %9},"
+                    "{%10, %11, %12, %13};\n"
+                    : "=r"(C[0]), "=r"(C[1]), "=r"(C[2]), "=r"(C[3])
+                    : "r"(A[0]), "r"(A[1]), "r"(A[2]), "r"(A[3]), "r"(B0), "r"(B1), "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+            }
+#elif defined(MMA_X8S8S32_M8N8K16_ENABLED)
+            int32_t t0, t1, t2, t3;
+            if constexpr (a_unsigned) {
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%2}, {%3}, {%4, %5};\n"
+                             : "=r"(t0), "=r"(t1) : "r"(A[0]), "r"(B0), "r"(c0), "r"(c1));
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%2}, {%3}, {%4, %5};\n"
+                             : "=r"(C[0]), "=r"(C[1]) : "r"(A[2]), "r"(B1), "r"(t0), "r"(t1));
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%2}, {%3}, {%4, %5};\n"
+                             : "=r"(t2), "=r"(t3) : "r"(A[1]), "r"(B0), "r"(c2), "r"(c3));
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%2}, {%3}, {%4, %5};\n"
+                             : "=r"(C[2]), "=r"(C[3]) : "r"(A[3]), "r"(B1), "r"(t2), "r"(t3));
+            } else {
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%4, %5};\n"
+                             : "=r"(t0), "=r"(t1) : "r"(A[0]), "r"(B0), "r"(c0), "r"(c1));
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%4, %5};\n"
+                             : "=r"(C[0]), "=r"(C[1]) : "r"(A[2]), "r"(B1), "r"(t0), "r"(t1));
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%4, %5};\n"
+                             : "=r"(t2), "=r"(t3) : "r"(A[1]), "r"(B0), "r"(c2), "r"(c3));
+                asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%4, %5};\n"
+                             : "=r"(C[2]), "=r"(C[3]) : "r"(A[3]), "r"(B1), "r"(t2), "r"(t3));
+            }
+#else
+            RUNTIME_ASSERT("Unsupported CUDA architecture for mma instruction");
+#endif
+        }
+
+        template <bool a_unsigned, MMAMode mma_mode = MMAMode::kInplaceUpdate>
+        __device__ __forceinline__ void mma_sync_m16n16k32_row_col_x8s8s32(int32_t* C, const uint32_t* A, const uint32_t* B) {
+            mma_sync_m16n8k32_row_col_x8s8s32<a_unsigned, mma_mode>(C, A, B[0], B[1]);
+            mma_sync_m16n8k32_row_col_x8s8s32<a_unsigned, mma_mode>(C + 4, A, B[2], B[3]);
         }
 
         /*!

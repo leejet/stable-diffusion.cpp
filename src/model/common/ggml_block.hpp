@@ -177,8 +177,8 @@ public:
         if (weight_scale != nullptr && weight_scale->ne[0] == out_features) {
             weight_scale = select_rows(weight_scale, 0);
         }
-        w                         = ggml_ext_prepare_linear_weight(ctx, w, x, force_prec_f32);
-        ggml_tensor* b            = nullptr;
+        w              = ggml_ext_prepare_linear_weight(ctx, w, x, force_prec_f32);
+        ggml_tensor* b = nullptr;
         if (bias) {
             b = select_rows(params["bias"], 0);
         }

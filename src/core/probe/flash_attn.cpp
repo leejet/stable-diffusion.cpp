@@ -46,7 +46,8 @@ static void build_flash_attention_probe(BackendProbeGraph& graph, ggml_backend_t
     runner_ctx.ggml_ctx = graph.ctx;
     runner_ctx.backend  = backend;
     bool used_flash     = false;
-    auto output         = ggml_ext_attention_ext(&runner_ctx, q, k, v, heads, nullptr, false, flash, 1.f, &used_flash);
+    auto output         = ggml_ext_attention_ext(&runner_ctx, q, k, v, heads, nullptr, false,
+                                                 flash ? SDAttentionType::FLASH : SDAttentionType::DEFAULT, 1.f, &used_flash);
     graph.output        = flash && !used_flash ? nullptr : output;
 }
 

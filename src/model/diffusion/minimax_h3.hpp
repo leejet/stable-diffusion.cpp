@@ -499,7 +499,7 @@ namespace MiniMaxH3 {
                                               static_cast<int>(qkv[0]->ne[1]),
                                               nullptr,
                                               true,
-                                              ctx->flash_attn_enabled,
+                                              ctx->attn_type,
                                               1.f / 128.f);
             return out;
         }
@@ -1614,7 +1614,7 @@ namespace MiniMaxH3 {
                 return restore_trailing_singleton_dims(GGMLRunner::compute([&] { return get_graph(0); }, n_threads, false),
                                                        params.x->dim());
             };
-            if (!can_segment_graph() || !flash_attn_enabled || sage_attn_enabled) {
+            if (!can_segment_graph() || attn_type != SDAttentionType::FLASH) {
                 return whole_graph();
             }
 

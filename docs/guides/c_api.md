@@ -433,6 +433,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | Key | Setter type | Operation |
 | --- | --- | --- |
 | `attn_scale` | `float` | context |
+| `attn_type` | `string` | context |
 | `audio_encoder_path` | `string` | context |
 | `audio_vae_path` | `string` | context |
 | `auto_fit` | `bool` | context |

@@ -809,6 +809,201 @@ namespace sageattention {
         //   }
     }
 
+    // INT8 QK^T through the SM75-compatible MMA wrapper; offsets are restored on return.
+    template <uint32_t num_tiles_q, uint32_t num_tiles_k, uint32_t num_tiles_qk_inner, SwizzleMode swizzle_mode, uint32_t stride>
+    __device__ __forceinline__ void compute_int8_qk_x8(const smem_t<swizzle_mode, stride>& smem_Q, const smem_t<swizzle_mode, stride>& smem_K, int32_t RS[][num_tiles_k][8], uint32_t& offset_Q, uint32_t& offset_K) {
+        uint32_t RQ[num_tiles_q][4];
+        uint32_t RK[4];
+#pragma unroll
+        for (uint32_t iter = 0; iter < num_tiles_qk_inner; iter++) {
+#pragma unroll
+            for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
+                smem_Q.ldmatrix_m8n8x4(offset_Q, RQ[fq]);
+                offset_Q = smem_Q.advance_offset_by_row<16>(offset_Q);
+            }
+            offset_Q = smem_Q.advance_offset_by_column<2>(offset_Q - (num_tiles_q * 16 * stride), iter);
+#pragma unroll
+            for (uint32_t fk = 0; fk < num_tiles_k; fk++) {
+                smem_K.ldmatrix_m8n8x4(offset_K, RK);
+                offset_K = smem_K.advance_offset_by_row<16>(offset_K);
+#pragma unroll
+                for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
+                    if (iter == 0) {
+                        mma::mma_sync_m16n16k32_row_col_x8s8s32<false, mma::MMAMode::kInit>(RS[fq][fk], RQ[fq], RK);
+                    } else {
+                        mma::mma_sync_m16n16k32_row_col_x8s8s32<false, mma::MMAMode::kInplaceUpdate>(RS[fq][fk], RQ[fq], RK);
+                    }
+                }
+            }
+            offset_K = smem_K.advance_offset_by_column<2>(offset_K - (num_tiles_k * 16 * stride), iter);
+        }
+        offset_Q -= (2 * num_tiles_qk_inner);
+        offset_K -= (2 * num_tiles_qk_inner);
+    }
+
+    // Online softmax for INT32 output accumulators, which avoids converting every tile's P x V
+    // product to FP32. The base-2 logits are RS * scale with scale > 0, so row maxima are taken
+    // on RS directly. RO is only rescaled when a row maximum changes. cap bounds the row's sum
+    // of u8 probabilities, so |RO| <= 127 * cap; when another tile could exceed 2^24, the
+    // maximum is raised to at least halve the scale: by one, or past 2^24 by one FP32 ulp, a
+    // power of two whose scale 2^-ulp is built from exponent bits.
+    template <uint32_t num_tiles_q, uint32_t num_tiles_k, uint32_t num_tiles_v>
+    __device__ __forceinline__ void update_mdo_int8(float RS[][num_tiles_k][8], int32_t RO[][num_tiles_v][8], float m[][2], float d[][2], float cap[][2], float scale) {
+        constexpr float tile_cap  = 255.0f * num_tiles_k * 16;
+        constexpr float cap_limit = 16777216.0f;
+#pragma unroll
+        for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
+#pragma unroll
+            for (uint32_t k = 0; k < 2; k++) {
+                const float m_prev = m[fq][k];
+                float m_temp       = -INFINITY;
+#pragma unroll
+                for (uint32_t fk = 0; fk < num_tiles_k; fk++) {
+                    m_temp = max(m_temp, max(max(RS[fq][fk][k * 2 + 0], RS[fq][fk][k * 2 + 1]),
+                                             max(RS[fq][fk][k * 2 + 4], RS[fq][fk][k * 2 + 5])));
+                }
+                // Rounded up, so every exponent below is <= 0 and no probability exceeds 1;
+                // 255 * p must not round to 256, which would wrap to 0 in RS_32_to_u8.
+                m_temp = __fmul_ru(m_temp, scale);
+                m_temp = max(m_temp, __shfl_xor_sync(0xffffffff, m_temp, 0x1));
+                m_temp = max(m_temp, __shfl_xor_sync(0xffffffff, m_temp, 0x2));
+
+                float m_new   = max(m_prev, m_temp);
+                float o_scale = math::ptx_exp2(m_prev - m_new);
+                if (fmaf(cap[fq][k], o_scale, tile_cap) > cap_limit) {
+                    const float raised = __fadd_ru(m_new, 1.0f);
+                    o_scale *= __int_as_float((127 - int(fminf(raised - m_new, 126.0f))) << 23);
+                    m_new = raised;
+                }
+                if (m_new != m_prev) {
+                    d[fq][k] *= o_scale;
+                    cap[fq][k] *= o_scale;
+                    // New row maxima are common in early tiles, so RO is rescaled with a rounded
+                    // Q31 multiply instead of quarter-rate INT32/FP32 conversions.
+                    const int32_t factor = __float2int_rn(fminf(o_scale, 0.99999994f) * 2147483648.0f);
+#pragma unroll
+                    for (uint32_t fv = 0; fv < num_tiles_v; fv++) {
+#pragma unroll
+                        for (uint32_t h = 0; h < 4; h++) {
+                            const uint32_t i = k * 2 + (h / 2) * 4 + h % 2;
+                            RO[fq][fv][i]    = int32_t((int64_t(RO[fq][fv][i]) * factor + (int64_t(1) << 30)) >> 31);
+                        }
+                    }
+                }
+                cap[fq][k] += tile_cap;
+                m[fq][k] = m_new;
+
+                const float negative_m = -m_new;
+#pragma unroll
+                for (uint32_t fk = 0; fk < num_tiles_k; fk++) {
+#pragma unroll
+                    for (uint32_t h = 0; h < 4; h++) {
+                        const uint32_t i = k * 2 + (h / 2) * 4 + h % 2;
+                        RS[fq][fk][i]    = math::ptx_exp2(fmaf(RS[fq][fk][i], scale, negative_m));
+                    }
+                }
+            }
+        }
+    }
+
+    // Quantizes probabilities in [0, 1] to u8 with a fixed scale of 255 and packs them
+    // into the m16n8k32 A fragment. The returned row sums use the same quantized values,
+    // so the denominator and the u8 x s8 product share the 255 factor.
+    template <uint32_t num_tiles_q, uint32_t num_tiles_k>
+    __device__ __forceinline__ void RS_32_to_u8(float RS[][num_tiles_k][8], uint32_t RS_8[][num_tiles_k / 2][4], float d[][2]) {
+        // F2I runs at a quarter of the FP32 rate on SM8x; the low byte of x * 255 + 1.5 * 2^23
+        // is round(x * 255) instead.
+        constexpr float magic = 12582912.0f;
+        auto pack             = [](const float* s, uint32_t a, uint32_t b, uint32_t c, uint32_t e, uint32_t& sum) {
+            const uint32_t x0     = __float_as_uint(fmaf(s[a], 255.0f, magic));
+            const uint32_t x1     = __float_as_uint(fmaf(s[b], 255.0f, magic));
+            const uint32_t x2     = __float_as_uint(fmaf(s[c], 255.0f, magic));
+            const uint32_t x3     = __float_as_uint(fmaf(s[e], 255.0f, magic));
+            const uint32_t packed = __byte_perm(__byte_perm(x0, x1, 0x0040), __byte_perm(x2, x3, 0x0040), 0x5410);
+            sum                   = __dp4a(packed, 0x01010101u, sum);
+            return packed;
+        };
+#pragma unroll
+        for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
+            uint32_t sum0 = 0, sum1 = 0;
+#pragma unroll
+            for (uint32_t fk = 0; fk < num_tiles_k / 2; fk++) {
+                RS_8[fq][fk][0] = pack(RS[fq][fk * 2 + 0], 0, 1, 4, 5, sum0);
+                RS_8[fq][fk][1] = pack(RS[fq][fk * 2 + 0], 2, 3, 6, 7, sum1);
+                RS_8[fq][fk][2] = pack(RS[fq][fk * 2 + 1], 0, 1, 4, 5, sum0);
+                RS_8[fq][fk][3] = pack(RS[fq][fk * 2 + 1], 2, 3, 6, 7, sum1);
+            }
+            d[fq][0] += float(sum0);
+            d[fq][1] += float(sum1);
+        }
+    }
+
+    // u8 P x s8 V over one CTA_K tile, accumulated into the INT32 output.
+    template <uint32_t num_tiles_q, uint32_t num_tiles_k, uint32_t num_tiles_v, SwizzleMode swizzle_mode, uint32_t stride>
+    __device__ __forceinline__ void compute_u8_sv(const smem_t<swizzle_mode, stride>& smem_V, uint32_t RS_8[][num_tiles_k / 2][4], int32_t RO[][num_tiles_v][8], uint32_t stage_offset) {
+        const uint32_t smem_V_row_base = get_lane_id() % 8 + (get_lane_id() / 16) * 8;
+        const uint32_t smem_V_col_base = (get_lane_id() / 8) % 2;
+#pragma unroll
+        for (uint32_t fv = 0; fv < num_tiles_v; fv++) {
+#pragma unroll
+            for (uint32_t fk = 0; fk < num_tiles_k / 2; fk++) {
+                uint32_t RV[4];
+                smem_V.ldmatrix_m8n8x4(stage_offset + smem_V.get_permuted_offset(smem_V_row_base + fv * 16, smem_V_col_base + fk * 2), RV);
+#pragma unroll
+                for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
+                    mma::mma_sync_m16n16k32_row_col_x8s8s32<true, mma::MMAMode::kInplaceUpdate>(RO[fq][fv], RS_8[fq][fk], RV);
+                }
+            }
+        }
+    }
+
+    // Reads two neighboring additive mask values as FP32; columns at or past len read -inf.
+    __device__ __forceinline__ float2 load_additive_mask2(const half* row, uint32_t col, uint32_t len) {
+        if ((len & 1) == 0 && col + 1 < len && (reinterpret_cast<uintptr_t>(row) & 3) == 0) {
+            return __half22float2(*reinterpret_cast<const half2*>(row + col));
+        }
+        float2 value;
+        value.x = col < len ? __half2float(row[col]) : -INFINITY;
+        value.y = col + 1 < len ? __half2float(row[col + 1]) : -INFINITY;
+        return value;
+    }
+
+    // Adds an additive mask in the base-2 logit domain. Thread fragment coordinates follow the
+    // m16n8 C layout: rows lane / 4 and lane / 4 + 8, columns 2 * (lane % 4) and the next one.
+    // KEY_ONLY masks share one row for every query.
+    template <uint32_t num_tiles_q, uint32_t num_tiles_k, bool KEY_ONLY>
+    __device__ __forceinline__ void apply_additive_mask(float RS[][num_tiles_k][8], const half* mask, uint32_t row_base, uint32_t rows, uint32_t col_base, uint32_t len) {
+#pragma unroll
+        for (uint32_t fk = 0; fk < num_tiles_k; fk++) {
+#pragma unroll
+            for (uint32_t j = 0; j < 2; j++) {
+                const uint32_t col = col_base + fk * 16 + j * 8;
+                if constexpr (KEY_ONLY) {
+                    const float2 value = load_additive_mask2(mask, col, len);
+#pragma unroll
+                    for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
+#pragma unroll
+                        for (uint32_t h = 0; h < 2; h++) {
+                            RS[fq][fk][j * 4 + h * 2 + 0] += value.x * math::log2e;
+                            RS[fq][fk][j * 4 + h * 2 + 1] += value.y * math::log2e;
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
+#pragma unroll
+                        for (uint32_t h = 0; h < 2; h++) {
+                            const uint32_t row = min(row_base + fq * 16 + h * 8, rows - 1);
+                            const float2 value = load_additive_mask2(mask + size_t(row) * len, col, len);
+                            RS[fq][fk][j * 4 + h * 2 + 0] += value.x * math::log2e;
+                            RS[fq][fk][j * 4 + h * 2 + 1] += value.y * math::log2e;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 }  // namespace sageattention
 
 #endif

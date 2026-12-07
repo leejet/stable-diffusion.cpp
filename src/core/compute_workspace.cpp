@@ -296,7 +296,7 @@ namespace sd {
         auto& measurement = reuse_scheduler ? measurement_ : temporary;
         if (!measurement || graph_size > measurement->capacity) {
             measurement.reset();
-            measurement = std::make_unique<MeasurementScheduler>(nullptr, graph_size);
+            measurement            = std::make_unique<MeasurementScheduler>(nullptr, graph_size);
             measurement->scheduler = make_scheduler(graph_size, ensure_host_memory);
             if (measurement->scheduler == nullptr) {
                 measurement.reset();
