@@ -255,11 +255,16 @@ namespace sd::dgl::models {
             if (!denoise_mask.empty()) {
                 if (tensor_broadcast_shape(denoise_mask.shape(), init_latent.shape()) != init_latent.shape())
                     throw Error(SD_STATUS_INVALID_ARGUMENT, "denoise mask shape differs from the Wan latent");
-                std::vector<int64_t> coord(static_cast<size_t>(denoise_mask.dim()), 0);
+                const auto& mask_shape     = denoise_mask.shape();
+                const int64_t spatial_size = mask_shape[0] * (denoise_mask.dim() > 1 ? mask_shape[1] : 1);
+                const int64_t mask_frames  = denoise_mask.dim() > 2 ? mask_shape[2] : 1;
+                for (int64_t i = 0; i < denoise_mask.numel(); ++i) {
+                    const int64_t frame = (i / spatial_size) % mask_frames;
+                    if (denoise_mask.data()[i] != denoise_mask.data()[frame * spatial_size])
+                        throw Error(SD_STATUS_INVALID_ARGUMENT, "Wan2.2 TI2V denoise mask must be uniform within each latent frame");
+                }
                 for (int64_t frame = 0; frame < frame_count; ++frame) {
-                    if (denoise_mask.dim() > 2 && denoise_mask.shape()[2] != 1)
-                        coord[2] = frame;
-                    float value = denoise_mask.index(coord);
+                    float value = denoise_mask.data()[(frame % mask_frames) * spatial_size];
                     if (value == 0.f) {
                         new_timesteps[static_cast<size_t>(frame)] = 0.f;
                     }
