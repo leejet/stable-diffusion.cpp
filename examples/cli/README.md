@@ -37,6 +37,8 @@ Files are sampled at the generation `--fps` (default 16), without audio.
 `--video-frames` limits decoding after resampling. The built-in codecs read
 AVI, static or animated WebP, and independent-frame VP8 WebM. With FFmpeg,
 the CLI can also read H.264 MP4 and VP9/Opus WebM, and write MP4.
+Without FFmpeg, a WebM result with audio is saved without audio and the
+audio is written to a `.wav` file next to it.
 See [DGL media input and output](../../docs/dgl.md#media-input-and-output)
 for codec and build requirements and the `SD_FFMPEG_PATH` override.
 
