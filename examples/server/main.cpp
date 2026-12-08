@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -28,12 +29,6 @@
 #ifdef HAVE_INDEX_HTML
 #include "frontend/dist/gen_index_html.h"
 #endif
-
-static bool is_unix_socket_path(const std::string& address) {
-    const std::string suffix = ".sock";
-    return address.size() >= suffix.size() &&
-           address.compare(address.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
 
 // cpp-httplib treats a leading '@' as a Linux abstract socket; keep it a filesystem path.
 static std::string unix_socket_bind_path(const std::string& address) {
@@ -103,14 +98,17 @@ static bool remember_bound_unix_socket(const std::string& path) {
     const std::filesystem::path socket_path(path);
     const std::string directory = socket_path.parent_path().string();
     bound_unix_socket_name      = socket_path.filename().string();
-#ifdef O_PATH
-    // Binding only needs write and search permission on the directory, so do not require read permission.
-    const int directory_flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
-#else
-    const int directory_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
-#endif
+    const char* directory_path  = directory.empty() ? "." : directory.c_str();
     // Hold the directory used at bind time, so a retargeted parent symlink cannot redirect cleanup.
-    bound_unix_socket_dir = open(directory.empty() ? "." : directory.c_str(), directory_flags);
+    // Binding only needs write and search permission on the directory, so try a search-only open first.
+#if defined(O_PATH)
+    bound_unix_socket_dir = open(directory_path, O_PATH | O_DIRECTORY | O_CLOEXEC);
+#elif defined(O_SEARCH)
+    bound_unix_socket_dir = open(directory_path, O_SEARCH | O_DIRECTORY | O_CLOEXEC);
+#endif
+    if (bound_unix_socket_dir < 0) {
+        bound_unix_socket_dir = open(directory_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
     return bound_unix_socket_dir >= 0 &&
            fstatat(bound_unix_socket_dir, bound_unix_socket_name.c_str(), &bound_unix_socket_stat, AT_SYMLINK_NOFOLLOW) == 0 &&
            S_ISSOCK(bound_unix_socket_stat.st_mode);
@@ -125,11 +123,24 @@ static void remove_bound_unix_socket() {
 }
 #endif
 
+enum UnixSocketState {
+    UNIX_SOCKET_UNTRACKED,
+    UNIX_SOCKET_BINDING,
+    UNIX_SOCKET_TRACKED,
+};
+static std::atomic<int> unix_socket_state{UNIX_SOCKET_UNTRACKED};
+
 #ifdef _WIN32
 static BOOL WINAPI remove_unix_socket_on_console_exit(DWORD event) {
     // Logoff and shutdown events do not stop a console program running as a service.
     if (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT || event == CTRL_CLOSE_EVENT) {
-        remove_bound_unix_socket();
+        // This handler runs on its own thread, so let the bind and its tracking finish first.
+        while (unix_socket_state == UNIX_SOCKET_BINDING) {
+            Sleep(1);
+        }
+        if (unix_socket_state == UNIX_SOCKET_TRACKED) {
+            remove_bound_unix_socket();
+        }
     }
     // Return FALSE so the default handler still terminates the process.
     return FALSE;
@@ -137,26 +148,42 @@ static BOOL WINAPI remove_unix_socket_on_console_exit(DWORD event) {
 #else
 static const int unix_socket_cleanup_signals[] = {SIGINT, SIGTERM, SIGHUP};
 static struct sigaction previous_signal_actions[std::size(unix_socket_cleanup_signals)];
+static std::atomic<int> deferred_signal{0};
 
-static void remove_unix_socket_on_signal(int sig) {
-    remove_bound_unix_socket();
+static void stop_on_signal(int sig) {
+    if (unix_socket_state == UNIX_SOCKET_TRACKED) {
+        remove_bound_unix_socket();
+    }
+    struct sigaction action = {};
+    action.sa_handler       = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    sigaction(sig, &action, nullptr);
     raise(sig);
     // The default action is dropped for PID 1 in a container, so exit here.
     _exit(128 + sig);
 }
+
+static void remove_unix_socket_on_signal(int sig) {
+    // Store the signal before reading the state. finish_unix_socket_cleanup() sets the state
+    // before reading the signal, so one of the two always acts on it.
+    deferred_signal = sig;
+    if (unix_socket_state != UNIX_SOCKET_BINDING) {
+        stop_on_signal(sig);
+    }
+}
 #endif
 
-static bool install_unix_socket_cleanup(const std::string& path) {
-    if (!remember_bound_unix_socket(path)) {
-        return false;
-    }
+// Install the handlers before binding. A signal that arrives while the socket is created
+// is held until the socket is tracked, so it can still be removed.
+static void begin_unix_socket_cleanup() {
+    unix_socket_state = UNIX_SOCKET_BINDING;
 #ifdef _WIN32
     SetConsoleCtrlHandler(remove_unix_socket_on_console_exit, TRUE);
 #else
     struct sigaction action = {};
     action.sa_handler       = remove_unix_socket_on_signal;
-    // Restore the default action and keep the signal unblocked, so raise() acts at once.
-    action.sa_flags = SA_RESETHAND | SA_NODEFER;
+    // Keep the signal unblocked in the handler, so raise() acts at once.
+    action.sa_flags = SA_NODEFER;
     sigemptyset(&action.sa_mask);
     for (size_t i = 0; i < std::size(unix_socket_cleanup_signals); i++) {
         sigaction(unix_socket_cleanup_signals[i], nullptr, &previous_signal_actions[i]);
@@ -166,7 +193,6 @@ static bool install_unix_socket_cleanup(const std::string& path) {
         }
     }
 #endif
-    return true;
 }
 
 static void uninstall_unix_socket_cleanup() {
@@ -177,6 +203,22 @@ static void uninstall_unix_socket_cleanup() {
         sigaction(unix_socket_cleanup_signals[i], &previous_signal_actions[i], nullptr);
     }
 #endif
+}
+
+// Only track a socket this instance created. An occupied path fails to bind and is left alone.
+static bool finish_unix_socket_cleanup(bool bound, const std::string& path) {
+    const bool tracked = bound && remember_bound_unix_socket(path);
+    unix_socket_state  = tracked ? UNIX_SOCKET_TRACKED : UNIX_SOCKET_UNTRACKED;
+    if (!tracked) {
+        uninstall_unix_socket_cleanup();
+    }
+#ifndef _WIN32
+    const int sig = deferred_signal;
+    if (sig != 0) {
+        stop_on_signal(sig);
+    }
+#endif
+    return tracked;
 }
 
 static void print_usage(const char* argv0, const std::vector<ArgOptions>& options_list) {
@@ -331,18 +373,22 @@ int main(int argc, const char** argv) {
     // bound IP port and fail.
     const int bind_port = unix_socket ? 1 : svr_params.listen_port;
 
+    if (unix_socket) {
+        begin_unix_socket_cleanup();
+    }
+    const bool bound          = svr.bind_to_port(bind_host, bind_port);
+    const bool socket_cleanup = unix_socket && finish_unix_socket_cleanup(bound, bind_host);
+
     int exit_code = 0;
-    if (svr.bind_to_port(bind_host, bind_port)) {
-        // Only clean up a socket this instance created; an occupied path fails to bind above.
-        const bool socket_cleanup = unix_socket && install_unix_socket_cleanup(bind_host);
+    if (bound) {
         if (unix_socket && !socket_cleanup) {
             LOG_WARN("cannot track %s, it will not be removed on exit", bind_host.c_str());
         }
         LOG_INFO("listening on: %s\n", listen_address.c_str());
         svr.listen_after_bind();
         if (socket_cleanup) {
-            uninstall_unix_socket_cleanup();
             remove_bound_unix_socket();
+            uninstall_unix_socket_cleanup();
         }
     } else {
         LOG_ERROR("failed to listen on: %s", listen_address.c_str());

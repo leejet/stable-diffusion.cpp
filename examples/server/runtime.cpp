@@ -315,13 +315,19 @@ ArgOptions SDSvrParams::get_options() {
     return options;
 }
 
+bool is_unix_socket_path(const std::string& address) {
+    const std::string suffix = ".sock";
+    return address.size() >= suffix.size() &&
+           address.compare(address.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
 bool SDSvrParams::validate() {
     if (listen_ip.empty()) {
         LOG_ERROR("error: the following arguments are required: listen_ip");
         return false;
     }
 
-    if (listen_port < 0 || listen_port > 65535) {
+    if (!is_unix_socket_path(listen_ip) && (listen_port < 0 || listen_port > 65535)) {
         LOG_ERROR("error: listen_port should be in the range [0, 65535]");
         return false;
     }
