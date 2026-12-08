@@ -866,6 +866,10 @@ namespace MiniMaxH3 {
             auto condition_proj = std::dynamic_pointer_cast<Linear>(blocks["condition_proj"]);
             auto token_refiner  = std::dynamic_pointer_cast<TokenRefiner>(blocks["token_refiner"]);
             auto projected      = condition_proj->forward(ctx, context);
+            if (projected->op == GGML_OP_ADD && projected->view_src == projected->src[0]) {
+                // Give the cut an independent output that can be bound to the cache before execution.
+                projected = ggml_add(ctx->ggml_ctx, projected->src[0], projected->src[1]);
+            }
             sd::ggml_graph_cut::mark_graph_cut(projected,
                                                "minimax_h3.condition_proj",
                                                "hidden_states");

@@ -105,7 +105,7 @@ namespace sd {
         enum sd_vae_format_t vae_format {};
         const char* max_vram{};  // Optional per-device GiB budget for managed weights and runner buffers; 0 uses live free VRAM without an explicit budget
         const char* max_ram{};
-        bool disable_prefetch{};  // Disable asynchronous next-segment weight prefetch
+        bool disable_prefetch{};  // Disable asynchronous weight prefetch
         bool eager_load{};        // Read params at model-load time into free residency capacity instead of on first use
         bool run_once{};          // Release each model after its last use in a generation run; read at context creation
         const char* backend{};

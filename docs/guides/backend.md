@@ -98,7 +98,7 @@ directly to its own device. A params assignment such as `te=cpu` or
 described in [weight residency](#weight-residency).
 
 Layer split uses the fixed graph-cut plan to assign blocks across devices, but
-single-device segmented execution and next-segment prefetch are disabled for
+single-device segmented execution and weight prefetch are disabled for
 the split module. `--max-vram` can still provide the per-device limits used by
 layer split and auto-fit.
 
