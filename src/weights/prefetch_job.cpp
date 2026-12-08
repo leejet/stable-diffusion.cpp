@@ -22,7 +22,7 @@ namespace sd::weights {
     PrefetchPlan plan_prefetch_batch(const std::vector<PrefetchCandidate>& candidates, size_t file_budget) {
         PrefetchPlan plan;
         const TensorState* file_group = nullptr;
-        size_t file_bytes = 0, file_count = 0, thread_scratch = 0;
+        size_t file_bytes = 0, file_count = 0, file_reads = 0, thread_scratch = 0;
         int threads = 1;
         for (const auto& candidate : candidates) {
             const auto& entry = candidate.entry;
@@ -36,9 +36,10 @@ namespace sd::weights {
             if (file_group && (file_group->resource != state.resource || file_group->source_file != state.source_file ||
                                file_group->params_backend() != state.params_backend()))
                 continue;
-            // The loader starts at most one reader thread per tensor.
+            // The loader starts at most one reader thread per file tensor.
+            const auto reads = file_reads + std::min(candidate.reads, SIZE_MAX - file_reads);
             const auto per_thread = std::max(thread_scratch, candidate.scratch);
-            const auto readers = std::min<size_t>(std::max(threads, entry.read.threads), file_count + 1);
+            const auto readers = std::max<size_t>(1, std::min<size_t>(std::max(threads, entry.read.threads), reads));
             const auto scratch = per_thread > SIZE_MAX / readers ? SIZE_MAX : per_thread * readers;
             if (scratch > file_budget - file_bytes || candidate.host_bytes > file_budget - file_bytes - scratch)
                 continue;
@@ -49,6 +50,7 @@ namespace sd::weights {
             thread_scratch = per_thread;
             threads = std::max(threads, entry.read.threads);
             file_bytes += candidate.host_bytes;
+            file_reads = reads;
             ++file_count;
             if (entry.publication != PrefetchPublication::ReadAheadOnly && !file_group)
                 file_group = &state;

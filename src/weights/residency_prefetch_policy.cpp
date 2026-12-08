@@ -111,7 +111,7 @@ namespace sd::weights {
                 const int threads = std::clamp(state->resource->n_threads_, 1, 4);
                 PrefetchPlan::Entry entry{state, PrefetchSource::File, async_file_upload && can_adopt, storage};
                 entry.read.threads = threads;
-                candidates.push_back({std::move(entry), bytes, file_prefetch_scratch(*state)});
+                candidates.push_back({std::move(entry), bytes, file_prefetch_scratch(*state), std::max<size_t>(1, state->sources.size())});
             }
         }
         // Sampling host memory costs more than the rest of a plan whose weights are all resident.

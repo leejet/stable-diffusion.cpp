@@ -43,6 +43,8 @@ namespace sd::weights {
         size_t host_bytes = 0;
         // Conversion scratch of one reader thread.
         size_t scratch = 0;
+        // File tensors read for the weight; each can occupy its own reader thread.
+        size_t reads = 1;
     };
 
     PrefetchPlan plan_prefetch_batch(const std::vector<PrefetchCandidate>& candidates, size_t file_budget);
