@@ -90,7 +90,7 @@ namespace sd_metal_rope {
     static bool cast_supports(const ggml_tensor* rope, const ggml_tensor* scale, const ggml_tensor* copy) {
         return (!scale || (scale->op == GGML_OP_SCALE && scale->src[0] == rope && scale->type == GGML_TYPE_F32 && param(scale, 1) == 0.f)) &&
                copy && copy->op == GGML_OP_CPY && copy->src[0] == (scale ? scale : rope) && copy->type == GGML_TYPE_F16 &&
-               ggml_is_contiguous(copy) && ggml_are_same_shape(rope, copy);
+               ggml_is_contiguous(copy) && !copy->view_src && ggml_are_same_shape(rope, copy);
     }
 
     static int match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
