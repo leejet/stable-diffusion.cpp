@@ -103,8 +103,14 @@ static bool remember_bound_unix_socket(const std::string& path) {
     const std::filesystem::path socket_path(path);
     const std::string directory = socket_path.parent_path().string();
     bound_unix_socket_name      = socket_path.filename().string();
+#ifdef O_PATH
+    // Binding only needs write and search permission on the directory, so do not require read permission.
+    const int directory_flags = O_PATH | O_DIRECTORY | O_CLOEXEC;
+#else
+    const int directory_flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
     // Hold the directory used at bind time, so a retargeted parent symlink cannot redirect cleanup.
-    bound_unix_socket_dir = open(directory.empty() ? "." : directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    bound_unix_socket_dir = open(directory.empty() ? "." : directory.c_str(), directory_flags);
     return bound_unix_socket_dir >= 0 &&
            fstatat(bound_unix_socket_dir, bound_unix_socket_name.c_str(), &bound_unix_socket_stat, AT_SYMLINK_NOFOLLOW) == 0 &&
            S_ISSOCK(bound_unix_socket_stat.st_mode);
