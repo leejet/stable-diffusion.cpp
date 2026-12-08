@@ -9,7 +9,9 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -38,15 +40,84 @@ static std::string unix_socket_bind_path(const std::string& address) {
     return address[0] == '@' ? "./" + address : address;
 }
 
-static std::filesystem::path bound_unix_socket_path;
+#ifdef _WIN32
+static HANDLE bound_unix_socket_dir = INVALID_HANDLE_VALUE;
+static std::filesystem::path bound_unix_socket_name;
+static BY_HANDLE_FILE_INFORMATION bound_unix_socket_info;
+
+static HANDLE open_bound_unix_socket(DWORD access) {
+    std::wstring directory(MAX_PATH, L'\0');
+    DWORD size = GetFinalPathNameByHandleW(bound_unix_socket_dir, directory.data(), DWORD(directory.size()), 0);
+    if (size >= directory.size()) {
+        directory.resize(size);
+        size = GetFinalPathNameByHandleW(bound_unix_socket_dir, directory.data(), DWORD(directory.size()), 0);
+    }
+    if (size == 0 || size >= directory.size()) {
+        return INVALID_HANDLE_VALUE;
+    }
+    directory.resize(size);
+    const auto path = std::filesystem::path(directory) / bound_unix_socket_name;
+    return CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+}
+
+static bool remember_bound_unix_socket(const std::string& path) {
+    const auto socket_path = std::filesystem::u8path(path);
+    const auto directory   = socket_path.parent_path().empty() ? std::filesystem::path(L".") : socket_path.parent_path();
+    bound_unix_socket_name = socket_path.filename();
+    // Hold the directory used at bind time, so a retargeted junction or symlink cannot redirect cleanup.
+    bound_unix_socket_dir = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    HANDLE handle         = open_bound_unix_socket(FILE_READ_ATTRIBUTES);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    const bool found = GetFileInformationByHandle(handle, &bound_unix_socket_info);
+    CloseHandle(handle);
+    return found;
+}
 
 static void remove_bound_unix_socket() {
-#ifdef _WIN32
-    DeleteFileW(bound_unix_socket_path.c_str());
-#else
-    unlink(bound_unix_socket_path.c_str());
-#endif
+    HANDLE handle = open_bound_unix_socket(DELETE | FILE_READ_ATTRIBUTES);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    // Delete through the handle that was checked, so a replaced entry is left alone.
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileInformationByHandle(handle, &info) &&
+        info.dwVolumeSerialNumber == bound_unix_socket_info.dwVolumeSerialNumber &&
+        info.nFileIndexHigh == bound_unix_socket_info.nFileIndexHigh &&
+        info.nFileIndexLow == bound_unix_socket_info.nFileIndexLow) {
+        FILE_DISPOSITION_INFO discard{TRUE};
+        SetFileInformationByHandle(handle, FileDispositionInfo, &discard, sizeof(discard));
+    }
+    CloseHandle(handle);
 }
+#else
+static int bound_unix_socket_dir = -1;
+static std::string bound_unix_socket_name;
+static struct stat bound_unix_socket_stat;
+
+static bool remember_bound_unix_socket(const std::string& path) {
+    const std::filesystem::path socket_path(path);
+    const std::string directory = socket_path.parent_path().string();
+    bound_unix_socket_name      = socket_path.filename().string();
+    // Hold the directory used at bind time, so a retargeted parent symlink cannot redirect cleanup.
+    bound_unix_socket_dir = open(directory.empty() ? "." : directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    return bound_unix_socket_dir >= 0 &&
+           fstatat(bound_unix_socket_dir, bound_unix_socket_name.c_str(), &bound_unix_socket_stat, AT_SYMLINK_NOFOLLOW) == 0 &&
+           S_ISSOCK(bound_unix_socket_stat.st_mode);
+}
+
+static void remove_bound_unix_socket() {
+    struct stat current;
+    if (fstatat(bound_unix_socket_dir, bound_unix_socket_name.c_str(), &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+        current.st_dev == bound_unix_socket_stat.st_dev && current.st_ino == bound_unix_socket_stat.st_ino) {
+        unlinkat(bound_unix_socket_dir, bound_unix_socket_name.c_str(), 0);
+    }
+}
+#endif
 
 #ifdef _WIN32
 static BOOL WINAPI remove_unix_socket_on_console_exit(DWORD event) {
@@ -69,8 +140,10 @@ static void remove_unix_socket_on_signal(int sig) {
 }
 #endif
 
-static void install_unix_socket_cleanup(const std::string& path) {
-    bound_unix_socket_path = std::filesystem::u8path(path);
+static bool install_unix_socket_cleanup(const std::string& path) {
+    if (!remember_bound_unix_socket(path)) {
+        return false;
+    }
 #ifdef _WIN32
     SetConsoleCtrlHandler(remove_unix_socket_on_console_exit, TRUE);
 #else
@@ -87,6 +160,7 @@ static void install_unix_socket_cleanup(const std::string& path) {
         }
     }
 #endif
+    return true;
 }
 
 static void uninstall_unix_socket_cleanup() {
@@ -254,12 +328,13 @@ int main(int argc, const char** argv) {
     int exit_code = 0;
     if (svr.bind_to_port(bind_host, bind_port)) {
         // Only clean up a socket this instance created; an occupied path fails to bind above.
-        if (unix_socket) {
-            install_unix_socket_cleanup(bind_host);
+        const bool socket_cleanup = unix_socket && install_unix_socket_cleanup(bind_host);
+        if (unix_socket && !socket_cleanup) {
+            LOG_WARN("cannot track %s, it will not be removed on exit", bind_host.c_str());
         }
         LOG_INFO("listening on: %s\n", listen_address.c_str());
         svr.listen_after_bind();
-        if (unix_socket) {
+        if (socket_cleanup) {
             uninstall_unix_socket_cleanup();
             remove_bound_unix_socket();
         }

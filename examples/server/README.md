@@ -502,8 +502,9 @@ To serve over a Unix domain socket, pass a path ending in `.sock`, for example
 `--listen-ip /tmp/sd.sock`, and connect with
 `curl --unix-socket /tmp/sd.sock http://localhost/`. A path starting with `@`
 is bound as `./@name.sock` relative to the current directory, not as a Linux
-abstract socket. The server removes its socket file when stopped with Ctrl+C,
-`SIGTERM` or `SIGHUP`, or on Windows when its console window is closed. If a
+abstract socket. The server removes the socket file it created when stopped
+with Ctrl+C, `SIGTERM` or `SIGHUP`, or on Windows when its console window is
+closed. If that file has been replaced in the meantime, it is left alone. If a
 file already exists at the path, for example after the server was killed,
 startup fails with an error. Remove the file once no server is using it.
 
