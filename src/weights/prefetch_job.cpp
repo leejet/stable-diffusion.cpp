@@ -93,6 +93,7 @@ namespace sd::weights {
         std::unique_ptr<ggml_context, decltype(&ggml_free)> read_ahead_context{nullptr, ggml_free};
         std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> read_ahead_buffer{nullptr, ggml_backend_buffer_free};
         PrefetchReservations::Reservation memory;
+        PrefetchReservations::Reservation read_ahead_memory;
         PrefetchReservations::Reservation reading_memory;
         PrefetchPublication publication;
         ModelLoader::Dependencies sources;
@@ -330,7 +331,10 @@ namespace sd::weights {
             if (ggml_backend_buffer_get_type(buffer) == cpu)
                 pageable += size;
         }
-        host->memory = resources.reservations.reserve_host(bytes);
+        // Separate reservations let an adopted buffer leave the count while read-ahead copies stay.
+        host->memory = resources.reservations.reserve_host(ggml_backend_buffer_get_size(host->buffer.get()));
+        if (host->read_ahead_buffer)
+            host->read_ahead_memory = resources.reservations.reserve_host(ggml_backend_buffer_get_size(host->read_ahead_buffer.get()));
         host->reading_memory = resources.reservations.reserve_read(scratch, pageable);
         if (!upload.empty() && ggml_backend_buffer_get_type(host->buffer.get()) == pinned) {
             const auto type = ggml_backend_get_default_buffer_type(backend);
@@ -460,8 +464,12 @@ namespace sd::weights {
         return tensors;
     }
 
-    void PrefetchJob::retire_adopted_host() {
+    void PrefetchJob::release_adopted_buffer() {
         host_->buffer.release();
+        host_->memory.reset();
+    }
+
+    void PrefetchJob::retire_adopted_host() {
         for (auto it = entries_.begin(); it != entries_.end();)
             it = it->second.expected.publication == PrefetchPublication::HostStorage ? entries_.erase(it) : std::next(it);
         host_->publication = PrefetchPublication::ReadAheadOnly;
@@ -474,6 +482,7 @@ namespace sd::weights {
             !has_completed_host_read() || !wait_host() ||
             !adopt_storage(store, policy, host_->buffer.get(), file_tensors()))
             return false;
+        release_adopted_buffer();
         retire_adopted_host();
         return true;
     }
@@ -503,6 +512,8 @@ namespace sd::weights {
         // Keep host originals bound before publishing compute copies, which swap tensor bindings.
         const bool host_bound = publication == PrefetchPublication::HostStorage &&
                                 adopt_storage(store, policy, host_->buffer.get(), file_tensors());
+        if (host_bound)
+            release_adopted_buffer();
         const bool publish_file = file_current && (publication != PrefetchPublication::HostStorage || host_bound);
 
         for (auto& group : uploads_) {
