@@ -68,7 +68,10 @@ static bool remember_bound_unix_socket(const std::string& path) {
     if (handle == INVALID_HANDLE_VALUE) {
         return false;
     }
-    const bool found = GetFileInformationByHandle(handle, &bound_unix_socket_info);
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    const bool found = GetFileInformationByHandle(handle, &bound_unix_socket_info) &&
+                       GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+                       tag.ReparseTag == IO_REPARSE_TAG_AF_UNIX;
     CloseHandle(handle);
     return found;
 }
