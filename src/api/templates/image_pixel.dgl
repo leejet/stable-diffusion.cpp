@@ -10,7 +10,6 @@ fn main({{inputs}}) {
     base_model = {{model_loader}}(model_path{{model_options}})
     base_text = load_text_encoder(text_path{{text_options}})
     vae = {{vae_loader}}(vae_path{{vae_options}})
-{% include "vae_encoder" %}
 {{loras}}
     model = {{patched_model}}
     text = {{patched_text}}

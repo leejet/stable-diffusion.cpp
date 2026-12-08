@@ -3,6 +3,7 @@
 
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -561,7 +562,6 @@ namespace TURBOVAED {
             return vae_output;
         }
 
-        // Wan2.2 48-channel de-norm (identical constants to WanVAERunner::get_latents_mean_std).
         // The file's bundled latents_mean/latents_std are identity and intentionally not used.
         sd::Tensor<float> diffusion_to_vae_latents(const sd::Tensor<float>& latents) override {
             // Locate the channel axis positionally: video latents are [W, H, T, C] (dim 4)
@@ -572,36 +572,20 @@ namespace TURBOVAED {
             GGML_ASSERT(latents.dim() >= 4);
             const int channel_dim = 3;
             GGML_ASSERT(latents.shape()[static_cast<size_t>(channel_dim)] == 48);
-            std::vector<int64_t> stats_shape(static_cast<size_t>(latents.dim()), 1);
-            stats_shape[static_cast<size_t>(channel_dim)] = 48;
-
-            auto mean_tensor = sd::Tensor<float>::from_vector({-0.2289f, -0.0052f, -0.1323f, -0.2339f, -0.2799f, 0.0174f, 0.1838f, 0.1557f,
-                                                               -0.1382f, 0.0542f, 0.2813f, 0.0891f, 0.1570f, -0.0098f, 0.0375f, -0.1825f,
-                                                               -0.2246f, -0.1207f, -0.0698f, 0.5109f, 0.2665f, -0.2108f, -0.2158f, 0.2502f,
-                                                               -0.2055f, -0.0322f, 0.1109f, 0.1567f, -0.0729f, 0.0899f, -0.2799f, -0.1230f,
-                                                               -0.0313f, -0.1649f, 0.0117f, 0.0723f, -0.2839f, -0.2083f, -0.0520f, 0.3748f,
-                                                               0.0152f, 0.1957f, 0.1433f, -0.2944f, 0.3573f, -0.0548f, -0.1681f, -0.0667f});
-            mean_tensor.reshape_(stats_shape);
-            auto std_tensor = sd::Tensor<float>::from_vector({0.4765f, 1.0364f, 0.4514f, 1.1677f, 0.5313f, 0.4990f, 0.4818f, 0.5013f,
-                                                              0.8158f, 1.0344f, 0.5894f, 1.0901f, 0.6885f, 0.6165f, 0.8454f, 0.4978f,
-                                                              0.5759f, 0.3523f, 0.7135f, 0.6804f, 0.5833f, 1.4146f, 0.8986f, 0.5659f,
-                                                              0.7069f, 0.5338f, 0.4889f, 0.4917f, 0.4069f, 0.4999f, 0.6866f, 0.4093f,
-                                                              0.5709f, 0.6065f, 0.6415f, 0.4944f, 0.5726f, 1.2042f, 0.5458f, 1.6887f,
-                                                              0.3971f, 1.0600f, 0.3943f, 0.5537f, 0.5444f, 0.4089f, 0.7468f, 0.7744f});
-            std_tensor.reshape_(stats_shape);
+            auto [mean_tensor, std_tensor] = WAN::WanVAERunner::get_latents_mean_std(latents, version, channel_dim);
             return (latents * std_tensor) / scale_factor + mean_tensor;
         }
 
         sd::Tensor<float> vae_to_diffusion_latents(const sd::Tensor<float>& latents) override {
             SD_UNUSED(latents);
-            GGML_ABORT("TurboVAED is decode-only; vae_to_diffusion_latents unsupported");
+            throw std::runtime_error("TurboVAED is decode-only; pass an encode-capable VAE to vae_to_dit_latents");
         }
 
         bool can_encode() const override { return false; }
 
         int get_encoder_output_channels(int input_channels) {
             SD_UNUSED(input_channels);
-            GGML_ABORT("TurboVAED is decode-only; encode unsupported");
+            throw std::runtime_error("TurboVAED is decode-only; pass an encode-capable VAE to vae_encode");
         }
 
         ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
@@ -673,29 +657,26 @@ namespace TURBOVAED {
                                                  const sd::Tensor<float>& z,
                                                  const VAETemporalTilingConfig& config) {
             // The decoder and video consumers both use [W, H, T, C].
-            const int64_t T_lat = z.shape()[2];
-            const int block     = std::min<int>(config.tile_frames, static_cast<int>(T_lat));
-            const int overlap   = std::min<int>(config.overlap, block - 1);
-            const int stride    = std::max(1, block - overlap);
-            const int64_t num_chunks =
-                std::max<int64_t>(1, (T_lat - overlap + stride - 1) / stride);
+            const int64_t T_lat       = z.shape()[2];
+            auto resolved             = config;
+            resolved.tile_frames      = std::min<int>(config.tile_frames, static_cast<int>(T_lat));
+            resolved.overlap          = std::min<int>(config.overlap, resolved.tile_frames - 1);
+            const auto plan           = make_vae_temporal_tile_plan(T_lat, resolved);
             const int tscale          = temporal_scale();
             const int64_t T_out_total = temporal_upscale(static_cast<int>(T_lat));
 
             LOG_INFO("TurboVAED temporal tiling: T_lat=%lld, block=%d, overlap=%d, stride=%d, %lld chunks, T_out=%lld",
-                     (long long)T_lat, block, overlap, stride, (long long)num_chunks, (long long)T_out_total);
+                     (long long)T_lat, plan.tile_frames, plan.overlap, plan.stride, (long long)plan.tiles.size(), (long long)T_out_total);
 
             sd::Tensor<float> out;
             int64_t prev_abs_start = 0;
             int64_t prev_out_T     = 0;
 
-            for (int64_t i = 0; i < num_chunks; ++i) {
-                const int64_t start = i * stride;
-                const int64_t end   = std::min<int64_t>(T_lat, start + block);
-                if (start >= end) {
-                    break;
-                }
-                auto z_chunk = sd::ops::slice(z, 2, start, end);
+            for (const auto& tile : plan.tiles) {
+                const int i         = tile.index;
+                const int64_t start = tile.start;
+                const int64_t end   = tile.end;
+                auto z_chunk        = sd::ops::slice(z, 2, start, end);
                 if (z_chunk.dim() == 5 && z_chunk.shape()[4] == 1) {
                     z_chunk = z_chunk.squeeze(4);
                 }
@@ -704,11 +685,11 @@ namespace TURBOVAED {
                 auto chunk_out        = compute_single(n_threads, z_chunk, /*release_weights=*/false);
                 int64_t t_chunk_end   = ggml_time_ms();
                 if (chunk_out.empty()) {
-                    LOG_ERROR("TurboVAED temporal tile %lld/%lld decode failed", (long long)(i + 1), (long long)num_chunks);
+                    LOG_ERROR("TurboVAED temporal tile %lld/%lld decode failed", (long long)(i + 1), (long long)plan.tiles.size());
                     return {};
                 }
                 LOG_DEBUG("TurboVAED temporal tile %lld/%lld: latent [%lld, %lld) -> %lld output frames in %ldms",
-                          (long long)(i + 1), (long long)num_chunks,
+                          (long long)(i + 1), (long long)plan.tiles.size(),
                           (long long)start, (long long)end,
                           (long long)chunk_out.shape()[2],
                           (long)(t_chunk_end - t_chunk_start));

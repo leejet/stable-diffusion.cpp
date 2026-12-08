@@ -10,7 +10,6 @@ fn main({{inputs}}) {
     base_model = load_dit(model_path{{model_options}})
     base_text = load_text_encoder(text_path{{text_options}})
     vae = {{vae_loader}}(vae_path{{vae_options}})
-{% include "vae_encoder" %}
 {{loras}}
     model = {{patched_model}}
     text = {{patched_text}}
@@ -32,14 +31,14 @@ fn main({{inputs}}) {
 {% else %}
     control_pixels = control_blank
 {% endif %}
-    inactive = vae_to_dit_latents(encoder, vae_encode(encoder, control_blank, rng = encode_rng{{vae_run_options}}))
-    reactive = vae_to_dit_latents(encoder, vae_encode(encoder, control_pixels, rng = encode_rng{{vae_run_options}}))
+    inactive = vae_to_dit_latents(vae, vae_encode(vae, control_blank, rng = encode_rng{{vae_run_options}}))
+    reactive = vae_to_dit_latents(vae, vae_encode(vae, control_pixels, rng = encode_rng{{vae_run_options}}))
     vace_shape = tensor::shape(inactive)
     vace_channels = math::floor(width / vace_shape[0]) * math::floor(height / vace_shape[1])
     vace_mask = tensor::full([vace_shape[0], vace_shape[1], vace_shape[2], vace_channels, 1], 1)
     vace_video = tensor::concat([inactive, reactive], axis = 3)
 {% if flags.first %}
-    vace_reference = vae_to_dit_latents(encoder, vae_encode(encoder, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
+    vace_reference = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
     reference_context = tensor::concat([vace_reference, tensor::zeros_like(vace_reference)], axis = 3)
     vace_pixels = tensor::concat([reference_context, vace_video], axis = 2)
     vace_masks = tensor::pad(vace_mask, [0, 0, 0, 0, 1, 0])
@@ -62,7 +61,7 @@ fn main({{inputs}}) {
 {% else %}
     condition_pixels = condition_first
 {% endif %}
-    condition_latent = vae_to_dit_latents(encoder, vae_encode(encoder, condition_pixels, rng = encode_rng{{vae_run_options}}))
+    condition_latent = vae_to_dit_latents(vae, vae_encode(vae, condition_pixels, rng = encode_rng{{vae_run_options}}))
     condition_shape = tensor::shape(condition_latent)
     mask_blank = tensor::zeros([condition_shape[0], condition_shape[1], condition_shape[2], 4, 1])
 {% if flags.first %}
@@ -82,7 +81,7 @@ fn main({{inputs}}) {
     video_shape = tensor::shape(video_base)
     mask_blank = tensor::full([video_shape[0], video_shape[1], video_shape[2], 1, 1], 1)
 {% if flags.first %}
-    first_latent = vae_to_dit_latents(encoder, vae_encode(encoder, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
+    first_latent = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
     base_first = tensor::replace_slice(video_base, first_latent, axis = 2, start = 0)
     mask_first = tensor::index_fill(mask_blank, axis = 2, indices = [0], value = 0)
 {% else %}
@@ -90,7 +89,7 @@ fn main({{inputs}}) {
     mask_first = mask_blank
 {% endif %}
 {% if flags.last %}
-    last_latent = vae_to_dit_latents(encoder, vae_encode(encoder, last_frame_pixels, rng = encode_rng{{vae_run_options}}))
+    last_latent = vae_to_dit_latents(vae, vae_encode(vae, last_frame_pixels, rng = encode_rng{{vae_run_options}}))
     base = tensor::replace_slice(base_first, last_latent, axis = 2, start = video_shape[2] - 1)
     video_mask = tensor::index_fill(mask_first, axis = 2, indices = [video_shape[2] - 1], value = 0)
 {% else %}
@@ -101,7 +100,7 @@ fn main({{inputs}}) {
     base = video_base
 {% endif %}
 {% if flags.s2v_reference %}
-    reference_video = vae_to_dit_latents(encoder, vae_encode(encoder, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
+    reference_video = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
     reference_shape = tensor::shape(reference_video)
     reference_latent = tensor::reshape(reference_video, reference_shape[:4])
 {% endif %}
@@ -115,7 +114,7 @@ fn main({{inputs}}) {
     concat_blank = tensor::zeros_like(video_base)
     mask_blank = tensor::zeros([concat_shape[0], concat_shape[1], concat_shape[2], 1, 1])
 {% if flags.first %}
-    first_latent = vae_to_dit_latents(encoder, vae_encode(encoder, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
+    first_latent = vae_to_dit_latents(vae, vae_encode(vae, first_frame_pixels, rng = encode_rng{{vae_run_options}}))
     concat_first = tensor::replace_slice(concat_blank, first_latent[:, :, :1], axis = 2, start = 0)
     mask_first = tensor::index_fill(mask_blank, axis = 2, indices = [0], value = 1)
 {% else %}
@@ -123,7 +122,7 @@ fn main({{inputs}}) {
     mask_first = mask_blank
 {% endif %}
 {% if flags.last %}
-    last_latent = vae_to_dit_latents(encoder, vae_encode(encoder, last_frame_pixels, rng = encode_rng{{vae_run_options}}))
+    last_latent = vae_to_dit_latents(vae, vae_encode(vae, last_frame_pixels, rng = encode_rng{{vae_run_options}}))
     concat_latent = tensor::replace_slice(concat_first, last_latent[:, :, :1], axis = 2, start = concat_shape[2] - 1)
     concat_mask = tensor::index_fill(mask_first, axis = 2, indices = [concat_shape[2] - 1], value = 1)
 {% else %}

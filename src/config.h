@@ -82,7 +82,6 @@ namespace sd {
         const char* uncond_diffusion_model_path{};
         const char* embeddings_connectors_path{};
         const char* vae_path{};
-        const char* vae_encoder_path{};
         const char* audio_vae_path{};
         const char* audio_encoder_path{};
         const char* taesd_path{};

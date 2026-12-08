@@ -359,7 +359,6 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
         "n_threads", Context | Upscaler, [](const int64_t& value, sd::OptConfig& config) { config.context.n_threads = static_cast<int>(value); }, 1, INT32_MAX));
     specs.push_back(parameter<std::string>("params_backend", ParamType::String, Context | Upscaler, [](const std::string& value, sd::OptConfig& config) { config.context.params_backend = value.c_str(); }));
     specs.push_back(parameter<std::string>("vae_path", ParamType::String, Context, [](const std::string& value, sd::OptConfig& config) { config.context.vae_path = value.c_str(); }));
-    specs.push_back(parameter<std::string>("vae_encoder_path", ParamType::String, Context, [](const std::string& value, sd::OptConfig& config) { config.context.vae_encoder_path = value.c_str(); }));
 }
 
 static void add_generation_specs(std::vector<ParamSpec>& specs) {

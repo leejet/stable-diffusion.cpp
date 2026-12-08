@@ -2,11 +2,11 @@
 # docs/models/wan.md — HummingbirdXT three-step I2V preset
 
 var {
-    model_path = "../models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors"
-    text_path = "../models/text_encoders/umt5_xxl_fp16.safetensors"
-    vae_path = "../models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors"
-    encoder_path = "../models/HummingbirdXT/hm_2.2_5B/Wan2.2_VAE.pth"
-    first_frame_path = "../assets/hummingbird/cat_with_sd_cpp_42.png"
+    model_path = "models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors"
+    text_path = "models/text_encoders/umt5_xxl_fp16.safetensors"
+    vae_path = "models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors"
+    encoder_path = "models/vae/wan2.2_vae.safetensors"
+    first_frame_path = "assets/hummingbird/cat_with_sd_cpp_42.png"
     output_path = "hummingbird-i2v.avi"
     prompt = "a lovely cat"
     seed = 123

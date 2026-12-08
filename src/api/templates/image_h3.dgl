@@ -10,14 +10,13 @@ fn main({{inputs}}) {
     base_model = {{model_loader}}(model_path{{model_options}})
     base_text = load_text_encoder(text_path{{text_options}})
     vae = {{vae_loader}}(vae_path{{vae_options}})
-{% include "vae_encoder" %}
 {{loras}}
     model = {{patched_model}}
     text = {{patched_text}}
     encode_rng = make_rng(rng_type, seed = seed)
 {% if flags.has_init %}
     source = fit_canvas(input_image, width, height, mode = "nearest")
-    image_encoded = {{from_vae}}(encoder, vae_encode(encoder, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}))
+    image_encoded = {{from_vae}}(vae, vae_encode(vae, image::to_f32(source, channels = {{channels}}), rng = encode_rng{{vae_run_options}}))
     image_base = tensor::reshape(image_encoded, latent_shape(vae, width = width, height = height))
 {% else %}
     image_base = tensor::zeros(latent_shape(vae, width = width, height = height))

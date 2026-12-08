@@ -143,7 +143,7 @@ namespace sd::dgl::models {
         if (decode_only_)
             throw std::runtime_error("this TAE was loaded with decode_only and cannot encode");
         if (!first_stage_model->can_encode())
-            throw std::runtime_error("this VAE is decode-only; load an encode-capable VAE separately or pass --vae-encoder");
+            throw std::runtime_error("this VAE is decode-only; pass an encode-capable VAE to vae_encode");
         report_run_progress("vae_encode");
         // Qwen 2.1 expands each vision slot into four reference latent tokens.
         const auto alignment = version() == VERSION_QWEN_IMAGE_2_1 ? 32 : get_vae_scale_factor();

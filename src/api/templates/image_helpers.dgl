@@ -38,7 +38,7 @@ fn upscale_layer(index, args) {
 {% else %}
     pixels = tensor::interpolate(image, size = args.size, mode = args.mode)
 {% endif %}
-    encoded = vae_to_dit_latents(args.encoder, vae_encode(args.encoder, pixels, rng = args.rng{{vae_run_options}}))
+    encoded = vae_to_dit_latents(args.vae, vae_encode(args.vae, pixels, rng = args.rng{{vae_run_options}}))
     return tensor::unsqueeze(encoded, axis = 2)
 }
 {% endif %}

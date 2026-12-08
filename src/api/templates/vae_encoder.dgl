@@ -1,5 +1,0 @@
-{% if flags.separate_vae_encoder %}
-    encoder = load_vae(vae_encoder_path{{vae_encoder_options}})
-{% else %}
-    encoder = vae
-{% endif %}

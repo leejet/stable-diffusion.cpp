@@ -2,9 +2,9 @@
 # docs/models/wan.md — HummingbirdXT three-step T2V preset
 
 var {
-    model_path = "../models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors"
-    text_path = "../models/text_encoders/umt5_xxl_fp16.safetensors"
-    vae_path = "../models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors"
+    model_path = "models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors"
+    text_path = "models/text_encoders/umt5_xxl_fp16.safetensors"
+    vae_path = "models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors"
     output_path = "hummingbird-t2v.avi"
     prompt = "A stylish woman walks down a Tokyo street filled with warm glowing neon and animated city signage. She wears a black leather jacket, a long red dress, and black boots, and carries a black purse. She wears sunglasses and red lipstick. She walks confidently and casually. The street is damp and reflective, creating a mirror effect of the colorful lights. Many pedestrians walk about."
     seed = 123
