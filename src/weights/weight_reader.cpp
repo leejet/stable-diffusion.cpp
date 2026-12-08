@@ -143,7 +143,7 @@ namespace sd::weights {
         return true;
     }
 
-    std::function<bool()> detach_reads(std::vector<ThreadedRead> reads) {
+    std::function<bool()> detach_reads(std::vector<ThreadedRead> reads, ModelLoader::Dependencies* sources) {
         struct Snapshot {
             std::map<std::tuple<ModelLoader*, ModelLoader::FileId, SDVersion, int>, ModelLoader> readers;
             std::vector<std::vector<TensorStorage>> sources;
@@ -161,10 +161,14 @@ namespace sd::weights {
             if (source == snapshot->readers.end()) {
                 auto loader = target.file ? target.loader->file_reader(target.file, target.version) : *target.loader;
                 loader.set_n_threads(read.threads);
-                if (restrict_access) {
+                if (restrict_access || sources) {
                     for (const auto& dependency : loader.dependencies(false)) {
-                        if (snapshot->paths.insert(dependency.path).second)
+                        if (!snapshot->paths.insert(dependency.path).second)
+                            continue;
+                        if (restrict_access)
                             require_file_access(dependency.path, SD_DGL_FILE_READ_MODEL);
+                        if (sources)
+                            sources->push_back(dependency);
                     }
                 }
                 source = snapshot->readers.emplace(key, std::move(loader)).first;

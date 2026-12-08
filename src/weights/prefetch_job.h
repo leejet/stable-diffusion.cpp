@@ -26,6 +26,7 @@ namespace sd::weights {
             TensorState* state;
             PrefetchSource source;
             bool early_upload = false;
+            PrefetchPublication publication = PrefetchPublication::ReadAheadOnly;
             ThreadedRead read;
             ggml_backend_buffer_type_t host_type = nullptr;
             std::weak_ptr<const CachedLoraWeight> merged;
@@ -39,8 +40,8 @@ namespace sd::weights {
 
     struct PrefetchCandidate {
         PrefetchPlan::Entry entry;
-        PrefetchPublication publication = PrefetchPublication::ReadAheadOnly;
         size_t host_bytes = 0;
+        // Conversion scratch of one reader thread.
         size_t scratch = 0;
     };
 

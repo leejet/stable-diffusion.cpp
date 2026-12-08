@@ -34,7 +34,8 @@ namespace sd::weights {
     };
 
     // Snapshot readers and authorize paths on the caller's thread before queuing I/O.
-    std::function<bool()> detach_reads(std::vector<ThreadedRead> targets);
+    // sources receives the stamps of the files the reads depend on.
+    std::function<bool()> detach_reads(std::vector<ThreadedRead> targets, ModelLoader::Dependencies* sources = nullptr);
 
     class ReadBatch {
     public:

@@ -10,31 +10,47 @@
 #include "ggml-alloc.h"
 
 namespace sd::weights {
+    // Read-ahead-only weights stay host copies for staging, so they can share a batch whose
+    // compute copies are published.
+    static bool shares_batch(PrefetchPublication batch, PrefetchPublication weight) {
+        const auto host_only = [](PrefetchPublication publication) {
+            return publication == PrefetchPublication::ReadAheadOnly || publication == PrefetchPublication::ComputeCopy;
+        };
+        return batch == weight || (host_only(batch) && host_only(weight));
+    }
+
     PrefetchPlan plan_prefetch_batch(const std::vector<PrefetchCandidate>& candidates, size_t file_budget) {
         PrefetchPlan plan;
         const TensorState* file_group = nullptr;
-        size_t file_bytes = 0;
-        bool has_file = false;
+        size_t file_bytes = 0, file_count = 0, thread_scratch = 0;
+        int threads = 1;
         for (const auto& candidate : candidates) {
-            if (candidate.entry.source == PrefetchSource::Resident) {
-                plan.entries.push_back(candidate.entry);
+            const auto& entry = candidate.entry;
+            if (entry.source == PrefetchSource::Resident) {
+                plan.entries.push_back(entry);
                 continue;
             }
-            const auto& state = *candidate.entry.state;
-            if (has_file && candidate.publication != plan.file_publication)
+            const auto& state = *entry.state;
+            if (file_count && !shares_batch(plan.file_publication, entry.publication))
                 continue;
             if (file_group && (file_group->resource != state.resource || file_group->source_file != state.source_file ||
                                file_group->params_backend() != state.params_backend()))
                 continue;
-            const auto scratch = std::max(plan.file_scratch, candidate.scratch);
+            // The loader starts at most one reader thread per tensor.
+            const auto per_thread = std::max(thread_scratch, candidate.scratch);
+            const auto readers = std::min<size_t>(std::max(threads, entry.read.threads), file_count + 1);
+            const auto scratch = per_thread > SIZE_MAX / readers ? SIZE_MAX : per_thread * readers;
             if (scratch > file_budget - file_bytes || candidate.host_bytes > file_budget - file_bytes - scratch)
                 continue;
-            plan.entries.push_back(candidate.entry);
-            plan.file_publication = candidate.publication;
+            plan.entries.push_back(entry);
+            if (entry.publication != PrefetchPublication::ReadAheadOnly)
+                plan.file_publication = entry.publication;
             plan.file_scratch = scratch;
+            thread_scratch = per_thread;
+            threads = std::max(threads, entry.read.threads);
             file_bytes += candidate.host_bytes;
-            has_file = true;
-            if (candidate.publication != PrefetchPublication::ReadAheadOnly && !file_group)
+            ++file_count;
+            if (entry.publication != PrefetchPublication::ReadAheadOnly && !file_group)
                 file_group = &state;
         }
         return plan;
@@ -78,6 +94,7 @@ namespace sd::weights {
         PrefetchReservations::Reservation memory;
         PrefetchReservations::Reservation reading_memory;
         PrefetchPublication publication;
+        ModelLoader::Dependencies sources;
         FileReadQueue::Ticket read;
         bool read_succeeded = false;
     };
@@ -248,11 +265,11 @@ namespace sd::weights {
             auto read = it->read;
             read.target.destination = tensor;
             targets.push_back(std::move(read));
-            entries_.emplace(state, Entry{{PrefetchSource::File, host->publication}, tensor});
+            entries_.emplace(state, Entry{{PrefetchSource::File, it->publication}, tensor});
             if (it->early_upload)
                 upload.push_back(state);
         }
-        auto read = detach_reads(targets);
+        auto read = detach_reads(targets, &host->sources);
         const auto backend = first->state->compute_backend;
         const auto pinned = sd_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
         const auto cpu = ggml_backend_cpu_buffer_type();
@@ -377,6 +394,13 @@ namespace sd::weights {
         for (const auto& group : uploads_) {
             if (group->source == PrefetchSource::File)
                 WeightTransfer::wait(group->transfer);
+        }
+        // A read can finish several segments before its first use. If a source changed since,
+        // the ordinary load path reads it again and reports the change.
+        if (host_->read_succeeded &&
+            !std::all_of(host_->sources.begin(), host_->sources.end(), ModelLoader::file_unchanged)) {
+            LOG_DEBUG("weight prefetch discarded a file prefetch whose model source changed");
+            host_->read_succeeded = false;
         }
         LOG_DEBUG("weight prefetch waited %.2f ms for file prefetch", (ggml_time_us() - start) / 1000.0);
         return host_->read_succeeded;

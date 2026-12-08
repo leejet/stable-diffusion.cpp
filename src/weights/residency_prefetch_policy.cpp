@@ -19,7 +19,7 @@ namespace sd::weights {
     }
 
     // ZIP entries can expand beyond a tensor's raw size, so they use the normal reader.
-    static size_t file_prefetch_scratch(const TensorState& state, int reader_threads) {
+    static size_t file_prefetch_scratch(const TensorState& state) {
         constexpr size_t max_conversion_bytes = 256 * 1024 * 1024;
         size_t largest = 0;
         for (const auto& source : state.sources) {
@@ -35,8 +35,7 @@ namespace sd::weights {
                 largest = std::max(largest, static_cast<size_t>(source.nelements()) * sizeof(float));
             }
         }
-        const size_t buffers = 4 * static_cast<size_t>(reader_threads);
-        return std::min(largest, SIZE_MAX / buffers) * buffers;
+        return std::min(largest, SIZE_MAX / 4) * 4;
     }
 
     PrefetchPublication Residency::file_publication(const TensorState& state) const {
@@ -65,10 +64,6 @@ namespace sd::weights {
         if (!resolve(tensors, states))
             return {};
 
-        size_t host_available = 0;
-        if (!fits_host_capacity(0, true, 0, host_available))
-            host_available = 0;
-        const size_t file_budget       = std::min(host_available, MAX_WEIGHT_BLOCK_BYTES);
         const auto cpu_type            = ggml_backend_cpu_buffer_type();
         ggml_backend_t compute_backend = nullptr;
         bool async                     = false;
@@ -114,11 +109,20 @@ namespace sd::weights {
                 const size_t bytes   = GGML_PAD(ggml_backend_buft_get_alloc_size(cpu_type, state->tensor),
                                                 ggml_backend_buft_get_alignment(cpu_type));
                 const int threads = std::clamp(state->resource->n_threads_, 1, 4);
-                PrefetchPlan::Entry entry{state, PrefetchSource::File, async_file_upload && can_adopt};
+                PrefetchPlan::Entry entry{state, PrefetchSource::File, async_file_upload && can_adopt, storage};
                 entry.read.threads = threads;
-                candidates.push_back({std::move(entry), storage, bytes, file_prefetch_scratch(*state, threads)});
+                candidates.push_back({std::move(entry), bytes, file_prefetch_scratch(*state)});
             }
         }
+        // Sampling host memory costs more than the rest of a plan whose weights are all resident.
+        size_t file_budget = 0;
+        if (std::any_of(candidates.begin(), candidates.end(), [](const auto& candidate) {
+                return candidate.entry.source == PrefetchSource::File;
+            }) &&
+            fits_host_capacity(0, true, 0, file_budget))
+            file_budget = std::min(file_budget, MAX_WEIGHT_BLOCK_BYTES);
+        else
+            file_budget = 0;
         auto info = plan_prefetch_batch(candidates, file_budget);
         for (auto& entry : info.entries) {
             if (entry.source != PrefetchSource::File)
@@ -153,9 +157,11 @@ namespace sd::weights {
     }
 
     bool Residency::admit_device(const DeviceAdmission& device, PrefetchReclaim reclaim) {
+        // A speculative upload only reserves space. First-load placement waits until the segment
+        // runs, so a rejected upload leaves the weights' home locations unchanged.
         if (reclaim == PrefetchReclaim::Weights)
-            return reserve_compute_backend_capacity(device.request, device.tensors, device.eviction_order, device.protected_params,
-                                                    nullptr) == AllocStatus::Success;
+            return reserve_device_capacity(device.request, device.tensors, device.eviction_order, device.protected_params,
+                                           nullptr) == AllocStatus::Success;
 
         if (auto* reuse = device.request.prefetch_buffer; reuse && !reuse->buffer)
             reuse->buffer.reset(sd_backend_try_alloc_buffer_from_cache(reuse->type, reuse->bytes));

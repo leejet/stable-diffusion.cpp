@@ -406,8 +406,10 @@ namespace sd::weights {
         for (size_t index = 0; index < preferred_eviction_order.size(); ++index) {
             for (auto* tensor : preferred_eviction_order[index]) {
                 const auto found = store_.tensor_index().find(resolve_param_tensor(tensor));
+                // The order runs from the last segment back, so a weight used in several segments
+                // keeps the position of its earliest use.
                 if (found != store_.tensor_index().end())
-                    plan.positions.emplace(reinterpret_cast<WeightId>(found->second), index);
+                    plan.positions.insert_or_assign(reinterpret_cast<WeightId>(found->second), index);
             }
         }
         return reclaim_candidates(request.compute_backend, plan);

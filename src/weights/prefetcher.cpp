@@ -144,7 +144,7 @@ namespace sd::weights {
         if (!plan.entries.empty()) {
             for (auto& entry : plan.entries) {
                 if (entry.early_upload)
-                    entry.early_upload = policy_.still_current(*entry.state, {PrefetchSource::File, plan.file_publication});
+                    entry.early_upload = policy_.still_current(*entry.state, {PrefetchSource::File, entry.publication});
             }
             auto job = std::make_unique<PrefetchJob>();
             job->prepare(policy_, {reservations_, transfers_, file_transfers_, reader_}, plan, buffer);

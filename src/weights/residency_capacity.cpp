@@ -181,11 +181,13 @@ namespace sd::weights {
         constexpr size_t headroom = 1024ULL * 1024 * 1024;
         const size_t resident     = max_ram_bytes_ ? host_weight_bytes() : 0;
         available                 = weight_allocation && max_ram_bytes_ ? max_ram_bytes_ - std::min(max_ram_bytes_, resident) : SIZE_MAX;
+        // Read reservations start only on this thread, while reader threads release them after
+        // touching their pages. Sampling them before free RAM can count a read twice, never zero times.
+        const auto pending_read   = prefetcher_.reservations().pending_read_bytes();
         const auto memory         = available_host_memory();
         const int64_t free_ram    = memory.available_bytes();
         if (free_ram >= 0) {
             const auto free_bytes = static_cast<uint64_t>(free_ram);
-            const auto pending_read = prefetcher_.reservations().pending_read_bytes();
             const size_t reserved = headroom + std::min(pending_read, SIZE_MAX - headroom);
             available             = static_cast<size_t>(std::min<uint64_t>(
                 available, free_bytes > reserved ? free_bytes - reserved : 0));
