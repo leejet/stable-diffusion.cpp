@@ -1,0 +1,6 @@
+#ifndef __SD_CORE_METAL_IM2COL_SOURCE_H__
+#define __SD_CORE_METAL_IM2COL_SOURCE_H__
+
+static const char sd_metal_im2col_source[] = R"SD_METAL(@SD_METAL_IM2COL_SOURCE@)SD_METAL";
+
+#endif
