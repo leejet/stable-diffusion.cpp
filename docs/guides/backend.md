@@ -349,6 +349,8 @@ also skip timing. This is a device-name heuristic and needs no CUDA runtime.
 Metal devices skip timing as well: only Apple GPUs support the FA probe graph
 there, and on them the two timed graphs are too small to separate the paths
 reliably, while at image sizes flash attention is faster and uses less memory.
+Like the other shortcuts, this skips the benchmark's output check too; the
+checks described below apply only to benchmarked configurations.
 Unsupported graphs are disabled; other configurations, including older or
 unknown HIP architectures and other Vulkan devices, are benchmarked.
 
