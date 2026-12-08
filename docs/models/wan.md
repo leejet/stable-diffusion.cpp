@@ -61,12 +61,6 @@ The Wan text encoder zeros UMT5 padding embeddings before returning the prompt
 condition, matching the model's fixed-length text input. This also applies to
 CLI and C API generation through dgl.
 
-Wan2.2 TI2V denoise masks must be uniform across spatial positions and channels
-within each latent frame. The model assigns one timestep per frame, so spatially
-varying masks are rejected. A broadcastable `[1,1,T]` mask with
-frame 0 set to `0` and the remaining frames set to `1` preserves first-frame
-conditioning. Uniform nonzero mask values retain the current frame timestep.
-
 #### Wan 2.1
 
 | Example | Description |

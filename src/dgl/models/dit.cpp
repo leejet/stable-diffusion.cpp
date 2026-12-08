@@ -252,19 +252,9 @@ namespace sd::dgl::models {
             int64_t frame_count = init_latent.shape()[2];
             auto new_timesteps  = std::vector<float>(static_cast<size_t>(frame_count), timesteps[0]);
 
-            if (!denoise_mask.empty()) {
-                if (tensor_broadcast_shape(denoise_mask.shape(), init_latent.shape()) != init_latent.shape())
-                    throw Error(SD_STATUS_INVALID_ARGUMENT, "denoise mask shape differs from the Wan latent");
-                const auto& mask_shape     = denoise_mask.shape();
-                const int64_t spatial_size = mask_shape[0] * (denoise_mask.dim() > 1 ? mask_shape[1] : 1);
-                const int64_t mask_frames  = denoise_mask.dim() > 2 ? mask_shape[2] : 1;
-                for (int64_t i = 0; i < denoise_mask.numel(); ++i) {
-                    const int64_t frame = (i / spatial_size) % mask_frames;
-                    if (denoise_mask.data()[i] != denoise_mask.data()[frame * spatial_size])
-                        throw Error(SD_STATUS_INVALID_ARGUMENT, "Wan2.2 TI2V denoise mask must be uniform within each latent frame");
-                }
+            if (!denoise_mask.empty() && denoise_mask.dim() >= 4 && denoise_mask.shape()[2] == frame_count) {
                 for (int64_t frame = 0; frame < frame_count; ++frame) {
-                    float value = denoise_mask.data()[(frame % mask_frames) * spatial_size];
+                    float value = denoise_mask.dim() == 5 ? denoise_mask.index(0, 0, frame, 0, 0) : denoise_mask.index(0, 0, frame, 0);
                     if (value == 0.f) {
                         new_timesteps[static_cast<size_t>(frame)] = 0.f;
                     }
@@ -323,9 +313,6 @@ namespace sd::dgl::models {
                                                const std::vector<sd::Tensor<float>>& references,
                                                const DiffusionPredictionOptions& options,
                                                const DiffusionPredictionStep& step) {
-        if (sd_version_is_wan(version()) && condition.c_crossattn.empty()) {
-            throw Error(SD_STATUS_INVALID_ARGUMENT, "Wan predictions require crossattn text conditioning; encode a prompt first");
-        }
         const auto& shape       = x.shape();
         const auto channel_axis = shape.size() == 5 ? 3 : 2;
         const auto down_factor  = get_diffusion_model_down_factor();

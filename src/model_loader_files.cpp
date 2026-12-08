@@ -55,18 +55,6 @@ void ModelLoader::invalidate_file_data() {
     model_files_processed = false;
 }
 
-static std::pair<int64_t, int64_t> normalize_tensor_shape(TensorStorage& tensor, SDVersion version) {
-    if (sd_version_is_wan(version) && tensor.n_dims == 5 &&
-        ends_with(tensor.name, "patch_embedding.weight")) {
-        const auto channels = std::make_pair(tensor.ne[3], tensor.ne[4]);
-        tensor.ne[3] *= tensor.ne[4];
-        tensor.ne[4]  = 1;
-        tensor.n_dims = 4;
-        return channels;
-    }
-    return {};
-}
-
 static String2TensorStorage prefixed_tensors(const String2TensorStorage& source, const std::string& prefix) {
     String2TensorStorage result;
     std::map<std::string, std::string> original_names;
@@ -100,19 +88,13 @@ void ModelLoader::rebuild_catalog() {
     }
     if (names_converted_) {
         const SDVersion version = version_ == VERSION_COUNT ? get_sd_version() : version_;
-        std::map<std::string, std::pair<int64_t, int64_t>> patch_channels;
         tensor_storage_map.clear();
         for (const auto& file : files_) {
             if (file.scope != FileScope::Catalog)
                 continue;
             for (auto& entry : prefixed_tensors(file.tensors, file.prefix)) {
-                TensorStorage tensor = std::move(entry.second);
-                tensor.name          = convert_tensor_name(tensor.name, version);
-                const auto channels  = normalize_tensor_shape(tensor, version);
-                if (channels.first)
-                    patch_channels[tensor.name] = channels;
-                else
-                    patch_channels.erase(tensor.name);
+                TensorStorage tensor            = std::move(entry.second);
+                tensor.name                     = convert_tensor_name(tensor.name, version);
                 tensor_storage_map[tensor.name] = std::move(tensor);
             }
         }
@@ -131,20 +113,14 @@ void ModelLoader::rebuild_catalog() {
                 auto target = tensor_storage_map.find(name);
                 if (target == tensor_storage_map.end())
                     continue;
-                const auto& base         = target->second;
-                auto replacement         = *tensor;
-                replacement.name         = name;
-                const auto channels      = normalize_tensor_shape(replacement, version);
-                const auto base_channels = patch_channels.find(name);
-                if ((channels.first && base_channels != patch_channels.end() && channels != base_channels->second) ||
-                    replacement.logical_ne0() != base.logical_ne0() ||
-                    !std::equal(replacement.ne + 1, replacement.ne + SD_MAX_DIMS, base.ne + 1)) {
+                const auto& base = target->second;
+                if (tensor->logical_ne0() != base.logical_ne0() ||
+                    !std::equal(tensor->ne + 1, tensor->ne + SD_MAX_DIMS, base.ne + 1)) {
                     throw std::runtime_error("weight override '" + file.path + "' has an incompatible shape for '" + name + "'");
                 }
-                target->second = std::move(replacement);
-                if (channels.first)
-                    patch_channels[name] = channels;
-                matched = true;
+                target->second      = *tensor;
+                target->second.name = name;
+                matched             = true;
                 if (!ends_with(name, ".weight"))
                     continue;
                 if (tensor->is_int8_tensorwise && !replacements.count(name + "_scale")) {

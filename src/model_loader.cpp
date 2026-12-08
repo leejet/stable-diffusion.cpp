@@ -642,7 +642,7 @@ SDVersion ModelLoader::get_sd_version() const {
             return VERSION_LINGBOT_VIDEO;
         }
         if (wan_name == "patch_embedding.weight") {
-            patch_embedding_channels = tensor_storage.ne[3] * (tensor_storage.n_dims == 5 ? tensor_storage.ne[4] : 1);
+            patch_embedding_channels = tensor_storage.ne[3];
         }
         if (starts_with(wan_name, "img_emb.")) {
             has_img_emb = true;

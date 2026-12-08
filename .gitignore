@@ -20,7 +20,6 @@ output/
 *.exe
 *.gguf
 output*.png
-output*.avi
 /models*
 *.log
 preview.png

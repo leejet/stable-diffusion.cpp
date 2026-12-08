@@ -5,7 +5,6 @@
 #include <cinttypes>
 #include <map>
 #include <memory>
-#include <stdexcept>
 #include <utility>
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_tensor_utils.h"
@@ -46,7 +45,7 @@ namespace WAN {
         float eps                               = 1e-6f;
         int64_t flf_pos_embed_token_number      = 0;
         int theta                               = 10000;
-        // wan2.1 1.3B: 1536/12, wan2.1/2.2 14B: 5120/40, wan2.2 5B: 3072/24
+        // wan2.1 1.3B: 1536/12, wan2.1/2.2 14B: 5120/40, wan2.2 5B: 3074/24
         std::vector<int> axes_dim = {44, 42, 42};
         int64_t axes_dim_sum      = 128;
 
@@ -958,7 +957,7 @@ namespace WAN {
                 config.out_dim   = 16;
                 config.text_len  = 512;
             } else {
-                throw std::runtime_error("invalid Wan transformer layer count: " + std::to_string(config.num_layers));
+                GGML_ABORT("invalid num_layers(%d) of wan", config.num_layers);
             }
 
             LOG_INFO("%s", desc.c_str());
@@ -985,9 +984,6 @@ namespace WAN {
                                  float vace_strength                             = 1.f,
                                  const sd::Tensor<float>& audio_embed_tensor     = {},
                                  const sd::Tensor<float>& ref_latent_tensor      = {}) {
-            if (context_tensor.empty()) {
-                throw std::invalid_argument("Wan predictions require text conditioning; encode a prompt first");
-            }
             ggml_cgraph* gf = new_graph_custom(WAN_GRAPH_SIZE);
 
             ggml_tensor* x               = make_input(x_tensor);
