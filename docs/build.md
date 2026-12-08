@@ -261,6 +261,11 @@ cmake .. -DSD_METAL=ON
 cmake --build . --config Release
 ```
 
+The Metal backend uses its own kernels for IM2COL, which the VAE convolutions
+use, and for large F32 and F16 copies (CONT and casts) in place of ggml's
+Metal kernels. They produce the same values. Set `SD_METAL_IM2COL_DISABLE=1`
+or `SD_METAL_COPY_DISABLE=1` to use ggml's kernels for comparison.
+
 ## Build with Vulkan
 
 Install Vulkan SDK from https://www.lunarg.com/vulkan-sdk/.
