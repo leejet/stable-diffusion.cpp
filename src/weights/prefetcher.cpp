@@ -1,8 +1,6 @@
 #include "weights/prefetcher.h"
 
 #include <algorithm>
-#include <chrono>
-static double g_dbg_sched_ms=0, g_dbg_seg_ms=0; static size_t g_dbg_calls=0, g_dbg_segs=0;
 
 #include "core/util.h"
 #include "weights/device_residency_manager.h"
@@ -39,8 +37,6 @@ namespace sd::weights {
     }
 
     void WeightPrefetcher::finish(uintptr_t session) {
-        if (g_dbg_calls) LOG_INFO("DBG schedule: %zu calls %.2f ms, %zu segment plans %.2f ms", g_dbg_calls, g_dbg_sched_ms, g_dbg_segs, g_dbg_seg_ms);
-        g_dbg_sched_ms = g_dbg_seg_ms = 0; g_dbg_calls = g_dbg_segs = 0;
         auto end = jobs_.upper_bound({session, SIZE_MAX});
         while (end != jobs_.begin()) {
             const auto it = std::prev(end);
@@ -58,8 +54,6 @@ namespace sd::weights {
                                 size_t workspace_bytes) {
         if (current + 1 >= segments.size())
             return;
-        const auto dbg_t0 = std::chrono::steady_clock::now();
-        struct DbgTimer { std::chrono::steady_clock::time_point t0; ~DbgTimer() { g_dbg_sched_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); ++g_dbg_calls; } } dbg_timer{dbg_t0};
         current_[session] = current;
 
         const auto nearest = std::find_if(segments.begin() + current + 1, segments.end(),
@@ -93,8 +87,6 @@ namespace sd::weights {
         Segment key, const DeviceMemoryRequest& memory, const std::vector<ggml_tensor*>& tensors,
         size_t nearest, const std::vector<std::vector<ggml_tensor*>>& segments,
         bool allow_uploads, size_t workspace_growth) {
-        const auto dbg_s0 = std::chrono::steady_clock::now();
-        struct DbgTimer { std::chrono::steady_clock::time_point t0; ~DbgTimer() { g_dbg_seg_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); ++g_dbg_segs; } } dbg_timer{dbg_s0};
         const auto end = jobs_.upper_bound({key.first, SIZE_MAX});
         const bool allow_files = std::none_of(jobs_.upper_bound(key), end, [](const auto& entry) {
             return entry.second->has_file();
