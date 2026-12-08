@@ -131,7 +131,7 @@ namespace sd::weights {
             if (!state.metadata_validated && !validate_tensor(state))
                 continue;
             entry.read.target = read_target(state, nullptr);
-            if (info.file_publication == PrefetchPublication::HostStorage)
+            if (entry.publication == PrefetchPublication::HostStorage)
                 entry.host_type = params_buffer_type_for(state);
         }
         if (sd_backend_is(compute_backend, "CUDA") || sd_backend_is(compute_backend, "ROCm")) {

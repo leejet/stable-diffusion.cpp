@@ -121,6 +121,8 @@ namespace sd::weights {
         bool wait_host();
         bool adopt_storage(WeightStore& store, const PrefetchPolicy& policy, ggml_backend_buffer_t buffer, const LoadedTensors& tensors);
         LoadedTensors file_tensors() const;
+        // Hands the HostStorage buffer to the store; read-ahead-only copies stay for staging.
+        void retire_adopted_host();
         bool drop_uploads(const std::function<bool(const UploadGroup&)>& matches);
         void erase_entries(PrefetchSource source);
 

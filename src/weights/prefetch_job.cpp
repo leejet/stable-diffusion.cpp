@@ -10,13 +10,10 @@
 #include "ggml-alloc.h"
 
 namespace sd::weights {
-    // Read-ahead-only weights stay host copies for staging, so they can share a batch whose
-    // compute copies are published.
+    // Read-ahead-only weights stay host copies for staging, so they can share any batch. A
+    // HostStorage batch reads them into a separate buffer that its adoption leaves behind.
     static bool shares_batch(PrefetchPublication batch, PrefetchPublication weight) {
-        const auto host_only = [](PrefetchPublication publication) {
-            return publication == PrefetchPublication::ReadAheadOnly || publication == PrefetchPublication::ComputeCopy;
-        };
-        return batch == weight || (host_only(batch) && host_only(weight));
+        return batch == weight || batch == PrefetchPublication::ReadAheadOnly || weight == PrefetchPublication::ReadAheadOnly;
     }
 
     PrefetchPlan plan_prefetch_batch(const std::vector<PrefetchCandidate>& candidates, size_t file_budget) {
@@ -93,6 +90,8 @@ namespace sd::weights {
     struct PrefetchJob::HostBatch {
         std::unique_ptr<ggml_context, decltype(&ggml_free)> context{nullptr, ggml_free};
         std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> read_ahead_context{nullptr, ggml_free};
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> read_ahead_buffer{nullptr, ggml_backend_buffer_free};
         PrefetchReservations::Reservation memory;
         PrefetchReservations::Reservation reading_memory;
         PrefetchPublication publication;
@@ -146,6 +145,21 @@ namespace sd::weights {
         for (; first != last; ++first)
             bytes += std::min(tensor_bytes(type, tensor(*first)), SIZE_MAX - bytes);
         return bytes;
+    }
+
+    static size_t context_bytes(ggml_backend_buffer_type_t type, ggml_context* context) {
+        size_t bytes = 0;
+        for (auto* tensor = context ? ggml_get_first_tensor(context) : nullptr; tensor; tensor = ggml_get_next_tensor(context, tensor))
+            bytes += std::min(tensor_bytes(type, tensor), SIZE_MAX - bytes);
+        return bytes;
+    }
+
+    static void unbind_tensors(ggml_context* context) {
+        for (auto* tensor = context ? ggml_get_first_tensor(context) : nullptr; tensor; tensor = ggml_get_next_tensor(context, tensor)) {
+            tensor->buffer = nullptr;
+            tensor->data = nullptr;
+            tensor->extra = nullptr;
+        }
     }
 
     static size_t device_commit(ggml_backend_t backend, size_t bytes) {
@@ -251,18 +265,26 @@ namespace sd::weights {
         const auto count = std::count_if(first, plan.entries.end(), valid);
         auto host = std::make_unique<HostBatch>();
         host->publication = plan.file_publication;
-        host->context.reset(ggml_init({count * ggml_tensor_overhead(), nullptr, true}));
-        if (!host->context)
+        const bool storage = host->publication == PrefetchPublication::HostStorage;
+        const auto read_ahead = [&](const auto& entry) { return storage && entry.publication == PrefetchPublication::ReadAheadOnly; };
+        const auto separate = std::count_if(first, plan.entries.end(), [&](const auto& entry) { return valid(entry) && read_ahead(entry); });
+        host->context.reset(ggml_init({(count - separate) * ggml_tensor_overhead(), nullptr, true}));
+        if (separate)
+            host->read_ahead_context.reset(ggml_init({separate * ggml_tensor_overhead(), nullptr, true}));
+        if (!host->context || (separate && !host->read_ahead_context))
             return;
 
         std::vector<ThreadedRead> targets;
         std::vector<TensorState*> upload;
+        ggml_backend_buffer_type_t storage_type = nullptr;
         targets.reserve(count);
         for (auto it = first; it != plan.entries.end(); ++it) {
             if (!valid(*it))
                 continue;
             auto* state = it->state;
-            auto* tensor = ggml_dup_tensor(host->context.get(), state->tensor);
+            if (it->publication == PrefetchPublication::HostStorage && !storage_type)
+                storage_type = it->host_type;
+            auto* tensor = ggml_dup_tensor((read_ahead(*it) ? host->read_ahead_context : host->context).get(), state->tensor);
             ggml_set_name(tensor, state->tensor->name);
             auto read = it->read;
             read.target.destination = tensor;
@@ -277,32 +299,39 @@ namespace sd::weights {
         const auto cpu = ggml_backend_cpu_buffer_type();
         const auto scratch = plan.file_scratch;
         auto allocate_host = [&](ggml_backend_buffer_type_t type) {
-            const auto bytes = allocation_bytes(type, targets.begin(), targets.end(),
-                                                [](const auto& target) { return target.target.destination; });
+            const auto main = context_bytes(type, host->context.get());
+            const auto bytes = main + std::min(context_bytes(cpu, host->read_ahead_context.get()), SIZE_MAX - main);
             if (scratch > MAX_WEIGHT_BLOCK_BYTES || bytes > MAX_WEIGHT_BLOCK_BYTES - scratch ||
                 !policy.admit_host(bytes + scratch, 0))
                 return false;
             host->buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(host->context.get(), type));
-            if (host->buffer)
+            if (host->buffer && host->read_ahead_context)
+                host->read_ahead_buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(host->read_ahead_context.get(), cpu));
+            if (host->buffer && (!host->read_ahead_context || host->read_ahead_buffer))
                 return true;
+            host->buffer.reset();
             // Failed multi-buffer allocation can leave tensor bindings to freed buffers.
-            for (const auto& target : targets) {
-                auto* tensor = target.target.destination;
-                tensor->buffer = nullptr;
-                tensor->data = nullptr;
-                tensor->extra = nullptr;
-            }
+            unbind_tensors(host->context.get());
+            unbind_tensors(host->read_ahead_context.get());
             return false;
         };
-        const bool use_pinned = pinned && (host->publication == PrefetchPublication::HostStorage ? first->host_type == pinned : !upload.empty());
+        const bool use_pinned = pinned && (storage ? storage_type == pinned : !upload.empty());
         if ((!use_pinned || !allocate_host(pinned)) && !allocate_host(cpu)) {
             erase_entries(PrefetchSource::File);
             return;
         }
 
-        const auto bytes = ggml_backend_buffer_get_size(host->buffer.get());
+        size_t bytes = 0, pageable = 0;
+        for (auto* buffer : {host->buffer.get(), host->read_ahead_buffer.get()}) {
+            if (!buffer)
+                continue;
+            const auto size = ggml_backend_buffer_get_size(buffer);
+            bytes += size;
+            if (ggml_backend_buffer_get_type(buffer) == cpu)
+                pageable += size;
+        }
         host->memory = resources.reservations.reserve_host(bytes);
-        host->reading_memory = resources.reservations.reserve_read(scratch, ggml_backend_buffer_get_type(host->buffer.get()) == cpu ? bytes : 0);
+        host->reading_memory = resources.reservations.reserve_read(scratch, pageable);
         if (!upload.empty() && ggml_backend_buffer_get_type(host->buffer.get()) == pinned) {
             const auto type = ggml_backend_get_default_buffer_type(backend);
             const auto commit = device_commit(backend, allocation_bytes(type, upload.begin(), upload.end(),
@@ -382,29 +411,32 @@ namespace sd::weights {
     }
 
     bool PrefetchJob::wait_host() {
-        if (!host_ || !host_->read)
-            return host_ && host_->read_succeeded;
-        const auto start = ggml_time_us();
-        try {
-            host_->read_succeeded = host_->read.wait();
-        } catch (const std::exception& error) {
-            LOG_DEBUG("weight prefetch file prefetch failed: %s", error.what());
-        } catch (...) {
-            LOG_DEBUG("weight prefetch file prefetch failed with an unknown exception");
+        if (!host_)
+            return false;
+        if (host_->read) {
+            const auto start = ggml_time_us();
+            try {
+                host_->read_succeeded = host_->read.wait();
+            } catch (const std::exception& error) {
+                LOG_DEBUG("weight prefetch file prefetch failed: %s", error.what());
+            } catch (...) {
+                LOG_DEBUG("weight prefetch file prefetch failed with an unknown exception");
+            }
+            host_->read.reset();
+            for (const auto& group : uploads_) {
+                if (group->source == PrefetchSource::File)
+                    WeightTransfer::wait(group->transfer);
+            }
+            LOG_DEBUG("weight prefetch waited %.2f ms for file prefetch", (ggml_time_us() - start) / 1000.0);
         }
-        host_->read.reset();
-        for (const auto& group : uploads_) {
-            if (group->source == PrefetchSource::File)
-                WeightTransfer::wait(group->transfer);
-        }
-        // A read can finish several segments before its first use. If a source changed since,
-        // the ordinary load path reads it again and reports the change.
+        // A read can finish several segments before its use, and a batch outlives a failed
+        // promotion, so every use checks the sources. If one changed, the ordinary load path
+        // reads it again and reports the change.
         if (host_->read_succeeded &&
             !std::all_of(host_->sources.begin(), host_->sources.end(), ModelLoader::file_unchanged)) {
             LOG_DEBUG("weight prefetch discarded a file prefetch whose model source changed");
             host_->read_succeeded = false;
         }
-        LOG_DEBUG("weight prefetch waited %.2f ms for file prefetch", (ggml_time_us() - start) / 1000.0);
         return host_->read_succeeded;
     }
 
@@ -422,10 +454,19 @@ namespace sd::weights {
     LoadedTensors PrefetchJob::file_tensors() const {
         LoadedTensors tensors;
         for (const auto& [state, entry] : entries_) {
-            if (entry.expected.source == PrefetchSource::File)
+            if (entry.expected.source == PrefetchSource::File && entry.expected.publication == PrefetchPublication::HostStorage)
                 tensors.emplace_back(state, entry.host);
         }
         return tensors;
+    }
+
+    void PrefetchJob::retire_adopted_host() {
+        host_->buffer.release();
+        for (auto it = entries_.begin(); it != entries_.end();)
+            it = it->second.expected.publication == PrefetchPublication::HostStorage ? entries_.erase(it) : std::next(it);
+        host_->publication = PrefetchPublication::ReadAheadOnly;
+        if (!host_->read_ahead_buffer)
+            drop_host();
     }
 
     bool PrefetchJob::promote_host(WeightStore& store, const PrefetchPolicy& policy) {
@@ -433,8 +474,7 @@ namespace sd::weights {
             !has_completed_host_read() || !wait_host() ||
             !adopt_storage(store, policy, host_->buffer.get(), file_tensors()))
             return false;
-        host_->buffer.release();
-        drop_host();
+        retire_adopted_host();
         return true;
     }
 
@@ -463,8 +503,6 @@ namespace sd::weights {
         // Keep host originals bound before publishing compute copies, which swap tensor bindings.
         const bool host_bound = publication == PrefetchPublication::HostStorage &&
                                 adopt_storage(store, policy, host_->buffer.get(), file_tensors());
-        if (host_bound)
-            host_->buffer.release();
         const bool publish_file = file_current && (publication != PrefetchPublication::HostStorage || host_bound);
 
         for (auto& group : uploads_) {
@@ -497,7 +535,9 @@ namespace sd::weights {
         }
         uploads_.clear();
         erase_entries(PrefetchSource::Resident);
-        if (host_bound || entries_.empty())
+        if (host_bound)
+            retire_adopted_host();
+        else if (entries_.empty())
             drop_host();
     }
 
