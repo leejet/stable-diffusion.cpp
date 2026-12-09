@@ -783,8 +783,9 @@ struct AutoEncoderKL : public VAE {
             std::vector<int64_t> stats_shape(static_cast<size_t>(latents.dim()), 1);
             stats_shape[static_cast<size_t>(channel_dim)] = latents.shape()[channel_dim];
 
-            // Upstream statistics are in (patch row, patch column, channel) order.
             if (version == VERSION_IDEOGRAM4_6) {
+                // The upstream (patch row, patch column, channel) tables are stored here
+                // in the VAE's packed order (channel, patch row, patch column).
                 auto mean_tensor = sd::Tensor<float>::from_vector({0.01984364f, 0.02583857f, 0.01924137f, 0.02578168f, 0.10149707f, 0.10190072f, 0.07652984f, 0.07993659f,
                                                                    0.29689495f, 0.28402294f, 0.29956080f, 0.28642181f, 0.27188619f, 0.26952152f, 0.26280570f, 0.26038408f,
                                                                    -0.21445648f, -0.21634675f, -0.22011674f, -0.22459419f, -0.15979549f, -0.17938656f, -0.12715361f, -0.14820155f,

@@ -22,9 +22,9 @@ fn main() {
 
     reference = image::to_f32(image::load(reference_path), channels = 3)
     reference_shape = tensor::shape(reference)
-    reference_width = math::floor(reference_shape[0] / 32) * 32
-    reference_height = math::floor(reference_shape[1] / 32) * 32
-    pixels = tensor::interpolate(reference, size = [reference_width, reference_height], mode = "bicubic")
+    aligned_size = [math::floor(reference_shape[0] / 32) * 32, math::floor(reference_shape[1] / 32) * 32]
+    reference_size = tensor::maximum(tensor::vector(aligned_size, dtype = "i64"), tensor::full([2], 32, dtype = "i64"))
+    pixels = tensor::interpolate(reference, size = reference_size, mode = "bicubic")
     rng = make_rng("cuda", seed = seed)
     reference_latent = vae_to_dit_latents(vae, vae_encode(vae, pixels, posterior = "mode", rng = rng))
 
