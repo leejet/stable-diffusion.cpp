@@ -490,13 +490,23 @@ configured defaults.
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--listen-ip <ip>` | `127.0.0.1` | Server listen address |
-| `--listen-port <port>` | `1234` | Server listen port |
+| `--listen-ip <ip>` | `127.0.0.1` | Server listen address, or a Unix domain socket path ending in `.sock` |
+| `--listen-port <port>` | `1234` | Server listen port (ignored for Unix domain sockets) |
 | `--dgl-dir <path>` | `dgl` | Script directory for the DGL editor |
 | `--output-dir <path>` | `output` | Directory for DGL writes and output previews |
 | `--no-media-view` | Off | Disable the media view endpoint |
 | `--max-pending-jobs <count>` | `64` | Maximum async jobs queued or generating |
 | `--completed-ttl-seconds <seconds>` | `600` | Retention time for completed async jobs |
+
+To serve over a Unix domain socket, pass a path ending in `.sock`, for example
+`--listen-ip /tmp/sd.sock`, and connect with
+`curl --unix-socket /tmp/sd.sock http://localhost/`. A path starting with `@`
+is bound as `./@name.sock` relative to the current directory, not as a Linux
+abstract socket. The server removes the socket file it created when stopped
+with Ctrl+C, `SIGTERM` or `SIGHUP`, or on Windows when its console window is
+closed. If that file has been replaced in the meantime, it is left alone. If a
+file already exists at the path, for example after the server was killed,
+startup fails with an error. Remove the file once no server is using it.
 
 ### Access
 
