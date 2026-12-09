@@ -170,17 +170,17 @@ Pass `--autodl on` to fetch missing files declared with a SHA-256 digest in
 Existing regular files are reused, and `--check` stays offline. HTTPS downloads
 require [OpenSSL support](../../docs/build.md#openssl-support).
 
-Run the SD 1.5 example from the build directory. It downloads to
-`../models/checkpoints`, so authorize `../models` for downloads.
+Run the SD 1.5 example from the repository root. It downloads to
+`models/checkpoints/` and saves the result under `output/`.
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\sd\sd1-5-txt2img.dgl `
-  --autodl on --allow-download-dir ..\models
+New-Item -ItemType Directory -Force output | Out-Null
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd\sd1-5-txt2img.dgl --autodl on
 ```
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/sd/sd1-5-txt2img.dgl \
-  --autodl on --allow-download-dir ../models
+mkdir -p output
+./build/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --autodl on
 ```
 
 Downloads can write under the working directory by default. Repeat

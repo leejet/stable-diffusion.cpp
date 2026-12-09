@@ -45,7 +45,7 @@ entries and their guide links in the project README.
 
 Use **DGL** for the language name in headings, prose, link text, UI labels,
 comments, logs, and diagnostics. Preserve literal spellings in commands, files,
-paths, and protocol or metadata fields, such as `-M dgl`, `.dgl`, `docs/dgl/`,
+paths, and protocol or metadata fields, such as `-M dgl`, `.dgl`, `dgl-templates/`,
 and the metadata key `dgl`. Code identifiers follow their existing naming style,
 such as `sd_dgl_run`, `sd::dgl`, `SD_DGL_VALUE_TENSOR`, and `DglWorkspace`.
 
@@ -79,9 +79,11 @@ omitting other sections when they have no content:
 
 Follow the [model example conventions](docs/models/README.md#example-conventions)
 for working directories and shell syntax. Provide Windows PowerShell and
-Linux/macOS forms of executable examples, using `.\bin\Release\sd-cli.exe` and
-`./bin/sd-cli` respectively from the build directory. Use the corresponding
-server paths for Web UI startup. Keep backend-specific examples clearly labeled.
+Linux/macOS forms of executable examples. Run DGL templates from the repository
+root using `.\build\bin\Release\sd-cli.exe` or `./build/bin/sd-cli`. Run legacy
+CLI examples from the build directory using `.\bin\Release\sd-cli.exe` or
+`./bin/sd-cli`. Use the corresponding server paths for Web UI startup. Keep
+backend-specific examples clearly labeled.
 Use multiline commands with mode and
 model components first, followed by inputs/prompts, sampling settings, dimensions,
 other model options, memory/backend options, and output/seed settings. Preserve
