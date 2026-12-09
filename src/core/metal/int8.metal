@@ -73,7 +73,7 @@ kernel void sd_i8_quantize(device const float* input [[buffer(0)]],
 }
 
 struct LoRAMergeParams {
-    uint k, rows, scalar;
+    uint k, rows, scalar, rounding_seed;
 };
 
 struct LoRARowStats {
@@ -142,6 +142,16 @@ kernel void sd_i8_lora_summary(device const LoRARowStats* stats [[buffer(0)]],
     }
 }
 
+static float stochastic_round_lora(float value, uint seed, uint index) {
+    uint bits = seed + index;
+    bits      = (bits ^ (bits >> 16)) * 0x7feb352du;
+    bits      = (bits ^ (bits >> 15)) * 0x846ca68bu;
+    bits ^= bits >> 16;
+    const float random = float(bits >> 8) * (1.f / 16777216.f);
+    const float lower  = floor(value);
+    return lower + float(random < value - lower);
+}
+
 kernel void sd_i8_lora_quantize(device const char* weight [[buffer(0)]],
                                 device const float* old_scales [[buffer(1)]],
                                 device const float* merged [[buffer(2)]],
@@ -160,7 +170,12 @@ kernel void sd_i8_lora_quantize(device const char* weight [[buffer(0)]],
     const ulong base = ulong(row) * p.k;
     for (uint col = tid; col < p.k; col += 256) {
         const ulong i = base + col;
-        output[i]     = changed ? (scale == 0.f ? 0 : char(clamp(rint(merged[i] / scale), -127.f, 127.f))) : weight[i];
+        if (changed) {
+            const float value = scale == 0.f ? 0.f : stochastic_round_lora(merged[i] / scale, p.rounding_seed, uint(i));
+            output[i]         = char(clamp(value, -127.f, 127.f));
+        } else {
+            output[i] = weight[i];
+        }
     }
 }
 
