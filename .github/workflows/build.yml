@@ -355,7 +355,7 @@ jobs:
           mkdir build
           cd build
           cmake .. -DGGML_AVX2=ON -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DSD_BUILD_SHARED_LIBS=ON \
-            -DSD_OPENSSL=ON -DSD_BUILD_BORINGSSL=ON
+            -DSD_METAL=ON -DSD_OPENSSL=ON -DSD_BUILD_BORINGSSL=ON
           cmake --build . --config Release
           for exe in bin/sd-cli bin/sd-server; do
             lipo "$exe" -verify_arch arm64 x86_64
