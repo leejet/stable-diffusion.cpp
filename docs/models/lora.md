@@ -74,24 +74,30 @@ The example loads `../models/loras/marblesh.safetensors` or
 
 ### LoRA apply mode
 
-There are two ways to apply LoRA: **immediately** and **at_runtime**. You can specify it using the `--lora-apply-mode` parameter.
+Set `--lora-apply-mode` to `auto` (default), `merge`, or `forward`.
+`merge` combines LoRA with the affected model weights on first use and caches
+the merged weights. `forward` keeps the adapter separate and applies it in the
+forward graph. For scripts, see [DGL LoRA combinations](../dgl.md#lora-combinations).
 
-The default **auto** mode chooses **immediately** for unquantized and INT8
-tensorwise weights on the compute backend without row splitting. It chooses
-**at_runtime** for other quantized formats, offloaded weights, or row-split
-weights. For scripts, see
-[DGL LoRA combinations](../dgl.md#lora-combinations).
+The deprecated names `immediately` (use `merge`) and `at_runtime` (use
+`forward`) are still accepted and will be removed in a future release.
 
-The **immediately** mode may have precision and compatibility issues with quantized parameters, but it usually offers faster inference speed and, in some cases, lower memory usage.
-For INT8 tensorwise and convrot weights, **immediately** merges and requantizes
-the affected weights with seeded stochastic rounding. This preserves the effect
+`auto` chooses `merge` for unquantized and INT8 tensorwise weights on the
+compute backend without row splitting. It chooses `forward` for other
+quantized formats, offloaded weights, or row-split weights.
+
+`merge` usually speeds up inference and can reduce memory usage. Its precision
+and compatibility depend on the weight format and backend.
+For INT8 tensorwise and convrot weights, `merge` requantizes the affected
+weights with seeded stochastic rounding. This preserves the effect
 of updates smaller than one INT8 step on average. See the
 [INT8 convrot guide](../guides/int8_convrot.md).
-When the weights fill the `--max-vram` budget, **immediately** can merge a few
+When the weights fill the `--max-vram` budget, `merge` can process a few
 weights at a time. Merged weights that have to leave VRAM use temporary RAM,
 including with `--params-backend disk`. If the merge cannot fit, increasing the
-memory budget or choosing **at_runtime** can help.
-In contrast, the **at_runtime** mode provides better compatibility and higher precision, but inference may be slower and memory usage may be higher in some cases.
+memory budget or choosing `forward` can help.
+`forward` supports more weight formats and can preserve more precision.
+It can also increase inference time and memory usage.
 
 ## Notes and limitations
 

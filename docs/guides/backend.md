@@ -136,10 +136,8 @@ GGML does not expose exact shard allocation sizes, the managed budget currently
 counts a split buffer's full size on each participating device. This is a
 conservative bound and can reject otherwise feasible layouts.
 
-Direct ("immediately") LoRA application cannot patch row-split tensors; with
-`--split-mode row` the automatic LoRA mode selects runtime application, and an
-explicit `--lora-apply-mode immediately` skips the split tensors with a
-warning.
+LoRA mode `merge` cannot patch row-split tensors. With `--split-mode row`,
+`--lora-apply-mode auto` selects `forward`.
 
 ## Automatic placement (`--auto-fit on|off`)
 
@@ -477,14 +475,14 @@ weight takes the highest location on its chain with free capacity, leaving a
 2 GiB compute reserve on GPUs, without releasing resident weights. Weights that
 do not fit load on first use.
 
-Weights with an immediately applied LoRA follow the same chain. Releasing a
+Weights with a merged LoRA follow the same chain. Releasing a
 merged weight to disk discards the merge, and the next use merges again. When
-immediate LoRA application stages a separate compute copy of shared weights,
+LoRA merging stages a separate compute copy of shared weights,
 the unmerged originals also follow the chain; if no location can hold them,
 compute copies load from the model file. Later LoRA variants reuse cached
 originals when available. When merged copies are released from the GPU,
 available RAM can cache them for later use unless the weights prefer disk.
-During a batched immediate merge, disk-resident weights can use temporary RAM
+During a batched LoRA merge, disk-resident weights can use temporary RAM
 to retain their merged values until the graph's weights are ready.
 
 Per-module assignments can be mixed:

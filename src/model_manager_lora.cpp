@@ -84,7 +84,7 @@ bool ModelManager::merge_candidates(Resource& resource,
                 if (!resource.warned_split_lora_skip_) {
                     LOG_WARN(
                         "model manager skipping direct lora application to row-split tensors "
-                        "(use --lora-apply-mode at_runtime with row split)");
+                        "(use --lora-apply-mode forward with row split)");
                     resource.warned_split_lora_skip_ = true;
                 }
                 commit({state});

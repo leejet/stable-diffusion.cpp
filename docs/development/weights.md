@@ -181,8 +181,8 @@ when a compute copy already holds it. Pins and protection of the weight do not
 keep a superseded copy. Originals that need a separate merged copy are
 allocated in storage blocks of their own, so a block of superseded originals
 never also holds weights the graph reads in place. On the device, the adapter
-weights of immediate LoRAs count as superseded while no merge uses them: they
-only feed merges, which load them again.
+weights in LoRA `merge` mode count as superseded while no merge uses them.
+They only feed merges, which load them again.
 
 ## Planner
 

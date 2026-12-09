@@ -167,8 +167,8 @@ namespace sd::weights {
             leases.held = true;
             if (const auto* missing = unmerged_weight(states)) {
                 LOG_ERROR(
-                    "immediate LoRA lost the merged copy of '%s': not enough RAM to keep merged weights off the device "
-                    "(raise --max-ram or use --lora-apply-mode at_runtime)",
+                    "not enough RAM to retain the LoRA-merged weight '%s' off the device "
+                    "(raise --max-ram or use --lora-apply-mode forward)",
                     missing->name.c_str());
                 return AllocStatus::Failed;
             }
@@ -247,7 +247,7 @@ namespace sd::weights {
             }
             return capacity_failure ? AllocStatus::DeviceAllocFailed : AllocStatus::Failed;
         };
-        LOG_INFO("merging immediate LoRA in batches to fit device memory (%zu targets)", units.size());
+        LOG_INFO("merging LoRA in batches to fit device memory (%zu targets)", units.size());
         while (!batches.empty()) {
             const auto [first, end] = batches.front();
             batches.pop_front();
@@ -265,13 +265,13 @@ namespace sd::weights {
             if (status != AllocStatus::DeviceAllocFailed)
                 return status;
             if (end - first == 1) {
-                LOG_ERROR("immediate LoRA does not fit in device memory: %s", capacity_error.c_str());
+                LOG_ERROR("LoRA merge does not fit in device memory: %s", capacity_error.c_str());
                 return status;
             }
             const size_t middle = first + (end - first) / 2;
             batches.emplace_front(middle, end);
             batches.emplace_front(first, middle);
-            LOG_INFO("merging immediate LoRA %zu targets at a time", middle - first);
+            LOG_INFO("merging LoRA for %zu targets at a time", middle - first);
         }
         return ensure_copies(states);
     }
