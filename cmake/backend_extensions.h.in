@@ -6,6 +6,7 @@
 void sd_ggml_register_metal_i8(ggml_backend_dev_t device);
 void sd_ggml_register_metal_im2col(ggml_backend_dev_t device);
 void sd_ggml_register_metal_copy(ggml_backend_dev_t device);
+void sd_ggml_register_metal_rope(ggml_backend_dev_t device);
 
 void sd_ggml_register_vulkan_rope(ggml_backend_dev_t device);
 void sd_ggml_register_vulkan_i8(ggml_backend_dev_t device);
