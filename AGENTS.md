@@ -97,7 +97,9 @@ documentation.
 
 * `docs/` - documentation for supported models, build options, behavior, and
   workflows; start from `docs/README.md`.
-* `docs/dgl/` - runnable DGL examples grouped by model.
+* `docs/dgl/` - index and run instructions for DGL examples.
+* `dgl-templates/` - runnable DGL examples grouped by model and shipped as
+  built-in Web UI templates.
 * `docs/models/` - model and component usage guides, including LoRAs, adapters,
   auxiliary models, and model-specific examples.
 * `docs/guides/` - shared usage workflows, configuration, and performance guides.

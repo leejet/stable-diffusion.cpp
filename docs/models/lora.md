@@ -21,23 +21,23 @@ See [Web UI guide](../../examples/server/README.md#web-ui) for the shared workfl
 
 | Example | Description |
 | --- | --- |
-| [SD 1.5 with LoRA](../dgl/lora/sd1-5-lora.dgl) | Apply the same LoRA to the UNet and text encoder. |
+| [SD 1.5 with LoRA](../../dgl-templates/lora/sd1-5-lora.dgl) | Apply the same LoRA to the UNet and text encoder. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\lora\sd1-5-lora.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\lora\sd1-5-lora.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/lora/sd1-5-lora.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/lora/sd1-5-lora.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

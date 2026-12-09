@@ -65,53 +65,53 @@ CLI and C API generation through dgl.
 
 | Example | Description |
 | --- | --- |
-| [Text to video, 1.3B](../dgl/wan/wan2-1-t2v-1-3b.dgl) | Wan 2.1 T2V. |
-| [Text to video, 14B](../dgl/wan/wan2-1-t2v-14b.dgl) | Wan 2.1 T2V. |
-| [Image to video, 14B](../dgl/wan/wan2-1-i2v-14b.dgl) | Wan 2.1 I2V, 480p. |
-| [First/last-frame conditioning, 14B](../dgl/wan/wan2-1-first-last-frame-14b.dgl) | Wan 2.1 FLF2V, 720p. |
+| [Text to video, 1.3B](../../dgl-templates/wan/wan2-1-t2v-1-3b.dgl) | Wan 2.1 T2V. |
+| [Text to video, 14B](../../dgl-templates/wan/wan2-1-t2v-14b.dgl) | Wan 2.1 T2V. |
+| [Image to video, 14B](../../dgl-templates/wan/wan2-1-i2v-14b.dgl) | Wan 2.1 I2V, 480p. |
+| [First/last-frame conditioning, 14B](../../dgl-templates/wan/wan2-1-first-last-frame-14b.dgl) | Wan 2.1 FLF2V, 720p. |
 
 #### Wan 2.2
 
 | Example | Description |
 | --- | --- |
-| [Text to video, A14B](../dgl/wan/wan2-2-t2v-a14b.dgl) | Switch between high- and low-noise experts. |
-| [Image to video, A14B](../dgl/wan/wan2-2-i2v-a14b.dgl) | Use the matching I2V experts. |
-| [Speech to video, 14B](../dgl/wan/wan2-2-s2v-14b.dgl) | Condition a speaker image with audio features. |
-| [Single-image generation, A14B](../dgl/wan/wan2-2-t2v-a14b-image.dgl) | Run T2V experts with one output frame. |
-| [Text to video with LoRA](../dgl/wan/wan2-2-t2v-a14b-lora.dgl) | Patch the diffusion experts before sampling. |
-| [TI2V 5B: text to video](../dgl/wan/wan2-2-ti2v-5b-txt2video.dgl) | Generate without an initial image. |
-| [TI2V 5B: image to video](../dgl/wan/wan2-2-ti2v-5b-img2video.dgl) | Condition the initial frame. |
-| [FastWan TI2V 5B: text to video](../dgl/wan/wan2-2-ti2v-5b-fastwan-txt2video.dgl) | Three-step preset with Q8_0 weights. |
-| [FastWan TI2V 5B: image to video](../dgl/wan/wan2-2-ti2v-5b-fastwan-img2video.dgl) | Three-step preset with Wan first-frame conditioning. |
-| [First/last-frame conditioning, A14B](../dgl/wan/wan2-2-first-last-frame-a14b.dgl) | Use the Wan 2.2 I2V experts. |
+| [Text to video, A14B](../../dgl-templates/wan/wan2-2-t2v-a14b.dgl) | Switch between high- and low-noise experts. |
+| [Image to video, A14B](../../dgl-templates/wan/wan2-2-i2v-a14b.dgl) | Use the matching I2V experts. |
+| [Speech to video, 14B](../../dgl-templates/wan/wan2-2-s2v-14b.dgl) | Condition a speaker image with audio features. |
+| [Single-image generation, A14B](../../dgl-templates/wan/wan2-2-t2v-a14b-image.dgl) | Run T2V experts with one output frame. |
+| [Text to video with LoRA](../../dgl-templates/wan/wan2-2-t2v-a14b-lora.dgl) | Patch the diffusion experts before sampling. |
+| [TI2V 5B: text to video](../../dgl-templates/wan/wan2-2-ti2v-5b-txt2video.dgl) | Generate without an initial image. |
+| [TI2V 5B: image to video](../../dgl-templates/wan/wan2-2-ti2v-5b-img2video.dgl) | Condition the initial frame. |
+| [FastWan TI2V 5B: text to video](../../dgl-templates/wan/wan2-2-ti2v-5b-fastwan-txt2video.dgl) | Three-step preset with Q8_0 weights. |
+| [FastWan TI2V 5B: image to video](../../dgl-templates/wan/wan2-2-ti2v-5b-fastwan-img2video.dgl) | Three-step preset with Wan first-frame conditioning. |
+| [First/last-frame conditioning, A14B](../../dgl-templates/wan/wan2-2-first-last-frame-a14b.dgl) | Use the Wan 2.2 I2V experts. |
 
 #### VACE
 
 | Example | Description |
 | --- | --- |
-| [VACE 1.3B: text to video](../dgl/wan/wan2-1-vace-1-3b-txt2video.dgl) | Generate without control frames. |
-| [VACE 1.3B: reference to video](../dgl/wan/wan2-1-vace-1-3b-ref2video.dgl) | Condition a reference image. |
-| [VACE 1.3B: video to video](../dgl/wan/wan2-1-vace-1-3b-video2video.dgl) | Condition control frames. |
-| [VACE 14B: text to video](../dgl/wan/wan2-1-vace-14b-txt2video.dgl) | Generate without control frames. |
-| [VACE 14B: reference to video](../dgl/wan/wan2-1-vace-14b-ref2video.dgl) | Condition a reference image. |
-| [VACE 14B: video to video](../dgl/wan/wan2-1-vace-14b-video2video.dgl) | Condition control frames. |
-| [VACE Fun A14B: reference to video](../dgl/wan/wan2-2-vace-fun-a14b-ref2video.dgl) | Use Wan 2.2 VACE experts. |
+| [VACE 1.3B: text to video](../../dgl-templates/wan/wan2-1-vace-1-3b-txt2video.dgl) | Generate without control frames. |
+| [VACE 1.3B: reference to video](../../dgl-templates/wan/wan2-1-vace-1-3b-ref2video.dgl) | Condition a reference image. |
+| [VACE 1.3B: video to video](../../dgl-templates/wan/wan2-1-vace-1-3b-video2video.dgl) | Condition control frames. |
+| [VACE 14B: text to video](../../dgl-templates/wan/wan2-1-vace-14b-txt2video.dgl) | Generate without control frames. |
+| [VACE 14B: reference to video](../../dgl-templates/wan/wan2-1-vace-14b-ref2video.dgl) | Condition a reference image. |
+| [VACE 14B: video to video](../../dgl-templates/wan/wan2-1-vace-14b-video2video.dgl) | Condition control frames. |
+| [VACE Fun A14B: reference to video](../../dgl-templates/wan/wan2-2-vace-fun-a14b-ref2video.dgl) | Use Wan 2.2 VACE experts. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+the repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\wan\wan2-1-t2v-1-3b.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\wan\wan2-1-t2v-1-3b.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/wan/wan2-1-t2v-1-3b.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/wan/wan2-1-t2v-1-3b.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`
