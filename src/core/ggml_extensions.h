@@ -202,6 +202,7 @@ bool sd_ggml_sage_mask_class_describe(const ggml_tensor* node, SDSageMaskClassPa
 struct SDSolAttentionParams {
     float scale;
     float tau;
+    int64_t exact_prefix;
 };
 
 struct SDWindowAttentionParams {

@@ -374,6 +374,20 @@ The C API exposes the same inputs through `ref_images`, `ref_videos`, and
 the `ref_audios` video-option key. Each `sd_video_t` supplies its own
 frame rate and optional soundtrack; non-24-fps inputs are resampled internally.
 
+#### Sol-Attn
+
+Add `--attn-type diffusion=sol` to use Sol-Attn for the MiniMax H3 video diffusion
+transformer. In DGL, pass `attn_type = "sol"` to `load_dit`. The CUDA build needs
+patched GGML, CUDA Toolkit 12 or newer, and a compiled target matching an NVIDIA
+GPU with compute capability 8.0 or newer.
+
+Sol-Attn approximates part of the attention over video tokens with block
+summaries. Selected blocks, including the packed conditioning prefix, use
+token-level INT8 attention. Output can differ from FlashAttention with the
+same seed. Unsupported layers and devices use FlashAttention when available.
+With segmented execution, the model can retry with tiled FlashAttention if the
+Sol-Attn graph exceeds the device memory budget.
+
 #### Sol-H3-VAE decoding
 
 Pass a [Sol-H3-VAE checkpoint](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main/vae)
