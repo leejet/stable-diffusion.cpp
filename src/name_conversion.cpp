@@ -1950,6 +1950,15 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
         }
     }
 
+    if (version == VERSION_IDEOGRAM4_6) {
+        static const std::set<std::string> blocks{
+            "input_proj", "ref_latent_proj", "llm_cond_norm", "llm_cond_proj", "t_embedding", "adaln_proj",
+            "embed_image_indicator", "reference_latent_indicator", "layers", "final_layer"};
+        if (blocks.count(name.substr(0, name.find('.')))) {
+            name = "model.diffusion_model." + name;
+        }
+    }
+
     if (version == VERSION_FIBO2 || version == VERSION_QWEN_IMAGE_2_1 || version == VERSION_MOSS_IMAGE ||
         version == VERSION_IRIS || sd_version_is_flux3(version) || sd_version_is_lingbot_video(version) ||
         sd_version_is_ideogram4(version) || sd_version_is_sefi_image(version) || sd_version_is_boogu_image(version) ||

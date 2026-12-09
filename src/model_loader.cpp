@@ -501,6 +501,13 @@ SDVersion ModelLoader::get_sd_version() const {
     bool has_distilled_guidance      = false;
     bool has_sdxl_add_embedding      = false;
 
+    for (const std::string prefix : {"", "model.diffusion_model.", "diffusion_model.", "transformer."}) {
+        if (tensor_storage_map.count(prefix + "reference_latent_indicator.weight") &&
+            tensor_storage_map.count(prefix + "ref_latent_proj.weight")) {
+            return VERSION_IDEOGRAM4_6;
+        }
+    }
+
     for (auto& [name, tensor_storage] : tensor_storage_map) {
         if (tensor_storage.name.find("model.diffusion_model.double_blocks.") != std::string::npos ||
             tensor_storage.name.find("model.diffusion_model.single_transformer_blocks.") != std::string::npos) {
