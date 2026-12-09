@@ -1,7 +1,7 @@
 #ifndef __SD_BACKEND_FIT_H__
 #define __SD_BACKEND_FIT_H__
 
-#include "stable-diffusion.h"
+#include "ggml.h"
 
 namespace sd {
     struct TilingConfig;
