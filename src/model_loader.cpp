@@ -623,14 +623,7 @@ SDVersion ModelLoader::get_sd_version() const {
             tensor_storage_map.count("model.diffusion_model.modulation_cores.adaln_img.weight")) {
             return VERSION_IRIS;
         }
-        auto wan_name = tensor_storage.name;
-        for (const auto* prefix : {"model.diffusion_model.", "diffusion_model.", "transformer.", "unet."}) {
-            if (starts_with(wan_name, prefix)) {
-                wan_name.erase(0, strlen(prefix));
-                break;
-            }
-        }
-        if (wan_name == "blocks.0.cross_attn.norm_k.weight" || wan_name == "blocks.0.attn1.norm_k.weight") {
+        if (tensor_storage.name.find("model.diffusion_model.blocks.0.cross_attn.norm_k.weight") != std::string::npos) {
             is_wan = true;
         }
         if (tensor_storage.name.find("casual_audio_encoder.weights") != std::string::npos ||
@@ -641,10 +634,10 @@ SDVersion ModelLoader::get_sd_version() const {
         if (tensor_storage.name.find("model.diffusion_model.patch_embedder.weight") != std::string::npos) {
             return VERSION_LINGBOT_VIDEO;
         }
-        if (wan_name == "patch_embedding.weight") {
+        if (tensor_storage.name.find("model.diffusion_model.patch_embedding.weight") != std::string::npos) {
             patch_embedding_channels = tensor_storage.ne[3];
         }
-        if (starts_with(wan_name, "img_emb.")) {
+        if (tensor_storage.name.find("model.diffusion_model.img_emb") != std::string::npos) {
             has_img_emb = true;
         }
         if (tensor_storage.name.find("model.diffusion_model.input_blocks.") != std::string::npos ||
@@ -722,6 +715,13 @@ SDVersion ModelLoader::get_sd_version() const {
             return VERSION_WAN2_2_TI2V;
         }
         return VERSION_WAN2;
+    }
+    for (const std::string prefix : {"", "model.diffusion_model.", "diffusion_model.", "transformer.", "unet."}) {
+        const auto patch = tensor_storage_map.find(prefix + "patch_embedding.weight");
+        if (patch != tensor_storage_map.end() && patch->second.ne[3] == 147456 &&
+            tensor_storage_map.count(prefix + "blocks.0.attn1.norm_k.weight")) {
+            return VERSION_WAN2_2_TI2V;
+        }
     }
     bool is_inpaint = input_block_weight.ne[2] == 9;
     bool is_ip2p    = input_block_weight.ne[2] == 8;
