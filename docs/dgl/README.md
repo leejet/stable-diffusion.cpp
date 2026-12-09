@@ -56,7 +56,7 @@ and [NumPy tensor files](../dgl.md#tensor-files).
 | [FLUX.2 Klein 9B](../models/flux2.md) | [Text to image](../../dgl-templates/flux2/flux2-klein-9b-txt2img.dgl) · [Image editing](../../dgl-templates/flux2/flux2-klein-9b-edit.dgl) · [Base text to image](../../dgl-templates/flux2/flux2-klein-base-9b-txt2img.dgl) |
 | [FLUX.3 Image](../models/flux3.md) | [Klein: text to image](../../dgl-templates/flux3/flux3-image-klein-txt2img.dgl) · [Klein: image editing](../../dgl-templates/flux3/flux3-image-klein-edit.dgl) · [Klein Base: text to image](../../dgl-templates/flux3/flux3-image-klein-base-txt2img.dgl) |
 | [HiDream-O1-Image](../models/hidream_o1_image.md) | [Text to image](../../dgl-templates/hidream_o1_image/hidream-o1-image-dev-txt2img.dgl) |
-| [Ideogram4](../models/ideogram4.md) | [Text to image](../../dgl-templates/ideogram4/ideogram4-txt2img.dgl) |
+| [Ideogram 4 and 4.6](../models/ideogram4.md) | [4 text to image](../../dgl-templates/ideogram4/ideogram4-txt2img.dgl), [4.6 text to image](../../dgl-templates/ideogram4/ideogram4-6-txt2img.dgl), [4.6 reference editing](../../dgl-templates/ideogram4/ideogram4-6-edit.dgl) |
 | [Iris-3B](../models/iris.md) | [Text to image](../../dgl-templates/iris/iris-3b-txt2img.dgl) |
 | [FLUX.1 Kontext](../models/kontext.md) | [Edit with FLUX.1 Kontext dev](../../dgl-templates/kontext/flux1-kontext-dev-edit.dgl) |
 | [Krea2](../models/krea2.md) | [Raw text to image](../../dgl-templates/krea2/krea2-raw-txt2img.dgl) |

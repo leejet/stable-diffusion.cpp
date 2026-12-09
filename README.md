@@ -15,6 +15,7 @@ API and command-line option may change frequently.***
 
 ## 🔥Important News
 
+* **2026/12/10** 🚀 stable-diffusion.cpp adds **Day-0 support for [Ideogram 4.6 dev](./docs/models/ideogram4.md#ideogram-46-dev)**
 * **2026/11/11** 🚀 stable-diffusion.cpp adds **Day-0 support for MiniMax-H3-Image**
 * **2026/10/16** 🚀 stable-diffusion.cpp adds **Day-0 support for MOSS-Image-Base / MOSS-Image-SFT**
 * **2026/10/16** 🚀 stable-diffusion.cpp adds **Day-0 support for FLUX.3 Image Klein / Klein Base**
@@ -72,7 +73,7 @@ API and command-line option may change frequently.***
     - [Mage-Flow](./docs/models/mage_flow.md)
     - [SeFi-Image](./docs/models/sefi_image.md)
     - [HiDream-O1-Image](./docs/models/hidream_o1_image.md)
-    - [Ideogram4](./docs/models/ideogram4.md)
+    - [Ideogram 4](./docs/models/ideogram4.md) and [Ideogram 4.6 dev](./docs/models/ideogram4.md#ideogram-46-dev)
     - [LLaDA-Image](./docs/models/llada_image.md)
     - [Ming-Image Design](./docs/models/ming_image.md)
     - [PixArt](./docs/models/pixart.md)

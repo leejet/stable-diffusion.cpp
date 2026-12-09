@@ -58,7 +58,7 @@ variant; a VAE or TAE selection must match that model.
 - [FLUX.2](flux2.md)
 - [FLUX.3 Image](flux3.md)
 - [HiDream-O1-Image](hidream_o1_image.md)
-- [Ideogram4](ideogram4.md)
+- [Ideogram 4 and 4.6](ideogram4.md)
 - [Iris-3B](iris.md)
 - [Krea2](krea2.md)
 - [Lens](lens.md)
