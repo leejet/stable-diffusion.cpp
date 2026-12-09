@@ -1000,7 +1000,8 @@ struct LoraModel : public GGMLRunner {
 
     ggml_cgraph* build_lora_graph(const std::map<std::string, ggml_tensor*>& model_tensors,
                                   const std::set<std::string>& model_tensor_names,
-                                  const std::map<ggml_tensor*, LoraInt8Weight>& int8_weights) {
+                                  const std::map<ggml_tensor*, LoraInt8Weight>& int8_weights,
+                                  uint32_t adapter_index) {
         const size_t lora_graph_size = LORA_GRAPH_BASE_SIZE + lora_tensors.size() * 10 + int8_weights.size() * 12;
         ggml_cgraph* gf              = ggml_new_graph_custom(compute_ctx, lora_graph_size, false);
 
@@ -1024,7 +1025,7 @@ struct LoraModel : public GGMLRunner {
             if (int8 != int8_weights.end()) {
                 if (diff->type != GGML_TYPE_F32)
                     diff = ggml_ext_cast_f32(&runner_ctx, diff);
-                auto* merged = build_lora_int8_merge(compute_ctx, model_tensor, int8->second, diff);
+                auto* merged = build_lora_int8_merge(compute_ctx, model_tensor, int8->second, diff, model_tensor_name, adapter_index);
                 if (!merged) {
                     LOG_ERROR("invalid INT8 LoRA merge layout for '%s'", model_tensor_name.c_str());
                     return nullptr;
@@ -1073,10 +1074,11 @@ struct LoraModel : public GGMLRunner {
                SDVersion version,
                int n_threads,
                bool warn_unused                                           = true,
-               const std::map<ggml_tensor*, LoraInt8Weight>& int8_weights = {}) {
+               const std::map<ggml_tensor*, LoraInt8Weight>& int8_weights = {},
+               uint32_t adapter_index                                     = 0) {
         applied_lora_tensors.clear();
         auto get_graph = [&]() {
-            return build_lora_graph(model_tensors, model_tensor_names, int8_weights);
+            return build_lora_graph(model_tensors, model_tensor_names, int8_weights, adapter_index);
         };
         auto read_outputs = [&]() {
             for (const auto& [weight, status] : int8_merge_status) {

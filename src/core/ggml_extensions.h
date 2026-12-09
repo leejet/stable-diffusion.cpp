@@ -123,11 +123,16 @@ struct SDI8LoRARowStats {
     uint32_t changed;
 };
 
+struct SDI8LoRAMergeAttributes {
+    int32_t group;
+    uint32_t rounding_seed;
+};
+
 struct SDI8LoRAMerge {
     const ggml_tensor* weight;
     const ggml_tensor* scale;
     const ggml_tensor* diff;
-    int32_t group;
+    SDI8LoRAMergeAttributes attributes;
 
     bool scalar_scale() const { return ggml_nelements(scale) == 1; }
     size_t scale_offset() const { return sizeof(uint32_t); }

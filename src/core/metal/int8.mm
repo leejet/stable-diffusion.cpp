@@ -265,7 +265,7 @@ namespace sd_metal {
     }
 
     struct LoRAMergeParams {
-        uint32_t k, rows, scalar;
+        uint32_t k, rows, scalar, rounding_seed;
     };
     static bool lora_supports(ggml_backend_dev_t, const ggml_tensor* dst, void*) {
         SDI8LoRAMerge op;
@@ -284,7 +284,7 @@ namespace sd_metal {
         if (!sd_ggml_i8_lora_merge_describe(e.node, &op))
             return GGML_STATUS_FAILED;
         auto* kernels           = e.kernels;
-        const LoRAMergeParams p = {uint32_t(op.weight->ne[0]), uint32_t(op.weight->ne[1]), op.scalar_scale()};
+        const LoRAMergeParams p = {uint32_t(op.weight->ne[0]), uint32_t(op.weight->ne[1]), op.scalar_scale(), op.attributes.rounding_seed};
         ggml_ext_metal_buffer weight, scale, diff, packed, merged, stats;
         const size_t diff_bytes = ggml_nbytes(op.diff);
         if (!bind_tensor(kernels, op.weight, weight) || !bind_tensor(kernels, op.scale, scale) ||
@@ -304,10 +304,11 @@ namespace sd_metal {
             [encoder dispatchThreadgroups:MTLSizeMake(blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             [encoder endEncoding];
         };
-        auto rotated = diff;
-        if (op.group > 1) {
-            const QuantParams rotation = {p.k, p.rows, uint32_t(op.group), 0, 0};
-            dispatch(kernels->rotate, {diff, merged}, &rotation, sizeof(rotation), ggml_nelements(op.weight) / op.group, op.group);
+        auto rotated    = diff;
+        const int group = op.attributes.group;
+        if (group > 1) {
+            const QuantParams rotation = {p.k, p.rows, uint32_t(group), 0, 0};
+            dispatch(kernels->rotate, {diff, merged}, &rotation, sizeof(rotation), ggml_nelements(op.weight) / group, group);
             rotated = merged;
         }
         dispatch(kernels->lora_stats, {weight, scale, diff, rotated, merged, stats}, &p, sizeof(p), p.rows, 256);
@@ -389,7 +390,7 @@ void sd_ggml_register_metal_i8(ggml_backend_dev_t device) {
         GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
         if (kernels->lora_stats.maxTotalThreadsPerThreadgroup >= 256 && kernels->lora_summary.maxTotalThreadsPerThreadgroup >= 256 &&
             kernels->lora_quant.maxTotalThreadsPerThreadgroup >= 256) {
-            desc.name      = "sd.i8_lora_merge.metal.v1";
+            desc.name      = "sd.i8_lora_merge.metal.v2";
             desc.custom_op = sd_ggml_i8_lora_merge_op();
             desc.supports  = lora_supports;
             desc.prepare   = lora_prepare;

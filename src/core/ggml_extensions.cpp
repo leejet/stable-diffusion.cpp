@@ -441,8 +441,8 @@ bool sd_ggml_convrot_describe(const ggml_tensor* node, int* group) {
 static bool i8_lora_merge_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* output) {
     if (count != 3)
         return false;
-    int32_t group;
-    std::memcpy(&group, attributes, sizeof(group));
+    SDI8LoRAMergeAttributes attr;
+    std::memcpy(&attr, attributes, sizeof(attr));
     const auto* weight = inputs[0];
     const auto* scale  = inputs[1];
     const auto* diff   = inputs[2];
@@ -452,10 +452,10 @@ static bool i8_lora_merge_infer(ggml_tensor* const* inputs, int count, const voi
         diff->type != GGML_TYPE_F32 || !ggml_are_same_shape(weight, diff) ||
         scale->type != GGML_TYPE_F32 || (ggml_nelements(scale) != 1 && ggml_nelements(scale) != rows) ||
         !ggml_is_contiguous(weight) || !ggml_is_contiguous(diff) || !ggml_is_contiguous(scale) ||
-        (group != 0 && (!sd_ggml_valid_convrot_group(group) || k % group != 0)))
+        (attr.group != 0 && (!sd_ggml_valid_convrot_group(attr.group) || k % attr.group != 0)))
         return false;
 
-    const SDI8LoRAMerge op = {weight, scale, diff, group};
+    const SDI8LoRAMerge op = {weight, scale, diff, attr};
     const size_t bytes     = op.weight_offset() + ggml_nbytes(weight);
     output->type           = GGML_TYPE_I8;
     output->ne[0]          = GGML_PAD(bytes, sizeof(uint32_t));
@@ -465,7 +465,7 @@ static bool i8_lora_merge_infer(ggml_tensor* const* inputs, int count, const voi
 
 ggml_ext_op_t sd_ggml_i8_lora_merge_op() {
     static const auto op = [] {
-        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.i8_lora_merge.v1", sizeof(int32_t), i8_lora_merge_infer};
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.i8_lora_merge.v2", sizeof(SDI8LoRAMergeAttributes), i8_lora_merge_infer};
         auto result                 = ggml_ext_register_op(&desc);
         GGML_ASSERT(result);
         return result;
@@ -481,8 +481,8 @@ bool sd_ggml_i8_lora_merge_describe(const ggml_tensor* node, SDI8LoRAMerge* op) 
     if (!i8_lora_merge_infer(node->src, 3, attributes, &output) || output.type != node->type ||
         std::memcmp(output.ne, node->ne, sizeof(output.ne)) != 0 || !ggml_is_contiguous(node))
         return false;
-    *op = {node->src[0], node->src[1], node->src[2], 0};
-    std::memcpy(&op->group, attributes, sizeof(op->group));
+    *op = {node->src[0], node->src[1], node->src[2], {}};
+    std::memcpy(&op->attributes, attributes, sizeof(op->attributes));
     return true;
 }
 
