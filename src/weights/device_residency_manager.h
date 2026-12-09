@@ -1,10 +1,8 @@
-#ifndef __DEVICE_RESIDENCY_MANAGER_H__
-#define __DEVICE_RESIDENCY_MANAGER_H__
+#ifndef __SD_WEIGHTS_DEVICE_RESIDENCY_MANAGER_H__
+#define __SD_WEIGHTS_DEVICE_RESIDENCY_MANAGER_H__
 
 #include <cstdint>
-#include <functional>
 #include <memory>
-#include <string>
 #include <vector>
 
 #include "core/alloc_status.h"
@@ -16,23 +14,8 @@ namespace sd {
     class ExecutionEngine;
 }
 namespace sd::weights {
-    class CapacityProvider;
+    class Residency;
 }
-
-enum class WeightPrefetchResult {
-    Scheduled,
-    ScheduledAfterCompute,
-    Unsupported,
-};
-
-struct WeightResidencyInfo {
-    std::vector<ggml_tensor*> upload_params;
-    std::vector<ggml_tensor*> file_params;
-    std::vector<ggml_tensor*> file_upload_params;
-    size_t upload_bytes                                    = 0;
-    bool async_file_upload                                 = false;
-    ggml_backend_buffer_type_t single_prefetch_buffer_type = nullptr;
-};
 
 struct PrefetchBuffer {
     ggml_backend_buffer_type_t type = nullptr;
@@ -164,6 +147,8 @@ struct WeightResidencyBlock {
     size_t net_bytes() const { return bytes - (restage_bytes < bytes ? restage_bytes : bytes); }
 };
 
+// What a runner holds: its own execution policy, plus the residency and execution engine it
+// shares with every other runner of the same model manager.
 struct DeviceResidencyManager {
 private:
     std::shared_ptr<sd::ExecutionEngine> execution_engine_;
@@ -171,79 +156,17 @@ private:
 public:
     virtual ~DeviceResidencyManager() = default;
 
+    // Created on first use; residency counts and releases its idle workspaces.
     virtual std::shared_ptr<sd::ExecutionEngine> execution_engine();
-    // Where weight allocations reserve device memory: the runtime that owns this manager.
-    sd::weights::CapacityProvider& capacity_provider();
+    virtual sd::weights::Residency& residency() = 0;
 
     virtual bool segmented_compute_enabled() const = 0;
     virtual bool prefetch_enabled() const          = 0;
     virtual size_t context_vram_limit(ggml_backend_t) const { return 0; }
-    // The scheduler may abort on host OOM. Buffer allocations can report failure.
-    virtual bool ensure_host_memory(size_t, const std::vector<ggml_tensor*>&, size_t = 0, bool = false) { return true; }
-    virtual void register_runtime_owner(uintptr_t owner_id) = 0;
-    virtual void remove_runtime_owner(uintptr_t owner_id)   = 0;
-    // Capacity requests select their backend's weights; protection spans all backends.
-    virtual bool fits_compute_backend_capacity(const DeviceMemoryRequest& request,
-                                               const std::vector<ggml_tensor*>& required_params,
-                                               DeviceMemoryCheck check) const = 0;
-    virtual bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors,
-                                        ggml_backend_t compute_backend)       = 0;
-    virtual ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const { return nullptr; }
-    bool prepare_params(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) {
-        return prepare_params_status(tensors, prefetch_owner) == sd::AllocStatus::Success;
-    }
-    virtual sd::AllocStatus prepare_params_status(const std::vector<ggml_tensor*>& tensors, uintptr_t prefetch_owner = 0) = 0;
-    virtual void release_compute_backend_params(const std::vector<ggml_tensor*>& tensors)                                 = 0;
-    // Drops compute copies of weights whose params location is not the compute device.
-    virtual void evict_compute_backend_params(const std::vector<ggml_tensor*>& tensors) = 0;
-    virtual WeightResidencyInfo inspect_compute_backend_params(
-        const std::vector<ggml_tensor*>& tensors) const          = 0;
-    virtual void update_runtime_residency(uintptr_t owner_id,
-                                          ggml_backend_t compute_backend,
-                                          size_t resident_bytes) = 0;
-    bool ensure_compute_backend_capacity(
-        const DeviceMemoryRequest& request,
-        const std::vector<ggml_tensor*>& required_params,
-        const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-        const std::vector<ggml_tensor*>& protected_params,
-        std::string* device_memory_error = nullptr) {
-        return reserve_compute_backend_capacity(request, required_params, preferred_eviction_order, protected_params,
-                                                device_memory_error) == sd::AllocStatus::Success;
-    }
-    virtual sd::AllocStatus reserve_compute_backend_capacity(
-        const DeviceMemoryRequest& request,
-        const std::vector<ggml_tensor*>& required_params,
-        const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-        const std::vector<ggml_tensor*>& protected_params,
-        std::string* device_memory_error = nullptr) = 0;
-    virtual DeviceMemoryCapacity inspect_compute_backend_capacity(
-        const DeviceMemoryRequest& request,
-        const std::vector<ggml_tensor*>& params,
-        DeviceMemoryCheck check = DeviceMemoryCheck::Inspect,
-        bool log_details        = false) const {
-        DeviceMemoryCapacity result;
-        result.valid = false;
-        return result;
-    }
-    // Reclaim actions for the request in execution order.
-    virtual std::vector<WeightResidencyBlock> plan_reclaim(
-        const DeviceMemoryRequest& request,
-        const std::vector<ggml_tensor*>& required_params,
-        const std::vector<std::vector<ggml_tensor*>>& preferred_eviction_order,
-        const std::vector<ggml_tensor*>& protected_params) const { return {}; }
-    // protected_params: weights of the request the action makes room for; nested reclaim keeps them.
-    virtual bool evict_compute_backend_block(const WeightResidencyBlock& block, PrefetchBuffer* prefetch_buffer = nullptr, const std::vector<ggml_tensor*>* protected_params = nullptr) { return false; }
-    virtual WeightPrefetchResult prepare_prefetch_params(
-        uintptr_t owner_id,
-        const WeightResidencyInfo& info,
-        PrefetchBuffer* prefetch_buffer) = 0;
-    virtual void submit_prefetched_params(uintptr_t owner_id) {}
-    virtual void activate_prefetched_params(uintptr_t owner_id) = 0;
-    virtual void clear_prefetched_params(uintptr_t owner_id)    = 0;
 };
 
 // Transitional alias for model constructors that have not yet adopted the
 // residency-oriented name. It does not introduce a second implementation.
 using RunnerWeightManager = DeviceResidencyManager;
 
-#endif  // __DEVICE_RESIDENCY_MANAGER_H__
+#endif  // __SD_WEIGHTS_DEVICE_RESIDENCY_MANAGER_H__

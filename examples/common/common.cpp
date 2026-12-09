@@ -568,7 +568,7 @@ ArgOptions SDContextParams::get_options() {
          true, &list_devices},
         {"",
          "--disable-prefetch",
-         "disable asynchronous next-segment weight prefetch (defaults to false)",
+         "disable asynchronous weight prefetch (defaults to false)",
          true, &disable_prefetch},
         {"",
          "--disable-segmented-compute",
