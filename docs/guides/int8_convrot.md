@@ -102,12 +102,12 @@ The packed runtime activation tensor contains the I8 activation rows and their f
 - CUDA, HIP, and MUSA share a tiled INT8 dot-product fallback. It handles devices without INT8 BLAS, projections whose output width is not divisible by four, and INT8 GEMMs that cuBLAS or hipBLAS explicitly reports as unsupported. It uses packed byte-dot instructions where available.
 - Vulkan supports unrotated rowwise, H64, and H256 activation quantization and packed-activation INT8 matrix multiplication with input widths divisible by 64. It requires integer dot product support and uses cooperative matrices when available. Unsupported configurations use the scheduler's CPU fallback.
 
-`--lora-apply-mode auto` selects immediate merging for INT8 tensorwise models
-on the compute backend without row splitting. Use `--lora-apply-mode at_runtime`
+`--lora-apply-mode auto` selects `merge` for INT8 tensorwise models
+on the compute backend without row splitting. Use `--lora-apply-mode forward`
 to compute each adapter's correction from the original activation and add it to
 the INT8 linear output.
 
-Immediate mode merges an adapter into INT8 tensorwise weights on first use.
+`merge` combines an adapter with INT8 tensorwise weights on first use.
 For convrot weights, sd.cpp rotates the adapter update before adding it to the
 dequantized weights. It then recalculates the weight
 scales and requantizes the result to INT8. The merge runs on the selected
@@ -118,8 +118,8 @@ its two neighboring INT8 values, with probabilities based on its distance to
 those values. This preserves the effect of small updates, such as those in
 distillation LoRAs, on average across the weights. The seed depends on the
 weight name and adapter order, so retries and batch sizes use the same rounding
-sequence. For higher precision, `--lora-apply-mode at_runtime` applies the
-adapter without requantizing the merged weights.
+sequence. For higher precision, `--lora-apply-mode forward` applies the adapter
+without requantizing the model weights.
 
 The shared CUDA/HIP/MUSA convrot activation paths support H64 and H256.
 
@@ -167,7 +167,7 @@ by 64. Use `GGML_CUDA_W4_FORCE_DP4A=1` or
 `GGML_VK_W4_FORCE_DP4A=1` to select packed byte dots for W4A4 on the corresponding
 backend.
 
-LoRA application remains at runtime, using the original unrotated activations
+LoRA uses the `forward` mode with the original unrotated activations
 and logical weight dimensions. Packed weights and their codebook/scale tensors
 are excluded from weight type conversion. `SD_USE_UPSTREAM_GGML` builds reject
 these formats because they require the application extension API.

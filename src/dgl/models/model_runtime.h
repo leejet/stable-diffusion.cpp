@@ -26,7 +26,7 @@ namespace sd::dgl::models {
         std::string params_backend_spec_;
         std::string split_mode_;
         bool ready_                  = false;
-        bool apply_lora_immediately_ = false;
+        bool merge_lora_weights_ = false;
         uint64_t catalog_revision_   = 0;
 
         bool rebuild();

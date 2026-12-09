@@ -612,7 +612,7 @@ second adapter for refinement.
 base = load_unet("sd15.safetensors")
 style = load_lora("style.safetensors")
 detail = load_lora("detail.safetensors")
-draft = apply_lora(base, style, weight = 0.8, mode = "immediately")
+draft = apply_lora(base, style, weight = 0.8, mode = "merge")
 refine = apply_lora(draft, detail, weight = 0.4)
 ```
 
@@ -620,17 +620,20 @@ The optional `mode` applies to the entire returned combination. Omitting it
 inherits the input model's mode. The same adapter handle can be used on any
 weighted model when the adapter contains matching parameters for that model.
 
-`at_runtime` applies adapters in the forward graph. `immediately` builds and
+`forward` applies adapters in the forward graph. `merge` builds and
 caches merged buffers for the affected parameters on first use. Compatible
 combinations share the original parameter buffers and the adapter tensors
 across both modes. Changing mode or strength can reuse the original weights
 while they remain resident. Persistent contexts retain idle buffers subject
 to RAM and VRAM pressure. Run-once contexts can release shared buffers after
 their last use.
-In both persistent and run-once contexts, `auto` selects `immediately` for
+In both persistent and run-once contexts, `auto` selects `merge` for
 unquantized and [INT8 tensorwise weights](guides/int8_convrot.md) on the compute
-backend without row splitting. It selects `at_runtime` for other quantized
+backend without row splitting. It selects `forward` for other quantized
 formats, offloaded weights, or row-split weights.
+
+The deprecated names `immediately` (use `merge`) and `at_runtime` (use
+`forward`) are still accepted and will be removed in a future release.
 
 ### Prompt encoding
 

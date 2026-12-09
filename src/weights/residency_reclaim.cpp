@@ -87,7 +87,7 @@ namespace sd::weights {
                     copy.movable &= copy.superseded || state->applied_epoch() == UINT64_MAX;
                 } else {
                     // A device original only feeds a separate merged copy, and the adapter weights of an
-                    // immediate LoRA only feed merges; the merge reloads them when needed.
+                    // LoRA merge mode only uses these weights during merges, which reload them as needed.
                     const bool adapter      = state->component == ModelComponent::LoRA && state->resource->has_loras_ &&
                                               state->pin_count() == 0 && !plan.required.count(copy.weight);
                     copy.superseded         = adapter || (needs_lora_staging(*state) && (state->staged() || state->pin_count() == 0));
