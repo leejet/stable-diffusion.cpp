@@ -61,6 +61,8 @@ namespace sageattention {
         uint32_t mask_q_blocks;
         uint32_t num_k_tiles;
         float sm_scale;
+        const uint32_t* routed_tiles;
+        const float* proxy_log_norm;
     };
 
     // Adapted from qk_int_sv_f8_attn_kernel: Q/K use per-thread INT8 groups as in
@@ -69,12 +71,13 @@ namespace sageattention {
     // Layouts: Q/K [plane][len][head_dim], V [plane][head_dim][padded_kv] with the FP8
     // token permutation, O [batch][qo_len][heads][out_dim] keeping the first out_dim of the
     // zero-padded head_dim channels, mask [plane][rows][kv_len].
-    template <uint32_t CTA_Q, uint32_t WARP_Q, uint32_t head_dim, Int8MaskMode mask_mode>
+    template <uint32_t CTA_Q, uint32_t WARP_Q, uint32_t head_dim, Int8MaskMode mask_mode, bool ROUTED = false>
     __global__ void __launch_bounds__(CTA_Q / WARP_Q * 32) qk_int8_sv_int8_attn_kernel(const Int8AttnParams p) {
         // Keep unsupported device passes from parsing architecture-specific intrinsics.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
         static_assert(head_dim == 64 || head_dim == 128 || head_dim == 256, "head_dim must be 64, 128 or 256");
         static_assert(WARP_Q % 16 == 0 && CTA_Q % WARP_Q == 0, "invalid query tiling");
+        static_assert(!ROUTED || mask_mode == Int8MaskMode::kNone);
 
         constexpr uint32_t CTA_K              = 64;
         constexpr uint32_t num_warps          = CTA_Q / WARP_Q;
@@ -151,13 +154,26 @@ namespace sageattention {
             mask_base            = p.mask + size_t(plane) * p.mask_rows * p.kv_len;
             block_class          = p.block_class + (size_t(plane) * p.mask_q_blocks + (mask_mode == Int8MaskMode::kKey ? 0 : bx)) * p.num_k_tiles;
         }
-        uint32_t num_tiles = SAGE_DIV_CEIL(p.kv_len, CTA_K);
+        uint32_t num_tiles                     = SAGE_DIV_CEIL(p.kv_len, CTA_K);
+        [[maybe_unused]] const uint32_t* route = nullptr;
+        if constexpr (ROUTED) {
+            route = p.routed_tiles + (size_t(q_plane) * gridDim.x + bx) * SAGE_DIV_CEIL(num_tiles, 32u);
+        }
         if constexpr (mask_mode != Int8MaskMode::kNone) {
             // Padding masks usually end in fully masked keys; stop before them.
             while (num_tiles > 0 && block_class[num_tiles - 1] == kInt8BlockSkip)
                 --num_tiles;
         }
         auto next_tile = [&](uint32_t tile) {
+            if constexpr (ROUTED) {
+                while (tile < num_tiles) {
+                    const uint32_t bits = route[tile / 32] & (0xffffffffu << (tile % 32));
+                    if (bits != 0)
+                        return (tile / 32) * 32 + __ffs(bits) - 1;
+                    tile = (tile / 32 + 1) * 32;
+                }
+                return num_tiles;
+            }
             if constexpr (mask_mode != Int8MaskMode::kNone) {
                 while (tile < num_tiles && block_class[tile] == kInt8BlockSkip)
                     ++tile;
@@ -319,6 +335,7 @@ namespace sageattention {
         // Rows without any unmasked key keep d == 0 and are written as zeros.
         float d_rcp[num_tiles_q][2];
         float mean_weight[num_tiles_q][2];
+        [[maybe_unused]] float exact_weight[num_tiles_q][2];
 #pragma unroll
         for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
 #pragma unroll
@@ -328,6 +345,18 @@ namespace sageattention {
                 sum += __shfl_xor_sync(0xffffffff, sum, 0x2);
                 d_rcp[fq][k]       = sum > 0.0f ? math::ptx_rcp(sum) : 0.0f;
                 mean_weight[fq][k] = sum > 0.0f ? 1.0f : 0.0f;
+                if constexpr (ROUTED) {
+                    const uint32_t row  = row_lane_base + fq * 16 + k * 8;
+                    exact_weight[fq][k] = 0.0f;
+                    if (row < p.qo_len && sum > 0.0f) {
+                        // d measures probability mass in units of 1/255. The proxy log
+                        // normalizer already uses the same K-centering offset as m.
+                        const float proxy   = p.proxy_log_norm[size_t(q_plane) * p.qo_len + row];
+                        const float delta   = m[fq][k] + log2f(sum * (1.0f / 255.0f)) - proxy;
+                        const float ratio   = math::ptx_exp2(-fabsf(delta));
+                        exact_weight[fq][k] = (delta >= 0.0f ? 1.0f : ratio) / (1.0f + ratio);
+                    }
+                }
             }
         }
 
@@ -364,7 +393,17 @@ namespace sageattention {
                 const uint32_t row = bx * CTA_Q + warp_row + fq * 16 + h * 8 + lane_id / 4;
                 if (row < p.qo_len) {
                     float* O_row = O_base + size_t(row) * stride_seq_o;
-                    if (out_dim == head_dim) {
+                    if constexpr (ROUTED) {
+                        const float w = exact_weight[fq][h];
+#pragma unroll
+                        for (uint32_t fv = 0; fv < num_tiles_v; fv++) {
+#pragma unroll
+                            for (uint32_t k = 0; k < 4; k++) {
+                                const uint32_t c = fv * 16 + k / 2 * 8 + k % 2;
+                                O_row[c]         = (1.0f - w) * O_row[c] + w * RO_f32[fq][fv][k / 2 * 4 + h * 2 + k % 2];
+                            }
+                        }
+                    } else if (out_dim == head_dim) {
 #pragma unroll
                         for (uint32_t fv = 0; fv < num_tiles_v; fv++) {
                             *reinterpret_cast<float2*>(O_row + fv * 16)     = ((float2*)RO_f32[fq][fv])[h];

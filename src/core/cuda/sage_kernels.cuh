@@ -18,6 +18,9 @@
 
 namespace sd_cuda::sage {
 
+    // The fixed Hadamard rotation reduces INT8 error on outlier-heavy activations.
+    inline constexpr bool int8_attention_rotation = true;
+
     enum class Kernel {
         Fp16Pv,
         Fp8,
@@ -691,11 +694,11 @@ namespace sd_cuda::sage {
             p.scale);
     }
 
-    template <int D, int CTA_Q, sageattention::Int8MaskMode MASK>
+    template <int D, int CTA_Q, sageattention::Int8MaskMode MASK, bool ROUTED = false>
     static bool launch_int8_kernel(cudaStream_t stream, const sageattention::Int8AttnParams& params, int lq, int hq, int batch) {
         constexpr int WARP_Q  = D == 256 ? 16 : 32;
         constexpr size_t smem = sageattention::int8_attn_smem_bytes<CTA_Q, D>();
-        auto kernel           = sageattention::qk_int8_sv_int8_attn_kernel<CTA_Q, WARP_Q, D, MASK>;
+        auto kernel           = sageattention::qk_int8_sv_int8_attn_kernel<CTA_Q, WARP_Q, D, MASK, ROUTED>;
         if constexpr (smem > 48 * 1024) {
             if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)) != cudaSuccess)
                 return false;
@@ -705,10 +708,8 @@ namespace sd_cuda::sage {
     }
 
     template <int D, bool ROTATE>
-    static bool run_int8(cudaStream_t stream, const Problem& p, char* data, const Workspace& work) {
-        constexpr int CTA_Q = D == 256 ? 64 : 128;
-        const int lq = p.lq, lk = p.lk, padded = pad_to(lk, 64);
-        const int hq = p.hq, hk = p.hk, batch = p.batch;
+    static sageattention::Int8AttnParams prepare_int8(cudaStream_t stream, const Problem& p, char* data, const Workspace& work) {
+        const int padded = pad_to(p.lk, 64);
         const Buffers b(data, work);
         run_stats<D>(stream, p, data, work, b, ValueQuant::Int8, 0.0f);
         run_quantize<D, ROTATE, ValueQuant::Int8>(stream, p, b);
@@ -722,14 +723,22 @@ namespace sd_cuda::sage {
         params.K_scale                       = b.k_scale;
         params.V_scale                       = b.v_scale;
         params.V_mean                        = b.v_mean;
-        params.qo_len                        = uint32_t(lq);
-        params.kv_len                        = uint32_t(lk);
-        params.num_kv_groups                 = uint32_t(hq / hk);
-        params.q_scale_stride                = uint32_t(pad_to(lq, 128) / 32 * 8);
+        params.qo_len                        = uint32_t(p.lq);
+        params.kv_len                        = uint32_t(p.lk);
+        params.num_kv_groups                 = uint32_t(p.hq / p.hk);
+        params.q_scale_stride                = uint32_t(pad_to(p.lq, 128) / 32 * 8);
         params.k_scale_stride                = uint32_t(padded / 64 * 4);
         params.padded_kv                     = uint32_t(padded);
         params.out_dim                       = uint32_t(p.head_dim);
         params.sm_scale                      = p.scale;
+        return params;
+    }
+
+    template <int D, bool ROTATE>
+    static bool run_int8(cudaStream_t stream, const Problem& p, char* data, const Workspace& work) {
+        constexpr int CTA_Q = D == 256 ? 64 : 128;
+        const int lq = p.lq, lk = p.lk, hq = p.hq, batch = p.batch;
+        auto params = prepare_int8<D, ROTATE>(stream, p, data, work);
         if (!p.mask)
             return launch_int8_kernel<D, CTA_Q, sageattention::Int8MaskMode::kNone>(stream, params, lq, hq, batch);
 

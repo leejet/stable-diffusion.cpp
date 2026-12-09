@@ -674,12 +674,16 @@ static bool sol_attn_infer(ggml_tensor* const* inputs, int count, const void* at
     if (!std::isfinite(params.scale) || params.scale <= 0.f || !std::isfinite(params.tau))
         return false;
     const auto* q = inputs[0];
-    if (!q || q->ne[0] != 128)
+    if (!q || q->ne[0] != 128 || params.exact_prefix < 0 || params.exact_prefix > q->ne[1])
         return false;
     for (int i = 0; i < count; ++i) {
         const auto* t = inputs[i];
-        if (!t || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(q, t))
+        if (!t || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || !ggml_are_same_shape(q, t))
             return false;
+        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+            if (t->nb[d] % sizeof(float) != 0)
+                return false;
+        }
     }
     int64_t elements = 1;
     for (int d = 0; d < GGML_MAX_DIMS; ++d) {

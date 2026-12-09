@@ -14,10 +14,6 @@ static constexpr int sage_cuda_version = __CUDACC_VER_MAJOR__ * 1000 + __CUDACC_
 
 namespace sd_cuda {
 
-    // Operator tests showed the Hadamard rotation lowering INT8 attention error on outlier-heavy
-    // activations at no measurable cost, so the INT8 mode always applies it.
-    static constexpr bool int8_attention_rotation = true;
-
     struct SageDevice {
         int cc;
         int compiled_cc;
@@ -137,7 +133,7 @@ namespace sd_cuda {
         const auto kernel = sage_kernel(mode);
         auto* data        = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
         auto stream       = static_cast<cudaStream_t>(context.stream);
-        const bool rotate = kernel == sage::Kernel::Int8 && int8_attention_rotation;
+        const bool rotate = kernel == sage::Kernel::Int8 && sage::int8_attention_rotation;
         if (!sage::launch(stream, sage_problem(nodes[0], params), kernel, rotate, data))
             return GGML_STATUS_FAILED;
         return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;

@@ -282,7 +282,8 @@ to `auto`:
 | `flash` | Request flash attention. Unsupported attention operations still fall back to ordinary attention. |
 | `sage` | CUDA [SageAttention](sage_attention.md) in the diffusion model. |
 | `int8` (alias `i8`) | CUDA [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
-| `off` | Ordinary attention, including for layers that `sage` or `int8` cannot handle. |
+| `sol` | CUDA Sol-Attn for compatible diffusion attention layers, with flash attention fallback. |
+| `off` | Ordinary attention. |
 
 The option accepts module assignments with the same module aliases as
 `--backend`:
@@ -297,17 +298,29 @@ Supported modules are `diffusion`, `te`, `clip_vision`, `vae`, `controlnet`, and
 `audio_encoder`. Modules without an assignment use the default (`auto` if no
 default is supplied). A bare value or `all=`, `default=`, or `*=` sets the default;
 module-specific settings take precedence regardless of their position, and the
-last setting for the same module or default wins. `sage` and `int8` are
-implemented only for the diffusion model, including the high-noise model: as a
-default they apply to the diffusion model and other modules use `auto`, and an
-explicit assignment to another module is rejected. Layers that `sage` or `int8`
-cannot handle use flash attention; both kernels need CUDA devices on which `auto`
+last setting for the same module or default wins. `sage`, `int8`, and `sol` are
+diffusion-only settings. A bare default applies to the diffusion model,
+including the high-noise model, and other modules use `auto`. Assignments such
+as `te=sol` are rejected. Layers that `sage` or `int8` cannot handle use flash
+attention; both kernels need CUDA devices on which `auto`
 selects flash attention anyway. The local window attention of the RelayVSR
 diffusion model keeps its dedicated CUDA window kernel under `sage` and `int8`,
 because it is faster than quantized attention over gathered, masked tiles. Context creation does not load models, so it
 succeeds even if the selected quantized attention is unavailable on the device
 or build; loading the diffusion model, normally in the first generation call,
 then fails.
+
+`sol` is selected per layer. It uses BF16 block summaries for routing and
+approximation, and the same QK and PV quantization as `int8` for the selected
+blocks. The current kernel requires unmasked, noncausal
+attention with F32 Q/K/V, equal sequence lengths and head counts, and head
+dimension 128. This includes video self-attention in Wan 2.1 and LTX 2.3,
+joint attention in FLUX.1, and the main MiniMax H3 transformer. It runs on
+NVIDIA SM80 or newer with CUDA 12 or newer and a matching compiled target.
+Other layers and devices use flash attention where available. For
+[MiniMax H3](../models/minimax_h3.md#sol-attn), sd.cpp can retry
+with tiled flash attention if the full Sol-Attn graph exceeds the device memory
+budget.
 
 Repeated `--attn-type` options and the aliases below are merged in command-line
 order: each one is appended to the previous assignments, so later defaults and
