@@ -92,6 +92,41 @@ docker run --rm --gpus all \
   sd-cuda -m /models/sd-v1-4.ckpt -l 0.0.0.0 --listen-port 1234
 ```
 
+### Server with a prompt enhancer (Docker Compose)
+
+The web UI can rewrite prompts through any OpenAI-compatible chat API, which
+is strongly recommended for recent open models. `docker/compose.prompt-enhancer.yml`
+starts `sd-server` together with a llama.cpp server in router mode, so the
+enhancer model can be switched to match the diffusion model in use:
+
+```shell
+docker compose -f docker/compose.prompt-enhancer.yml up -d
+```
+
+Enhancer models are declared in `docker/llm-presets.ini`. Each section name is a
+model ID; the router loads it on first request (and unloads the previous one,
+since at most `LLM_MODELS_MAX` models stay loaded). Add a section per model,
+with its own sampling settings; keys are `llama-server` long options without
+the leading dashes, and the `[*]` section holds shared defaults. Restart the
+`prompt-enhancer` service after editing the file. `curl http://<host>:47852/v1/models`
+lists the available IDs.
+
+Defaults target a Jetson Thor CUDA 13 build; override them with environment
+variables (or a `--env-file`):
+
+* `SD_IMAGE`, `SD_PORT` (default `47851`), `SD_MODELS_DIR` (default `../models`,
+  relative to `docker/`, mounted read-only).
+* `LLM_IMAGE`, `LLM_PORT` (default `47852`), `LLM_MODELS_DIR` (default
+  `$HOME/models`, mounted at `/models`), `LLM_PRESETS` (default
+  `./llm-presets.ini`), `LLM_MODELS_MAX` (default `1`).
+
+Then, in the web UI at `http://<host>:47851`, open **Settings → Prompt
+Enhancement**, set the base URL to `http://<host>:47852/v1`, and set **Model**
+to a preset name such as `flux-3-image-klein-pup`. Change the model ID when you
+switch diffusion models. The browser calls
+this URL directly, so `<host>` must be reachable from the browser. No API key is
+needed.
+
 ### Vulkan:
 
 ```shell
