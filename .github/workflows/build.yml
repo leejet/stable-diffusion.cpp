@@ -724,7 +724,7 @@ jobs:
       - name: Dependencies
         id: depends
         run: |
-          sudo apt install -y build-essential git cmake wget libssl-dev
+          sudo apt install -y build-essential git cmake wget libssl-dev patchelf
 
       - name: Free disk space
         run: |
@@ -810,6 +810,17 @@ jobs:
             -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE \
             -DSD_BUILD_SHARED_LIBS=ON
           cmake --build . --config Release
+
+      # The HIP link adds the build machine's pip-installed ROCm folders to RUNPATH,
+      # even with CMAKE_INSTALL_RPATH='$ORIGIN'. Those paths do not exist on a user's machine.
+      - name: Normalize RPATH for portable distribution
+        run: |
+          for f in build/bin/*; do
+            [ -f "$f" ] && ! [ -L "$f" ] || continue
+            if file "$f" | grep -q 'ELF'; then
+              patchelf --set-rpath '$ORIGIN' "$f"
+            fi
+          done
 
       - name: Get commit hash
         id: commit
