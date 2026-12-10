@@ -2,32 +2,54 @@
 # docs/models/minimax_h3.md — Latent hires second pass (two-stage sampling)
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/minimax_h3_fl2va-Q4_K_M.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/minimax_h3_video_vae_fp16.safetensors"
+    # @input {"type":"model","label":"Audio VAE","category":"vae"}
     audio_vae_path = "models/vae/minimax_h3_audio_vae_fp32.safetensors"
 
-    output_path = "output/output.avi"
+    # @output {"label":"Output video"}
+    output_path = "output/minimax-h3-latent-hires_%05d.avi"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "a lovely cat"
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cpu"
+    # @input {"type":"integer","label":"Width"}
     width = 864
+    # @input {"type":"integer","label":"Height"}
     height = 480
+    # @input {"type":"integer","label":"Frames","min":1}
     frames = 56
+    # @input {"type":"integer","label":"FPS","min":1}
     fps = 24
 
+    # @input {"type":"integer","label":"Steps","min":1}
     steps = 20
+    # @input {"type":"sampler","label":"Method"}
     method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
     scheduler = "discrete"
+    # @input {"type":"number","label":"Audio scale"}
     audio_scale = 4
 
+    # @input {"type":"integer","label":"Hires target width"}
     hires_target_width = 1216
+    # @input {"type":"integer","label":"Hires target height"}
     hires_target_height = 672
+    # @input {"type":"number","label":"Hires VAE scale"}
     hires_vae_scale = 16
+    # @input {"type":"integer","label":"Hires steps","min":1}
     hires_steps = 4
+    # @input {"type":"integer","label":"Hires scheduler steps","min":1}
     hires_scheduler_steps = 9
+    # @input {"type":"text","label":"Hires mode"}
     hires_mode = "bicubic"
 }
 
@@ -76,6 +98,6 @@ fn main() {
     output_frames = vae_decode(vae, dit_to_vae_latents(vae, video_latent))
     sound_latent = unpack_audio(hires_latent, channels = tensor::shape(video_base)[3], audio_shape = audio_shape, audio_scale = audio_scale)
     audio = audio_vae_decode(audio_vae, sound_latent)
-    video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio)
-    return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = hires_latent, audio = audio}
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio)
+    return {output_path = saved_path}
 }

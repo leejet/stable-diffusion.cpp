@@ -38,7 +38,7 @@ Run from the repository root so the template can use `models/` and `output/`.
 ```sh
 mkdir -p output
 ./build-dgl/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --check
-./build-dgl/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --tensor latent output/latent.npy
+./build-dgl/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl
 ```
 
 To repeat a run, execute the same `.dgl` file again with the same input files.
@@ -48,8 +48,10 @@ loading weights. It does not check model-specific tensor compatibility.
 
 `--tensor NAME FILE.npy` exports a named output, and can be repeated. The result
 summary and tensor names appear in the verbose log (`-v`). `image::save(..., pixels)`
-writes PNG files during execution. Rerunning the script writes to the same paths.
-Paths are relative to the process working directory.
+writes PNG files during execution. Rerunning the script writes to the same
+paths unless they are [numbered](#numbered-output-paths). Paths are relative to
+the process working directory. When `main` returns a dict, DGL mode logs its
+string fields, such as the saved paths of the built-in templates.
 
 DGL mode uses the CLI's log levels and prints logs to stderr. The default level
 is `info` (`[I]`). Use `-v` or `--verbose` for verbose (`[V]`) logs, and
@@ -92,9 +94,9 @@ fn main() {
   are errors. Argument expressions are evaluated left to right as written at the
   call site. A `return` statement, when present, must be last. A function may
   finish without a return value, or use bare `return;` to finish explicitly.
-- Call functions such as `image::save(...)` directly as statements. Saving
-  functions return `void`; using them in assignments, arguments, containers
-  or returned expressions is a compile-time error.
+- Call functions such as `image::save(...)` directly as statements, or bind
+  their result. Saving functions return the path they wrote; see
+  [numbered output paths](#numbered-output-paths).
 - Strings use JSON escaping. Comments start with `#` or `//`, on their own line
   or after code. Use `# version: ...` to declare the script version.
   Semicolons are optional. Lists use `[a, b]`. A dictionary (`dict`) groups
@@ -1127,6 +1129,33 @@ Grayscale with alpha is decoded as RGBA. Set `channels` to 1, 3 or 4 to
 request an output layout. `strict_channels=true` rejects a source with fewer
 channels than explicitly requested. `image::save(path, image)` selects PNG,
 JPEG or WebP from the filename extension.
+
+#### Numbered output paths
+
+`image::save`, `video::save`, `audio::save`, `tensor::save` and `media::save`
+return the path they wrote. A file name can contain one `%d` or `%0Nd`
+specifier, where `N` is 1 to 99. Each save then writes the next number after
+the largest matching file in that directory, starting at 0. Use `%%` for a
+literal percent sign when the name contains a specifier. Paths without a
+specifier are written unchanged.
+
+```dgl
+# version: 0.0.0
+var {
+    output_path = "output/crop_%05d.png"
+}
+
+fn main() {
+    pixels = image::load("input.png")
+    saved_path = image::save(output_path, pixels)
+    return {output_path = saved_path}
+}
+```
+
+The first run writes `output/crop_00000.png` and the next writes
+`output/crop_00001.png`. Return the saved path to let tools such as the server
+Web UI locate the file. DGL cannot rebind `output_path` to the result, so return
+it under the variable's name instead.
 
 ```dgl
 # version: 0.0.0

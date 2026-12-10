@@ -3,32 +3,53 @@
 # shared latent overlap.
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/minimax_h3_fl2va-Q4_K_M.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/minimax_h3_video_vae_fp16.safetensors"
+    # @input {"type":"model","label":"Audio VAE","category":"vae"}
     audio_vae_path = "models/vae/minimax_h3_audio_vae_fp32.safetensors"
+    # @input {"type":"text","label":"VAE backend"}
     vae_backend = "default"
 
-    output_a_path = "output/continuation-part-a.avi"
-    output_b_path = "output/continuation-part-b.avi"
-    output_path = "output/continuation-joined.avi"
-    latent_a_path = "output/continuation-part-a.npy"
+    # @output {"label":"Output video A"}
+    output_a_path = "output/minimax-h3-av-continuation-part-a_%05d.avi"
+    # @output {"label":"Output video B"}
+    output_b_path = "output/minimax-h3-av-continuation-part-b_%05d.avi"
+    # @output {"label":"Output video"}
+    output_path = "output/minimax-h3-av-continuation_%05d.avi"
+    # @output {"label":"Latent A"}
+    latent_a_path = "output/minimax-h3-av-continuation-part-a_%05d.npy"
 
+    # @input {"type":"textarea","label":"Prompt A"}
     prompt_a = "A cute American Shorthair silver tabby kitten surfs on a tropical ocean wave, cinematic tracking shot, bright sunlight. Upbeat tropical surf-rock background music with cheerful drums and guitar."
+    # @input {"type":"textarea","label":"Prompt B"}
     prompt_b = "The same kitten rides the wave toward the beach at sunset, spray in golden light, smooth motion. The surf-rock music continues seamlessly."
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cpu"
+    # @input {"type":"integer","label":"Width"}
     width = 864
+    # @input {"type":"integer","label":"Height"}
     height = 480
+    # @input {"type":"integer","label":"Frames","min":1}
     frames = 56
 
+    # @input {"type":"integer","label":"Steps","min":1}
     steps = 20
+    # @input {"type":"sampler","label":"Method"}
     method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
     scheduler = "discrete"
+    # @input {"type":"number","label":"Audio scale"}
     audio_scale = 4
 
     # Maximum overlap in decoded frames. Zero generates two independent clips.
+    # @input {"type":"integer","label":"Overlap frames"}
     overlap_frames = 22
 }
 
@@ -90,8 +111,8 @@ fn save_segment(path, vae, audio_vae, latent, channels, audio_shape, audio_scale
     audio_latent = tensor::div(unpack_audio(latent, channels, audio_shape), audio_scale)
     sound = audio_vae_decode(audio_vae, audio_latent)
     media = segment_media(decoded_frames, sound, fps, trim_frames)
-    video::save(path, media.video, audio = media.audio)
-    return media
+    saved_path = video::save(path, media.video, audio = media.audio)
+    return {video = media.video, audio = media.audio, path = saved_path}
 }
 
 fn main() {
@@ -120,7 +141,7 @@ fn main() {
     rng_a = make_rng(rng_type, seed = seed)
     start_a = add_noise(predict_a, base_a, tensor::randn_like(base_a, rng = rng_a), sigma = sigmas_a[0])
     latent_a = sample(start_a, sigmas_a, predict = predict_a, method = method, rng = rng_a)
-    tensor::save(latent_a_path, latent_a)
+    saved_latent_a = tensor::save(latent_a_path, latent_a)
     part_a = save_segment(output_a_path, vae, audio_vae, latent_a, video_shape[3], audio_shape, audio_scale, fps, 0)
 
     continuation = continuation_input(latent_a, video_shape, audio_shape, video_overlap, audio_overlap)
@@ -139,6 +160,6 @@ fn main() {
     joined_samples = tensor::concat([part_a.audio.samples, part_b.audio.samples], axis = 1)
     video = {frames = joined_frames, fps_num = fps, fps_den = 1}
     audio = {samples = joined_samples, sample_rate = part_a.audio.sample_rate}
-    video::save(output_path, video, audio = audio)
-    return {video = video, audio = audio, latent_b = latent_b, join = {overlap_frames = trim_frames}}
+    saved_path = video::save(output_path, video, audio = audio)
+    return {output_path = saved_path, output_a_path = part_a.path, output_b_path = part_b.path, latent_a_path = saved_latent_a}
 }

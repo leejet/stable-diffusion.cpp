@@ -2,23 +2,37 @@
 # docs/models/pid.md — CLI
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/pid_flux1_512_to_2048_4step_bf16.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/gemma_2_2b_it_elm_bf16.safetensors"
+    # @input {"type":"model","label":"Tokenizer","category":"tokenizers"}
     tokenizer_path = "models/tokenizers/tokenizer_gemma2.json"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/ae.sft"
 
+    # @input {"type":"image","label":"Reference image"}
     reference_0_path = "input/ernie_image/turbo_example.png"
-    output_path = "output/output.png"
+    # @output {"label":"Output image","compare":"reference_0_path"}
+    output_path = "output/pid-flux1-512-to-2048-txt2img_%05d.png"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "a lovely cat"
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cpu"
+    # @input {"type":"integer","label":"Width"}
     width = 2048
+    # @input {"type":"integer","label":"Height"}
     height = 2048
 
+    # @input {"type":"integer","label":"Steps","min":1}
     steps = 4
+    # @input {"type":"sampler","label":"Method"}
     method = "lcm"
+    # @input {"type":"scheduler","label":"Scheduler"}
     scheduler = "lcm"
 }
 
@@ -42,6 +56,6 @@ fn main() {
     latent = sample(start, sigmas, predict = predict, method = method, rng = rng)
     pixels = tensor::clamp(tensor::affine(latent, scale = 0.5, offset = 0.5), 0, 1)
     image = image::to_u8(pixels)
-    image::save(output_path, image)
-    return {image = image, latent = latent}
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
 }

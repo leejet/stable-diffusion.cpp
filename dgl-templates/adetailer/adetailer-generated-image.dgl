@@ -2,15 +2,22 @@
 # docs/models/adetailer.md — Repair generated images
 
 var {
+    # @input {"type":"model","label":"Checkpoint","category":"checkpoints"}
     weights = "models/checkpoints/model.safetensors"
+    # @input {"type":"text","label":"Detector"}
     model_path = "models/detectors/face_yolov8n.safetensors"
 
-    output_path = "output/output.png"
+    # @output {"label":"Output image"}
+    output_path = "output/adetailer-generated-image_%05d.png"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "portrait photo"
+    # @input {"type":"textarea","label":"Detail prompt"}
     detail_prompt = "portrait photo, detailed face"
+    # @input {"type":"textarea","label":"Negative prompt"}
     negative_prompt = ""
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
 
     settings = {
@@ -123,6 +130,6 @@ fn main() {
     regions = regions::plan_mask_crops(masks, aspect = settings.size, padding = 32)
     refined = fold(regions, image, process = refine_region, unet = unet, text = text, vae = vae,
                    prompt = detail_prompt, negative_prompt = negative_prompt, seed = seed, settings = settings)
-    image::save(output_path, refined)
-    return { image = refined, detections = selected, regions = regions }
+    saved_path = image::save(output_path, refined)
+    return {output_path = saved_path}
 }

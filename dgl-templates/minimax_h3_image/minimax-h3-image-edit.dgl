@@ -2,20 +2,31 @@
 # docs/models/minimax_h3_image.md — Reference-image editing
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/minimax_h3_image_pruned_bf16.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/minimax_h3_image_vae_fp16.safetensors"
 
+    # @input {"type":"image","label":"Reference image"}
     reference_0_path = "input/ernie_image/turbo_example.png"
-    output_path = "output/output.png"
+    # @output {"label":"Output image","compare":"reference_0_path"}
+    output_path = "output/minimax-h3-image-edit_%05d.png"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "Edit <Picture 1>. Put a red scarf on the cat, preserving its face and the background."
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cpu"
+    # @input {"type":"integer","label":"Width"}
     width = 1024
+    # @input {"type":"integer","label":"Height"}
     height = 1024
 
+    # @input {"type":"sampler","label":"Method"}
     method = "euler"
     custom_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132, 0.0]
 }
@@ -68,6 +79,6 @@ fn main() {
     start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = predict, method = method, rng = rng)
     image = vae_decode(vae, dit_to_vae_latents(vae, latent), tiling = tiling())
-    image::save(output_path, image)
-    return {image = image, latent = latent}
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
 }

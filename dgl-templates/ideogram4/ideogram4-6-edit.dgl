@@ -2,16 +2,26 @@
 # docs/models/ideogram4.md — Ideogram 4.6 dev
 
 var {
+    # @input {"type":"text","label":"Diffusion model"}
     model_path = "models/Ideogram-4.6-dev/transformer/diffusion_pytorch_model.safetensors.index.json"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+    # @input {"type":"text","label":"VAE"}
     vae_path = "models/Ideogram-4.6-dev/vae/diffusion_pytorch_model.safetensors"
+    # @input {"type":"image","label":"Reference"}
     reference_path = "input.png"
-    output_path = "output/ideogram4-6-edit.png"
+    # @output {"label":"Output image","compare":"reference_path"}
+    output_path = "output/ideogram4-6-edit_%05d.png"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "<|im_start|>user\nChange the hat to deep green and keep the rest of the image the same.<|im_end|>\n"
+    # @input {"type":"integer","label":"Width"}
     width = 1024
+    # @input {"type":"integer","label":"Height"}
     height = 1024
+    # @input {"type":"integer","label":"Steps","min":1}
     steps = 12
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
 }
 
@@ -35,6 +45,6 @@ fn main() {
     start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = predict, method = "euler", rng = rng)
     image = vae_decode(vae, dit_to_vae_latents(vae, latent))
-    image::save(output_path, image)
-    return {image = image, latent = latent}
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
 }

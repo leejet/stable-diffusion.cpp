@@ -2,21 +2,33 @@
 # docs/models/z_image.md — Z-Image-Turbo
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/z_image_turbo-Q3_K.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/ae.sft"
 
-    output_path = "output/output.png"
+    # @output {"label":"Output image"}
+    output_path = "output/z-image-turbo-txt2img_%05d.png"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "A cinematic, melancholic photograph of a solitary hooded figure walking through a sprawling, rain-slicked metropolis at night. The city lights are a chaotic blur of neon orange and cool blue, reflecting on the wet asphalt. The scene evokes a sense of being a single component in a vast machine. Superimposed over the image in a sleek, modern, slightly glitched font is the philosophical quote: 'THE CITY IS A CIRCUIT BOARD, AND I AM A BROKEN TRANSISTOR.' -- moody, atmospheric, profound, dark academic"
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
     width = 512
+    # @input {"type":"integer","label":"Height"}
     height = 1024
 
+    # @input {"type":"integer","label":"Steps","min":1}
     steps = 8
+    # @input {"type":"sampler","label":"Method"}
     method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
     scheduler = "discrete"
 }
 
@@ -33,6 +45,6 @@ fn main() {
     start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = predict, method = method, rng = rng)
     image = vae_decode(vae, dit_to_vae_latents(vae, latent))
-    image::save(output_path, image)
-    return {image = image, latent = latent}
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
 }

@@ -2,19 +2,31 @@
 # docs/models/wan.md — FastWan three-step I2V preset
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/fastwan_ti2v_5b_q8_0.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/umt5-xxl-encoder-Q8_0.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/wan2.2_vae.safetensors"
 
+    # @input {"type":"image","label":"First frame"}
     first_frame_path = "assets/fastwan/wan_i2v_input.JPG"
-    output_path = "output/fastwan-i2v.avi"
+    # @output {"label":"Output video"}
+    output_path = "output/wan2-2-ti2v-5b-fastwan-img2video_%05d.avi"
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "Summer beach vacation style, a white cat wearing sunglasses sits on a surfboard. The fluffy-furred feline gazes directly at the camera with a relaxed expression. Blurred beach scenery forms the background featuring crystal-clear waters, distant green hills, and a blue sky dotted with white clouds. The cat assumes a naturally relaxed posture, as if savoring the sea breeze and warm sunlight. A close-up shot highlights the feline's intricate details and the refreshing atmosphere of the seaside."
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 1024
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
     width = 480
+    # @input {"type":"integer","label":"Height"}
     height = 832
+    # @input {"type":"integer","label":"Frames","min":1}
     frames = 81
+    # @input {"type":"integer","label":"FPS","min":1}
     fps = 16
 }
 
@@ -49,6 +61,6 @@ fn main() {
     start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = predict, method = "lcm", rng = rng, base = base, denoise_mask = video_mask, mask_input = true)
     output_frames = vae_decode(vae, dit_to_vae_latents(vae, latent), tiling = vae_tiling)
-    video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1})
-    return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = latent}
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1})
+    return {output_path = saved_path}
 }

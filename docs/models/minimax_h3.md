@@ -172,10 +172,11 @@ The adapter with `dwd` in its name requires a separate decoder head.
 
 #### Audio/video continuation
 
-The continuation example saves the finished video as `output/continuation-joined.avi`
-at 24 fps. It also writes `output/continuation-part-a.avi`,
-`output/continuation-part-b.avi` with its overlap removed, and `output/continuation-part-a.npy`
-with A's latent.
+The continuation example saves the finished video as
+`output/minimax-h3-av-continuation_NNNNN.avi` at 24 fps, numbered after the
+previous run. It also writes part A, part B with its overlap removed, and part
+A's latent to files named `output/minimax-h3-av-continuation-part-a_NNNNN.avi`,
+`-part-b_NNNNN.avi` and `-part-a_NNNNN.npy`.
 
 Set `overlap_frames` to the maximum overlap you want. The script rounds down
 to a supported overlap and leaves at least half of B for new content. Set it

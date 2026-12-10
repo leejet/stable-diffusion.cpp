@@ -2,23 +2,37 @@
 # docs/models/longcat_image.md — LongCat Image
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/LongCat-Image-Q4_K_M.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/Qwen2.5-VL-7B-Instruct-Q8_0.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/ae.sft"
 
-    output_path = "output/output.png"
+    # @output {"label":"Output image"}
+    output_path = "output/longcat-image-txt2img_%05d.png"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "a lovely cat holding a sign says 'longcat.cpp'"
+    # @input {"type":"textarea","label":"Negative prompt"}
     negative_prompt = ""
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
     width = 512
+    # @input {"type":"integer","label":"Height"}
     height = 512
 
+    # @input {"type":"integer","label":"Steps","min":1}
     steps = 20
+    # @input {"type":"number","label":"CFG scale"}
     cfg_scale = 5.0
+    # @input {"type":"sampler","label":"Method"}
     method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
     scheduler = "discrete"
 }
 
@@ -38,6 +52,6 @@ fn main() {
     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = guided, method = method, rng = rng)
     image = vae_decode(vae, dit_to_vae_latents(vae, latent))
-    image::save(output_path, image)
-    return {image = image, latent = latent}
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
 }

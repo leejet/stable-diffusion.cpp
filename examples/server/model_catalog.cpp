@@ -107,8 +107,11 @@ ModelRoot make_model_root(const fs::path& path, bool primary) {
     }
     std::ostringstream id;
     id << '@' << std::hex << std::setfill('0') << std::setw(16) << hash;
-    root.id    = id.str();
-    root.label = root.path.filename().u8string() + " [" + root.id.substr(1, 8) + "]";
+    root.id          = id.str();
+    root.label       = root.path.filename().u8string() + " [" + root.id.substr(1, 8) + "]";
+    root.script_path = path.lexically_normal().generic_u8string();
+    while (root.script_path.size() > 1 && root.script_path.back() == '/')
+        root.script_path.pop_back();
     return root;
 }
 

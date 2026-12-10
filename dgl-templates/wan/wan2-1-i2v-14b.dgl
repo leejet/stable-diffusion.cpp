@@ -2,27 +2,45 @@
 # docs/models/wan.md — Wan2.1 I2V 14B
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/wan2.1-i2v-14b-480p-Q8_0.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/umt5-xxl-encoder-Q8_0.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/wan_2.1_vae.safetensors"
+    # @input {"type":"model","label":"Vision encoder","category":"clip_vision"}
     vision_path = "models/clip_vision/clip_vision_h.safetensors"
 
+    # @input {"type":"image","label":"First frame"}
     first_frame_path = "input/cat_with_sd_cpp_42.png"
-    output_path = "output/output.avi"
+    # @output {"label":"Output video"}
+    output_path = "output/wan2-1-i2v-14b_%05d.avi"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "a lovely cat"
+    # @input {"type":"textarea","label":"Negative prompt"}
     negative_prompt = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
     width = 480
+    # @input {"type":"integer","label":"Height"}
     height = 832
+    # @input {"type":"integer","label":"Frames","min":1}
     frames = 33
+    # @input {"type":"integer","label":"FPS","min":1}
     fps = 16
 
+    # @input {"type":"integer","label":"Steps","min":1}
     steps = 20
+    # @input {"type":"number","label":"CFG scale"}
     cfg_scale = 6.0
+    # @input {"type":"sampler","label":"Method"}
     method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
     scheduler = "discrete"
 }
 
@@ -65,6 +83,6 @@ fn main() {
     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = guided, method = method, rng = rng)
     output_frames = vae_decode(vae, dit_to_vae_latents(vae, latent))
-    video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = {})
-    return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = latent, audio = {}}
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = {})
+    return {output_path = saved_path}
 }

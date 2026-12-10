@@ -2,28 +2,47 @@
 # docs/models/ltx2.md — LTX-2.3 dev T2V
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/ltx-2.3-22b-dev-UD-Q4_K_M.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/gemma-3-12b-it-qat-UD-Q4_K_XL.gguf"
+    # @input {"type":"model","label":"Embeddings connectors","category":"text_encoders"}
     connectors_path = "models/text_encoders/ltx-2.3-22b-dev_embeddings_connectors.safetensors"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/ltx-2.3-22b-dev_video_vae.safetensors"
+    # @input {"type":"model","label":"Audio VAE","category":"vae"}
     audio_vae_path = "models/vae/ltx-2.3-22b-dev_audio_vae.safetensors"
 
-    output_path = "output/t2v.avi"
+    # @output {"label":"Output video"}
+    output_path = "output/ltx-2-3-dev-txt2video_%05d.avi"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "a lovely cat"
+    # @input {"type":"textarea","label":"Negative prompt"}
     negative_prompt = "worst quality, low quality, blurry, distorted, artifacts"
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
     width = 1280
+    # @input {"type":"integer","label":"Height"}
     height = 736
+    # @input {"type":"integer","label":"Frames","min":1}
     frames = 33
+    # @input {"type":"integer","label":"FPS","min":1}
     fps = 24
 
+    # @input {"type":"integer","label":"Steps","min":1}
     steps = 20
+    # @input {"type":"number","label":"CFG scale"}
     cfg_scale = 6.0
+    # @input {"type":"sampler","label":"Method"}
     method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
     scheduler = "ltx2"
+    # @input {"type":"number","label":"Audio scale"}
     audio_scale = 1
 }
 
@@ -65,6 +84,6 @@ fn main() {
     output_frames = vae_decode(vae, dit_to_vae_latents(vae, video_latent))
     sound_latent = unpack_audio(latent, channels = tensor::shape(video_base)[3], audio_shape = audio_shape, audio_scale = audio_scale)
     audio = audio_vae_decode(audio_vae, sound_latent)
-    video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio)
-    return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = latent, audio = audio}
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio)
+    return {output_path = saved_path}
 }
