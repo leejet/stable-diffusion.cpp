@@ -182,7 +182,7 @@ in `var { ... }`. The assignment supplies the default value. The optional
 | `sampler` | A quoted sampling method name, such as `euler`. The form lists the server's sampling methods. |
 | `scheduler` | A quoted scheduler name, such as `discrete`. The form lists the server's schedulers. |
 | `image`, `video`, `audio` | A quoted media path, such as `input/dog.png`. The form lists matching files under `input/` and `assets/` and previews the selected file. |
-| `model` | A quoted model file path. The form lists the server's model files, filtered by optional `category` such as `diffusion_models`, `text_encoders` or `vae`. |
+| `model` | A quoted model file path. The form lists the server's model files, filtered by optional `category`: one category such as `diffusion_models`, `text_encoders` or `vae`, or a list such as `["vae", "vae_approx"]`. |
 | `file` | A required `fn main` parameter named by the annotation's `name`. The uploaded file arrives as DGL `bytes`. Use optional `accept` to filter the file picker. |
 
 For `integer` and `number` inputs, `min` and `max` are inclusive.

@@ -176,7 +176,9 @@ The continuation example saves the finished video as
 `output/minimax-h3-av-continuation_NNNNN.avi` at 24 fps, numbered after the
 previous run. It also writes part A, part B with its overlap removed, and part
 A's latent to files named `output/minimax-h3-av-continuation-part-a_NNNNN.avi`,
-`-part-b_NNNNN.avi` and `-part-a_NNNNN.npy`.
+`-part-b_NNNNN.avi` and `-part-a_NNNNN.npy`. Each output file has its own
+number sequence, so files from one run can have different numbers, for example
+after a failed run. Use the paths the script returns to find one run's files.
 
 Set `overlap_frames` to the maximum overlap you want. The script rounds down
 to a supported overlap and leaves at least half of B for new content. Set it

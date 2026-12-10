@@ -1,5 +1,6 @@
 #include "output_path.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <stdexcept>
@@ -74,14 +75,14 @@ namespace sd::dgl {
                 name.compare(name.size() - pattern.suffix.size(), pattern.suffix.size(), pattern.suffix) != 0)
                 return false;
             const auto digits = name.substr(pattern.prefix.size(), name.size() - pattern.prefix.size() - pattern.suffix.size());
-            if (digits.size() > 18)
+            if (digits.find_first_not_of("0123456789") != std::string::npos)
+                return false;
+            const auto significant = std::min(digits.find_first_not_of('0'), digits.size());
+            if (digits.size() - significant > 18)
                 return false;
             number = 0;
-            for (const char ch : digits) {
-                if (ch < '0' || ch > '9')
-                    return false;
-                number = number * 10 + uint64_t(ch - '0');
-            }
+            for (size_t index = significant; index < digits.size(); ++index)
+                number = number * 10 + uint64_t(digits[index] - '0');
             return true;
         }
     }

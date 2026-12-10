@@ -4,7 +4,7 @@
 var {
     # @input {"type":"model","label":"Checkpoint","category":"checkpoints"}
     model_path = "models/checkpoints/v1-5-pruned-emaonly.safetensors"
-    # @input {"type":"model","label":"VAE","category":"vae"}
+    # @input {"type":"model","label":"TAE","category":["vae","vae_approx"]}
     vae_path = "models/vae/diffusion_pytorch_model.safetensors"
 
     # @output {"label":"Output image"}

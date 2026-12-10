@@ -17,7 +17,8 @@ var {
     # @input {"type":"number","label":"LoRA weight"}
     lora_weight = 1.0
 
-    reference_paths = ["assets/flux/flux1-dev-q8_0.png"]
+    # @input {"type":"image","label":"Reference image"}
+    reference_path = "assets/flux/flux1-dev-q8_0.png"
     # @output {"label":"Output image"}
     output_path = "output/moss-image-edit_%05d.png"
 
@@ -67,7 +68,7 @@ fn main() {
     vae = load_vae(vae_path, family = "moss_image")
 
     encode_rng = make_rng(rng_type, seed = seed)
-    images = map(reference_paths, process = load_reference)
+    images = map([reference_path], process = load_reference)
     references = map(images, process = encode_reference, vae = vae, rng = encode_rng)
     base = tensor::zeros(latent_shape(vae, width = width, height = height))
     positive = encode_prompt(text, prompt, width = width, height = height, media = images)
