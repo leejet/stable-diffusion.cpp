@@ -32,8 +32,28 @@ as the ConvRot files; no text encoder or GGUF conversion is needed.
 In the repository root, save the official `pos_emb.pt` to `models/pos_emb.pt`.
 Convert it once with Python, PyTorch, and NumPy:
 
+**Windows (PowerShell)**
+
+```powershell
+python -c @"
+import numpy as np
+import torch
+
+x = torch.load(r'.\models\pos_emb.pt', map_location='cpu', weights_only=True)
+np.save(r'.\models\seedvr2_pos_emb.npy', x.float().numpy())
+"@
+```
+
+**Linux/macOS**
+
 ```sh
-python -c "import numpy as np; import torch; x = torch.load('models/pos_emb.pt', map_location='cpu', weights_only=True); np.save('models/seedvr2_pos_emb.npy', x.float().numpy())"
+python -c '
+import numpy as np
+import torch
+
+x = torch.load("./models/pos_emb.pt", map_location="cpu", weights_only=True)
+np.save("./models/seedvr2_pos_emb.npy", x.float().numpy())
+'
 ```
 
 In either script, set `dit_path` to the GGUF file, set
