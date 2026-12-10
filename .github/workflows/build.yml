@@ -670,6 +670,8 @@ jobs:
       - name: Pack artifacts
         if: ${{ ( github.event_name == 'push' && github.ref == 'refs/heads/master' ) || github.event.inputs.create_release == 'true' }}
         run: |
+          Copy-Item ggml/LICENSE .\build\bin\ggml.txt
+          Copy-Item LICENSE .\build\bin\stable-diffusion.cpp.txt
           Copy-Item thirdparty/libwebm/LICENSE.TXT .\build\bin\libwebm.txt
           Copy-Item thirdparty/libwebp/COPYING .\build\bin\libwebp.txt
           Copy-Item .\build\boringssl.txt .\build\bin\
