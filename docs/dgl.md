@@ -1665,6 +1665,8 @@ use `latent_frames = tensor::shape(base)[2]` to follow the generated video.
   `load_dit` and `load_vae`. The example resizes and pads each pixel window
   with tensor functions, encodes it with `vae_encode`, and explicitly
   assembles the predictor's `crossattn` embedding and `concat` condition.
+  For GGUF weights without embedded conditioning, see
+  [how to supply the positive embedding](models/seedvr2.md#use-a-gguf-model).
   A shared RNG feeds the noise and the one-step Euler sampler. The script
   decodes and crops each result before joining the windows. `video::join_windows` discards the
   specified overlap from the returned frame tensors. Frame rate and audio are

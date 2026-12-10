@@ -4,6 +4,8 @@
 var {
     dit_path = "models/diffusion_models/seedvr2_3b_int8_convrot.safetensors"
     vae_path = "models/vae/seedvr2_ema_vae_fp16.safetensors"
+    use_external_embedding = false
+    embedding_path = "models/seedvr2_pos_emb.npy"
 
     input_path = "input/frames"
     output_path = "output/restored.avi"
@@ -56,7 +58,11 @@ fn main() {
     vae = load_vae(vae_path)
     clip = video::load(input_path, fps_num = fps)
     rng = make_rng("cuda", seed = seed)
-    embedding = seedvr2::positive_embedding(dit)
+    embedding = if use_external_embedding {
+        tensor::load(embedding_path)
+    } else {
+        seedvr2::positive_embedding(dit)
+    }
     windows = video::split_windows(clip.video.frames, size = window_size)
     upscaled = map(windows, process = upscale_window, dit = dit, vae = vae, embedding = embedding, factor = factor, rng = rng)
     output = video::join_windows(upscaled)
