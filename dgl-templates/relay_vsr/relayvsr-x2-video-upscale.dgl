@@ -2,16 +2,24 @@
 # docs/models/relay_vsr.md — CLI
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     dit_path = "models/diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/relayvsr_flash_vae_x2_fp32.safetensors"
 
-    input_path = "input/input_frames"
-    output_path = "output/output.avi"
+    # @input {"type":"video","label":"Input video"}
+    input_path = "input/input.avi"
+    # @output {"label":"Output video"}
+    output_path = "output/relayvsr-x2-video-upscale_%05d.avi"
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"integer","label":"FPS","min":1}
     fps = 24
+    # @input {"type":"integer","label":"Window size"}
     window_size = 16
 
+    # @input {"type":"sampler","label":"Method"}
     sampler = "euler"
 }
 
@@ -43,6 +51,6 @@ fn main() {
     windows = video::split_windows(frames, size = window_size, overlap = 1)
     enhanced = map(windows, process = upscale_window, dit = dit, flash = flash, rng = rng, window_size = window_size, sampler = sampler)
     pixels = video::join_windows(enhanced, overlap = 1)
-    video::save(output_path, {frames = pixels, fps_num = clip.video.fps_num, fps_den = clip.video.fps_den}, audio = clip.audio)
-    return { video = pixels }
+    saved_path = video::save(output_path, {frames = pixels, fps_num = clip.video.fps_num, fps_den = clip.video.fps_den}, audio = clip.audio)
+    return {output_path = saved_path}
 }

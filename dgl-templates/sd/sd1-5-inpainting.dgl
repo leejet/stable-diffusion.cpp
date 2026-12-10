@@ -1,20 +1,31 @@
 # version: 0.0.0
 
 var {
+    # @input {"type":"model","label":"Checkpoint","category":"checkpoints"}
     weights = "models/checkpoints/sd-v1-5-inpainting.safetensors"
 
+    # @input {"type":"image","label":"Input image"}
     input_path = "input/input.png"
+    # @input {"type":"image","label":"Mask"}
     mask_path = "input/mask.png"
-    output_path = "output/inpaint.png"
+    # @output {"label":"Output image"}
+    output_path = "output/sd1-5-inpainting_%05d.png"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "A red flower in the masked area"
+    # @input {"type":"textarea","label":"Negative prompt"}
     negative_prompt = ""
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
 
+    # @input {"type":"number","label":"Strength","min":0,"max":1}
     strength = 0.8
+    # @input {"type":"integer","label":"Steps","min":1}
     steps = 20
+    # @input {"type":"number","label":"CFG scale"}
     cfg_scale = 7
+    # @input {"type":"scheduler","label":"Scheduler"}
     scheduler = "karras"
 }
 
@@ -57,6 +68,6 @@ fn main() {
     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = guided, base = base, denoise_mask = denoise_mask, rng = rng)
     image = vae_decode(vae, unet_to_vae_latents(vae, latent))
-    image::save(output_path, image)
-    return { image = image, latent = latent, mask = denoise_mask }
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
 }

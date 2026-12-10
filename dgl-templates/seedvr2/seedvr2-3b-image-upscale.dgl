@@ -2,14 +2,21 @@
 # docs/models/seedvr2.md — Upscale an image
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     dit_path = "models/diffusion_models/seedvr2_3b_int8_convrot.safetensors"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/seedvr2_ema_vae_fp16.safetensors"
 
+    # @input {"type":"image","label":"Input image"}
     input_path = "input/input.png"
-    output_path = "output/restored.png"
+    # @output {"label":"Output image","compare":"input_path"}
+    output_path = "output/seedvr2-3b-image-upscale_%05d.png"
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"integer","label":"Window size"}
     window_size = 5
+    # @input {"type":"integer","label":"Factor"}
     factor = 2
 }
 
@@ -53,13 +60,13 @@ fn upscale_window(frames, dit, vae, embedding, factor, rng) {
 fn main() {
     dit = load_dit(dit_path)
     vae = load_vae(vae_path)
-    image = image::load(input_path)
+    image = image::load(input_path, channels = 3)
     source_frames = tensor::unsqueeze(image, axis = 3)
     rng = make_rng("cuda", seed = seed)
     embedding = seedvr2::positive_embedding(dit)
     windows = video::split_windows(source_frames, size = window_size)
     upscaled = map(windows, process = upscale_window, dit = dit, vae = vae, embedding = embedding, factor = factor, rng = rng)
     output = video::join_windows(upscaled)
-    image::save(output_path, output[:, :, :, 0])
-    return output
+    saved_path = image::save(output_path, output[:, :, :, 0])
+    return {output_path = saved_path}
 }

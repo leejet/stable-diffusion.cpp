@@ -2,24 +2,39 @@
 # docs/models/moss_image.md — MOSS-Image SFT
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/moss_image_sft_int8_convrot_attn.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/Qwen3.5-9B-Q4_K_M.gguf"
+    # @input {"type":"model","label":"Tokenizer","category":"tokenizers"}
     tokenizer_path = "models/tokenizers/tokenizer_qwen3.5.json"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/flux2_ae.safetensors"
 
-    output_path = "output/output.png"
+    # @output {"label":"Output image"}
+    output_path = "output/moss-image-sft-txt2img_%05d.png"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "a lovely cat holding a sign says 'moss-image.cpp'"
+    # @input {"type":"textarea","label":"Negative prompt"}
     negative_prompt = ""
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
     width = 1024
+    # @input {"type":"integer","label":"Height"}
     height = 1024
 
+    # @input {"type":"integer","label":"Steps","min":1}
     steps = 20
+    # @input {"type":"number","label":"CFG scale"}
     cfg_scale = 3.0
+    # @input {"type":"sampler","label":"Method"}
     method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
     scheduler = "discrete"
 }
 
@@ -39,6 +54,6 @@ fn main() {
     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = guided, method = method, rng = rng)
     image = vae_decode(vae, dit_to_vae_latents(vae, latent))
-    image::save(output_path, image)
-    return {image = image, latent = latent}
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
 }

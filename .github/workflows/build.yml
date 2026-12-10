@@ -441,12 +441,28 @@ jobs:
           method: "network"
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
 
+      - name: Install Windows ccache
+        if: matrix.build == 'cuda12'
+        shell: pwsh
+        run: &install-windows-ccache |
+          $package = 'ccache-4.13-windows-x86_64'
+          $archive = Join-Path $env:RUNNER_TEMP "$package.zip"
+          Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v4.13/$package.zip" -OutFile $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP -Force
+
+          $ccacheDir = Join-Path $env:RUNNER_TEMP $package
+          $hash = (Get-FileHash -LiteralPath (Join-Path $ccacheDir 'ccache.exe') -Algorithm SHA256).Hash
+          if ($hash -ne '698c8dfe4eb133458411d0e655cbddc0a6ce819b42eafdb3f77a5862cdf6c852') {
+            throw 'SHA-256 mismatch for ccache.exe'
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $ccacheDir
+
       - name: Cache CUDA compilation
         if: matrix.build == 'cuda12'
         uses: ggml-org/ccache-action@v1.2.21
         with:
           variant: ccache
-          install: binary
+          install: "no"
           key: windows-cuda-12.8.1-x64
           max-size: "2G"
 
@@ -568,9 +584,14 @@ jobs:
           path: C:\TheRock\build
           key: rocm-wheels-${{ env.ROCM_VERSION }}-${{ runner.os }}
 
+      - name: Install Windows ccache
+        shell: pwsh
+        run: *install-windows-ccache
+
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.21
         with:
+          install: "no"
           key: windows-rocm-${{ env.ROCM_VERSION }}-x64
           evict-old-files: 1d
 

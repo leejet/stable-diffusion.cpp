@@ -2,15 +2,23 @@
 # docs/models/seedvr2.md — Upscale a video
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     dit_path = "models/diffusion_models/seedvr2_3b_int8_convrot.safetensors"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/seedvr2_ema_vae_fp16.safetensors"
 
-    input_path = "input/frames"
-    output_path = "output/restored.avi"
+    # @input {"type":"video","label":"Input video"}
+    input_path = "input/input.avi"
+    # @output {"label":"Output video"}
+    output_path = "output/seedvr2-3b-video-upscale_%05d.avi"
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"integer","label":"FPS","min":1}
     fps = 24
+    # @input {"type":"integer","label":"Window size"}
     window_size = 1
+    # @input {"type":"integer","label":"Factor"}
     factor = 2
 }
 
@@ -60,6 +68,6 @@ fn main() {
     windows = video::split_windows(clip.video.frames, size = window_size)
     upscaled = map(windows, process = upscale_window, dit = dit, vae = vae, embedding = embedding, factor = factor, rng = rng)
     output = video::join_windows(upscaled)
-    video::save(output_path, {frames = output, fps_num = clip.video.fps_num, fps_den = clip.video.fps_den}, audio = clip.audio)
-    return output
+    saved_path = video::save(output_path, {frames = output, fps_num = clip.video.fps_num, fps_den = clip.video.fps_den}, audio = clip.audio)
+    return {output_path = saved_path}
 }

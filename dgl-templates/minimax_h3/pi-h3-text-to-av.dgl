@@ -2,19 +2,31 @@
 # docs/models/minimax_h3.md — pi-H3 four-step generation
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/minimax_h3_fl2va_pruned-Q4_K_M.gguf"
+    # @input {"type":"text","label":"Adapter LoRA"}
     adapter_path = "models/loras/minimax/pi_h3_4step_adapter.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/minimax_h3_video_vae_fp16.safetensors"
+    # @input {"type":"model","label":"Audio VAE","category":"vae"}
     audio_vae_path = "models/vae/minimax_h3_audio_vae_fp32.safetensors"
 
-    output_path = "output/pi-h3-output.avi"
+    # @output {"label":"Output video"}
+    output_path = "output/pi-h3-text-to-av_%05d.avi"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "A red fox trots through a snowy pine forest. Snow crunches underfoot and birds chirp in the distance."
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"integer","label":"Width"}
     width = 864
+    # @input {"type":"integer","label":"Height"}
     height = 480
+    # @input {"type":"integer","label":"Frames","min":1}
     frames = 56
+    # @input {"type":"integer","label":"FPS","min":1}
     fps = 24
 }
 
@@ -52,6 +64,6 @@ fn main() {
     sound = tensor::reshape(tail, [tensor::numel(tail)])
     sound_latent = tensor::div(tensor::reshape(sound[:audio_count], audio_shape), 4)
     audio = audio_vae_decode(audio_vae, sound_latent)
-    video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio, trim_audio = true)
-    return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = latent, audio = audio}
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio, trim_audio = true)
+    return {output_path = saved_path}
 }

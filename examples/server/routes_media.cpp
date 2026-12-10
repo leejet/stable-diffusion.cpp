@@ -1,6 +1,8 @@
 #include "routes.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -237,6 +239,16 @@ namespace media_view {
         if (extension == ".webp" && header.size() >= 16 && header.substr(0, 4) == "RIFF" && header.substr(8, 7) == "WEBPVP8" &&
             (header[15] == ' ' || header[15] == 'L' || header[15] == 'X'))
             return "image/webp";
+        if (extension == ".wav" && header.size() >= 12 && header.substr(0, 4) == "RIFF" && header.substr(8, 4) == "WAVE")
+            return "audio/wav";
+        if (extension == ".mp3" && (header.substr(0, 3) == "ID3" ||
+                                    (header.size() >= 2 && static_cast<unsigned char>(header[0]) == 0xff &&
+                                     (static_cast<unsigned char>(header[1]) & 0xe0) == 0xe0)))
+            return "audio/mpeg";
+        if (extension == ".flac" && header.substr(0, 4) == "fLaC")
+            return "audio/flac";
+        if (extension == ".ogg" && header.substr(0, 4) == "OggS")
+            return "audio/ogg";
         if (extension == ".webm" && has_webm_doctype(header, size))
             return "video/webm";
         if (extension == ".avi" && header.size() >= 12 && header.substr(0, 4) == "RIFF" && header.substr(8, 4) == "AVI ")
@@ -278,6 +290,75 @@ namespace media_view {
                                  });
         return true;
     }
+
+    static const char* media_kind(std::string extension) {
+        for (auto& ch : extension) {
+            if (ch >= 'A' && ch <= 'Z')
+                ch += 'a' - 'A';
+        }
+        if (extension == ".png" || extension == ".jpg" || extension == ".jpeg" || extension == ".gif" || extension == ".webp")
+            return "image";
+        if (extension == ".mp4" || extension == ".webm" || extension == ".avi")
+            return "video";
+        if (extension == ".wav" || extension == ".mp3" || extension == ".flac" || extension == ".ogg")
+            return "audio";
+        return nullptr;
+    }
+
+    static bool valid_utf8(std::string_view text) {
+        for (size_t index = 0; index < text.size();) {
+            const auto lead = static_cast<unsigned char>(text[index]);
+            size_t length   = lead < 0x80 ? 1 : (lead >> 5) == 0x06 ? 2 : (lead >> 4) == 0x0e ? 3 : (lead >> 3) == 0x1e ? 4 : 0;
+            if (length == 0 || index + length > text.size())
+                return false;
+            uint32_t code = length == 1 ? lead : lead & (0x7f >> length);
+            for (size_t offset = 1; offset < length; ++offset) {
+                const auto next = static_cast<unsigned char>(text[index + offset]);
+                if ((next & 0xc0) != 0x80)
+                    return false;
+                code = (code << 6) | (next & 0x3f);
+            }
+            static const uint32_t minimum[] = {0, 0, 0x80, 0x800, 0x10000};
+            if (code < minimum[length] || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
+                return false;
+            index += length;
+        }
+        return true;
+    }
+
+    static void list_media(const std::string& root, json& items) {
+        constexpr size_t max_files = 10000;
+        std::error_code ec;
+        const fs::path base = fs::u8path(root);
+        if (!fs::is_directory(fs::symlink_status(base, ec)))
+            return;
+        fs::recursive_directory_iterator it(base, fs::directory_options::skip_permission_denied, ec), end;
+        for (; !ec && it != end && items.size() < max_files; it.increment(ec)) {
+            const auto type = it->symlink_status(ec).type();
+            if (ec)
+                break;
+            if (type != fs::file_type::directory && type != fs::file_type::regular)
+                it.disable_recursion_pending();
+            if (type != fs::file_type::regular)
+                continue;
+            try {
+                const auto path  = it->path().lexically_relative(base).generic_u8string();
+                const auto* kind = media_kind(it->path().extension().u8string());
+                if (!kind)
+                    continue;
+                bool valid = valid_utf8(path);
+                for (size_t start = 0; valid && start <= path.size();) {
+                    const auto slash = std::min(path.find('/', start), path.size());
+                    valid            = valid_component(std::string_view(path).substr(start, slash - start));
+                    start            = slash + 1;
+                }
+                if (valid)
+                    items.push_back({{"root", root}, {"path", path}, {"kind", kind}});
+            } catch (const std::system_error&) {
+                // Names that cannot be represented as UTF-8 cannot be requested from the view endpoint.
+            }
+        }
+    }
 }
 
 void register_media_view_endpoint(httplib::Server& svr, bool enabled, const std::filesystem::path& output_root) {
@@ -296,5 +377,16 @@ void register_media_view_endpoint(httplib::Server& svr, bool enabled, const std:
             // Invalid path encodings are treated like unavailable files.
         }
         res.status = 404;
+    });
+    svr.Get("/sdcpp/v1/media-files", [enabled](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
+        if (!enabled) {
+            res.status = 403;
+            return;
+        }
+        json items = json::array();
+        media_view::list_media("input", items);
+        media_view::list_media("assets", items);
+        res.set_content(json({{"files", items}}).dump(), "application/json");
     });
 }

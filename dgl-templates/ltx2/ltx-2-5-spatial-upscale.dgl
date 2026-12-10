@@ -2,31 +2,52 @@
 # docs/models/ltx2.md — LTX-2.5 spatial latent upscale
 
 var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
     model_path = "models/diffusion_models/ltx-2.5-22b-dev-transformer-Q8_0.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/text_encoders/gemma4-12b-with-proj-ltx-2.5-Q8_0.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
     vae_path = "models/vae/ltx-2.5-video-vae-conv-bf16.safetensors"
+    # @input {"type":"model","label":"Audio VAE","category":"vae"}
     audio_vae_path = "models/vae/ltx-2.5-audio-vae-bf16.safetensors"
+    # @input {"type":"text","label":"Latent upscaler"}
     hires_model_path = "models/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
 
-    output_path = "output/hires_t2v.avi"
+    # @output {"label":"Output video"}
+    output_path = "output/ltx-2-5-spatial-upscale_%05d.avi"
 
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "a lovely cat"
+    # @input {"type":"textarea","label":"Negative prompt"}
     negative_prompt = ""
 
+    # @input {"type":"integer","label":"Seed"}
     seed = 42
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cuda"
+    # @input {"type":"integer","label":"Width"}
     width = 640
+    # @input {"type":"integer","label":"Height"}
     height = 352
+    # @input {"type":"integer","label":"Frames","min":1}
     frames = 121
+    # @input {"type":"integer","label":"FPS","min":1}
     fps = 16
 
+    # @input {"type":"integer","label":"Steps","min":1}
     steps = 20
+    # @input {"type":"number","label":"CFG scale"}
     cfg_scale = 3.0
+    # @input {"type":"sampler","label":"Method"}
     method = "euler"
+    # @input {"type":"scheduler","label":"Scheduler"}
     scheduler = "ltx2"
+    # @input {"type":"number","label":"Audio scale"}
     audio_scale = 1
 
+    # @input {"type":"integer","label":"Hires steps","min":1}
     hires_steps = 6
+    # @input {"type":"integer","label":"Hires scheduler steps","min":1}
     hires_scheduler_steps = 8
 }
 
@@ -87,6 +108,6 @@ fn main() {
     output_frames = vae_decode(vae, dit_to_vae_latents(vae, video_latent))
     sound_latent = unpack_audio(hires_latent, channels = tensor::shape(video_base)[3], audio_shape = hires_audio_shape, audio_scale = audio_scale)
     audio = audio_vae_decode(audio_vae, sound_latent)
-    video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio)
-    return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = hires_latent, audio = audio}
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio)
+    return {output_path = saved_path}
 }

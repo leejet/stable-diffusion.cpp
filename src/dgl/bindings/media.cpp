@@ -9,6 +9,7 @@
 #include "dgl/ops/ffmpeg_process.h"
 #include "dgl/ops/image.h"
 #include "dgl/ops/media_encoding.h"
+#include "dgl/output_path.h"
 
 namespace sd::dgl {
     OutputSignature media_signature() {
@@ -86,8 +87,8 @@ namespace sd::dgl {
         if (data == media.fields.end() || data->second.type().kind != Kind::Bytes ||
             mime == media.fields.end() || mime->second.type().kind != Kind::String)
             throw std::runtime_error("media::save requires a dict with data (bytes) and mime_type (string)");
-        const auto path = get_string(args, "path");
+        const auto path = resolve_output_path(get_string(args, "path"));
         ops::save_media(path, data->second.as<Bytes>()->data, mime->second.scalar.get<std::string>());
-        return Value::void_value();
+        return Value::literal(path);
     }
 }

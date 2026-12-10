@@ -1,10 +1,15 @@
 # version: 0.0.0
 # docs/models/kandinsky_imagesr.md
 var {
+    # @input {"type":"text","label":"Diffusion model"}
     dit_path = "models/Kandinsky-ImageSR-2.0/transformer/diffusion_pytorch_model.safetensors"
+    # @input {"type":"text","label":"VAE"}
     vae_path = "models/Kandinsky-ImageSR-2.0/vae/diffusion_pytorch_model.safetensors"
+    # @input {"type":"image","label":"Input image"}
     input_path = "input/input.png"
-    output_path = "output/upscaled.png"
+    # @output {"label":"Output image","compare":"input_path"}
+    output_path = "output/upscale_%05d.png"
+    # @input {"type":"checkbox","label":"Upscale 4x"}
     upscale_4x = false
 }
 
@@ -82,6 +87,6 @@ fn main() {
                vae = vae, rng = make_rng("cuda", seed = 42), sigmas = tensor::vector([timestep, 0.0]), window = hann_window())
     cropped = tensor::crop(tensor::div(sum.pixels, sum.weights), axes = [0, 1], start = [0, 0], size = [shape[0] * factor, shape[1] * factor])
     output = image::to_u8(cropped)
-    image::save(output_path, output)
-    return output
+    saved_path = image::save(output_path, output)
+    return {output_path = saved_path}
 }
