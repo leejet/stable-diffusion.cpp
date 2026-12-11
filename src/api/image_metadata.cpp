@@ -310,6 +310,9 @@ namespace sd::metadata_reader {
 
         size_t capacity = std::min(budget, std::max<size_t>(256, size * 4));
         while (true) {
+            // Charge every attempt up front: a failed inflation, such as a bad
+            // checksum after the full output, still costs its expansion work.
+            budget -= capacity;
             std::vector<unsigned char> buffer(capacity);
             unsigned long dest_len = static_cast<unsigned long>(buffer.size());
             int status             = mz_uncompress(buffer.data(),
@@ -318,7 +321,7 @@ namespace sd::metadata_reader {
                                                    static_cast<unsigned long>(size));
             if (status == MZ_OK) {
                 text.assign(reinterpret_cast<const char*>(buffer.data()), dest_len);
-                budget -= dest_len;
+                budget += capacity - dest_len;
                 return true;
             }
             if (status != MZ_BUF_ERROR) {
@@ -327,10 +330,8 @@ namespace sd::metadata_reader {
                 error = oss.str();
                 return false;
             }
-            if (capacity >= budget) {
-                // Later chunks would only repeat the same failed expansion.
-                budget = 0;
-                error  = "decompressed metadata exceeds the per-file limit";
+            if (budget == 0) {
+                error = "decompressed metadata exceeds the per-file limit";
                 return false;
             }
             capacity = std::min(budget, capacity * 2);
@@ -573,6 +574,13 @@ namespace sd::metadata_reader {
         std::vector<std::pair<std::string, uint32_t>> subifds;
 
         for (uint16_t i = 0; i < count; ++i) {
+            // Entries share the payload-sized budget with values, so overlapping
+            // tables cannot emit more entries than the payload could hold.
+            if (value_budget < 12) {
+                warning = "Exif entries exceed the decoding limit";
+                break;
+            }
+            value_budget -= 12;
             const size_t entry_offset    = ifd_offset + 2 + static_cast<size_t>(i) * 12;
             const uint16_t tag           = read_u16_tiff(data, entry_offset, little_endian);
             const uint16_t type          = read_u16_tiff(data, entry_offset + 2, little_endian);
@@ -607,12 +615,13 @@ namespace sd::metadata_reader {
                 value_offset = tiff_start + value_pointer;
                 raw_ptr      = data.data() + value_offset;
             }
-            if (total_size > value_budget || (type != 2 && type != 7 && value_count > max_exif_array_values)) {
+            const size_t external_size = total_size <= 4 ? 0 : total_size;
+            if (external_size > value_budget || (type != 2 && type != 7 && value_count > max_exif_array_values)) {
                 tag_json["error"] = "Exif value exceeds the decoding limit";
                 ifd["tags"].push_back(tag_json);
                 continue;
             }
-            value_budget -= total_size;
+            value_budget -= external_size;
 
             tag_json["value"] = parse_exif_value(data,
                                                  value_offset,
@@ -1450,6 +1459,13 @@ namespace sd::metadata {
                 const char c = text[offset];
                 if (c == '#' || text.compare(offset, 2, "//") == 0) {
                     offset = text.find('\n', offset);
+                } else if (c == '"') {
+                    for (++offset; offset < text.size() && text[offset] != '"' && text[offset] != '\n'; ++offset) {
+                        if (text[offset] == '\\')
+                            ++offset;
+                    }
+                    ++offset;
+                    after_fn = false;
                 } else if (std::isspace(static_cast<unsigned char>(c))) {
                     ++offset;
                 } else if (is_identifier(c)) {
