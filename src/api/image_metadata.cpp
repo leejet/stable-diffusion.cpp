@@ -1342,6 +1342,10 @@ namespace sd::metadata_reader {
 
     // QuickTime metadata lists its names in a keys box; ilst items refer to
     // them by 1-based index in place of an item type.
+    // Each ilst item copies the name of the key it refers to, so a long name
+    // would multiply across items. Real keys are short reverse-DNS names.
+    constexpr size_t max_mp4_key_bytes = 256;
+
     static bool parse_mp4_keys(const Bytes& data, size_t offset, size_t end, std::vector<std::string>& keys) {
         if (end - offset < 8)
             return false;
@@ -1351,7 +1355,8 @@ namespace sd::metadata_reader {
             const size_t size = end - offset >= 8 ? read_u32_be(data, offset) : 0;
             if (size < 8 || size > end - offset)
                 return false;
-            keys.push_back(bytes_to_string(data.data() + offset + 8, data.data() + offset + size));
+            // An empty name keeps later indices aligned; items that use it keep their raw type.
+            keys.push_back(size - 8 <= max_mp4_key_bytes ? bytes_to_string(data.data() + offset + 8, data.data() + offset + size) : std::string());
             offset += size;
         }
         return true;
@@ -1371,7 +1376,7 @@ namespace sd::metadata_reader {
             auto name          = mp4_box_name(data.data() + offset + 4);
             if (parent == "ilst" && keys) {
                 const uint32_t index = read_u32_be(data, offset + 4);
-                if (index >= 1 && index <= keys->size())
+                if (index >= 1 && index <= keys->size() && !(*keys)[index - 1].empty())
                     name = (*keys)[index - 1];
             }
             size_t header_size = 8;
