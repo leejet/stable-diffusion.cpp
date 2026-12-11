@@ -2,7 +2,6 @@
 
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <sstream>
 #include <vector>
 
@@ -74,13 +73,17 @@ static void print_text_report(const std::string& path, const json& report, bool 
 }
 
 std::optional<std::string> read_media_metadata(const std::string& path, const std::string& format, bool raw, bool brief, bool structural) {
-    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
-    if (!file) {
+    const auto file_path = std::filesystem::u8path(path);
+    std::error_code ec;
+    const bool regular = std::filesystem::is_regular_file(file_path, ec);
+    const auto size    = regular ? std::filesystem::file_size(file_path, ec) : 0;
+    std::ifstream file(file_path, std::ios::binary);
+    if (!regular || ec || !file) {
         LOG_ERROR("failed to open file: %s", path.c_str());
         return std::nullopt;
     }
-    const std::vector<char> data(std::istreambuf_iterator<char>(file), {});
-    if (file.bad()) {
+    std::vector<char> data(static_cast<size_t>(size));
+    if (!file.read(data.data(), static_cast<std::streamsize>(data.size()))) {
         LOG_ERROR("failed to read file: %s", path.c_str());
         return std::nullopt;
     }

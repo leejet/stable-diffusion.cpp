@@ -41,6 +41,10 @@ namespace sd::metadata_reader {
     constexpr int MZ_OK        = 0;
     constexpr int MZ_BUF_ERROR = -5;
 
+    // Server uploads reach these parsers, so bound what small inputs can expand into.
+    constexpr size_t max_decoded_metadata_bytes = 64 * 1024 * 1024;
+    constexpr size_t max_ifd_count              = 64;
+
     uint16_t read_u16_be(const Bytes& data, size_t offset) {
         return (static_cast<uint16_t>(data[offset]) << 8) |
                static_cast<uint16_t>(data[offset + 1]);
@@ -288,17 +292,19 @@ namespace sd::metadata_reader {
         return oss.str();
     }
 
+    // budget is the decoded byte allowance shared by all chunks of one file.
     bool decompress_zlib(const uint8_t* data,
                          size_t size,
                          std::string& text,
-                         std::string& error) {
+                         std::string& error,
+                         size_t& budget) {
         if (size == 0) {
             text.clear();
             return true;
         }
 
-        size_t capacity = std::max<size_t>(256, size * 4);
-        for (int attempt = 0; attempt < 8; ++attempt) {
+        size_t capacity = std::min(budget, std::max<size_t>(256, size * 4));
+        while (true) {
             std::vector<unsigned char> buffer(capacity);
             unsigned long dest_len = static_cast<unsigned long>(buffer.size());
             int status             = mz_uncompress(buffer.data(),
@@ -307,6 +313,7 @@ namespace sd::metadata_reader {
                                                    static_cast<unsigned long>(size));
             if (status == MZ_OK) {
                 text.assign(reinterpret_cast<const char*>(buffer.data()), dest_len);
+                budget -= dest_len;
                 return true;
             }
             if (status != MZ_BUF_ERROR) {
@@ -315,11 +322,12 @@ namespace sd::metadata_reader {
                 error = oss.str();
                 return false;
             }
-            capacity *= 2;
+            if (capacity >= budget) {
+                error = "decompressed metadata exceeds the per-file limit";
+                return false;
+            }
+            capacity = std::min(budget, capacity * 2);
         }
-
-        error = "zlib decompression exceeded retry budget";
-        return false;
     }
 
     void append_raw_preview(json& entry, const uint8_t* data, size_t size, bool include_raw) {
@@ -529,6 +537,10 @@ namespace sd::metadata_reader {
         if (offset == 0) {
             return nullptr;
         }
+        if (visited.size() >= max_ifd_count) {
+            warning = "too many IFDs";
+            return nullptr;
+        }
         if (!visited.insert(offset).second) {
             warning = "detected recursive IFD pointer";
             return nullptr;
@@ -710,6 +722,7 @@ namespace sd::metadata_reader {
 
         result["format"]  = "PNG";
         result["entries"] = json::array();
+        size_t decoded_budget = max_decoded_metadata_bytes;
 
         size_t offset = sizeof(sig);
         while (offset + 12 <= data.size()) {
@@ -766,7 +779,8 @@ namespace sd::metadata_reader {
                     if (decompress_zlib(separator + 2,
                                         static_cast<size_t>(payload + length - (separator + 2)),
                                         text,
-                                        decompress_error)) {
+                                        decompress_error,
+                                        decoded_budget)) {
                         meta["text"] = text;
                     } else {
                         meta["decompression_error"] = decompress_error;
@@ -809,7 +823,8 @@ namespace sd::metadata_reader {
                         if (decompress_zlib(cursor,
                                             static_cast<size_t>(payload + length - cursor),
                                             text,
-                                            decompress_error)) {
+                                            decompress_error,
+                                            decoded_budget)) {
                             meta["text"] = text;
                         } else {
                             meta["decompression_error"] = decompress_error;
@@ -840,7 +855,8 @@ namespace sd::metadata_reader {
                     if (decompress_zlib(separator + 2,
                                         static_cast<size_t>(payload + length - (separator + 2)),
                                         profile,
-                                        decompress_error)) {
+                                        decompress_error,
+                                        decoded_budget)) {
                         meta["profile_size"] = profile.size();
                         if (include_raw) {
                             meta["profile_hex_preview"] =
@@ -1316,11 +1332,15 @@ namespace sd::metadata_reader {
                 if (!ok && error.empty())
                     error = "truncated MP4 meta box";
             } else if (parent == "ilst") {
-                for (size_t item = payload; item + 16 <= stop;) {
-                    const size_t item_size = read_u32_be(data, item);
-                    if (item_size < 8 || item_size > stop - item)
+                for (size_t item = payload; item < stop;) {
+                    const size_t item_size = stop - item >= 8 ? read_u32_be(data, item) : 0;
+                    const bool is_data     = item_size >= 8 && memcmp(data.data() + item + 4, "data", 4) == 0;
+                    if (item_size < (is_data ? 16u : 8u) || item_size > stop - item) {
+                        error = "invalid MP4 metadata item";
+                        ok    = false;
                         break;
-                    if (item_size >= 16 && memcmp(data.data() + item + 4, "data", 4) == 0) {
+                    }
+                    if (is_data) {
                         result["entries"].push_back({{"entry_type", "tag"},
                                                      {"name", name},
                                                      {"metadata_like", true},
@@ -1399,6 +1419,30 @@ namespace sd::metadata {
             return found(std::move(source));
         }
 
+        bool is_identifier(char c) {
+            return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+        }
+
+        // Matches the lexer's separators: whitespace and line comments.
+        bool declares_main(std::string_view text) {
+            for (size_t offset = text.find("fn"); offset != std::string_view::npos; offset = text.find("fn", offset + 2)) {
+                if ((offset > 0 && is_identifier(text[offset - 1])) || (offset + 2 < text.size() && is_identifier(text[offset + 2])))
+                    continue;
+                size_t cursor = offset + 2;
+                while (cursor < text.size()) {
+                    if (std::isspace(static_cast<unsigned char>(text[cursor])))
+                        ++cursor;
+                    else if (text[cursor] == '#' || text.compare(cursor, 2, "//") == 0)
+                        cursor = std::min(text.size(), text.find('\n', cursor));
+                    else
+                        break;
+                }
+                if (text.compare(cursor, 4, "main") == 0 && (cursor + 4 == text.size() || !is_identifier(text[cursor + 4])))
+                    return true;
+            }
+            return false;
+        }
+
         json entry_dgl(const json& entry) {
             const auto type = entry.value("entry_type", "");
             const auto name = entry.value("name", "");
@@ -1416,7 +1460,7 @@ namespace sd::metadata {
                 (type == "tag" && (name == "COMMENT" || name == "comment" || name == "\xC2\xA9"
                                                                                      "cmt"))) {
                 auto text = metadata_reader::trim_trailing_nuls(data.value("text", ""));
-                if (text.find("fn main") != std::string::npos)
+                if (declares_main(text))
                     return found(std::move(text));
             }
             return {};
