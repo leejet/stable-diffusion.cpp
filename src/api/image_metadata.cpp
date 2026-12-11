@@ -46,6 +46,14 @@ namespace sd::metadata_reader {
     constexpr size_t max_ifd_count              = 64;
     constexpr uint32_t max_exif_array_values    = 4096;
 
+    // Exif tags may share bytes and payloads may repeat, so tags draw on one
+    // allowance per file rather than on each payload's size.
+    constexpr size_t max_exif_bytes_per_file = 1024 * 1024;
+
+    // Containers can repeat items cheaply (an empty PNG chunk is 12 bytes), so
+    // the report size cannot be left to the input size.
+    constexpr size_t max_metadata_entries = 65536;
+
     uint16_t read_u16_be(const Bytes& data, size_t offset) {
         return (static_cast<uint16_t>(data[offset]) << 8) |
                static_cast<uint16_t>(data[offset + 1]);
@@ -113,6 +121,13 @@ namespace sd::metadata_reader {
             oss << " ...";
         }
         return oss.str();
+    }
+
+    void push_entry(json& result, json entry) {
+        auto& entries = result["entries"];
+        if (entries.size() >= max_metadata_entries)
+            throw std::runtime_error("metadata entries exceed the limit");
+        entries.push_back(std::move(entry));
     }
 
     std::string marker_name(uint8_t marker) {
@@ -357,6 +372,7 @@ namespace sd::metadata_reader {
     json parse_exif_tiff(const uint8_t* payload,
                          size_t size,
                          bool include_raw,
+                         size_t& budget,
                          std::string& error);
 
     bool parse_png(const Bytes& data,
@@ -686,6 +702,7 @@ namespace sd::metadata_reader {
     json parse_exif_tiff(const uint8_t* payload,
                          size_t size,
                          bool include_raw,
+                         size_t& budget,
                          std::string& error) {
         const Bytes data{payload, size};
         json result;
@@ -714,8 +731,6 @@ namespace sd::metadata_reader {
         }
 
         std::set<uint32_t> visited;
-        // Tags may point at shared bytes; decode no more than the payload holds.
-        size_t value_budget = size;
         std::string warning;
         json ifd0 = parse_ifd(data,
                               0,
@@ -724,7 +739,7 @@ namespace sd::metadata_reader {
                               "IFD0",
                               include_raw,
                               visited,
-                              value_budget,
+                              budget,
                               warning);
 
         result["byte_order"] = little_endian ? "little_endian" : "big_endian";
@@ -751,7 +766,9 @@ namespace sd::metadata_reader {
 
         result["format"]  = "PNG";
         result["entries"] = json::array();
+
         size_t decoded_budget = max_decoded_metadata_bytes;
+        size_t exif_budget    = max_exif_bytes_per_file;
 
         size_t offset = sizeof(sig);
         while (offset + 12 <= data.size()) {
@@ -865,7 +882,7 @@ namespace sd::metadata_reader {
                 }
             } else if (type == "eXIf") {
                 std::string exif_error;
-                json meta = parse_exif_tiff(payload, length, include_raw, exif_error);
+                json meta = parse_exif_tiff(payload, length, include_raw, exif_budget, exif_error);
                 if (!meta.empty()) {
                     entry["data"] = std::move(meta);
                 }
@@ -930,7 +947,7 @@ namespace sd::metadata_reader {
                 append_raw_preview(entry, payload, length, include_raw);
             }
 
-            result["entries"].push_back(entry);
+            push_entry(result, entry);
             offset += static_cast<size_t>(length) + 4;
 
             if (type == "IEND") {
@@ -953,6 +970,8 @@ namespace sd::metadata_reader {
 
         result["format"]  = "JPEG";
         result["entries"] = json::array();
+
+        size_t exif_budget = max_exif_bytes_per_file;
 
         size_t offset = 2;
         while (offset + 1 < data.size()) {
@@ -1021,7 +1040,7 @@ namespace sd::metadata_reader {
             } else if (marker == 0xE1 && payload_size >= 6 &&
                        memcmp(payload, "Exif\0\0", 6) == 0) {
                 std::string exif_error;
-                json meta = parse_exif_tiff(payload + 6, payload_size - 6, include_raw, exif_error);
+                json meta = parse_exif_tiff(payload + 6, payload_size - 6, include_raw, exif_budget, exif_error);
                 if (!meta.empty()) {
                     entry["data"] = std::move(meta);
                 }
@@ -1058,7 +1077,7 @@ namespace sd::metadata_reader {
                 append_raw_preview(entry, payload, payload_size, include_raw);
             }
 
-            result["entries"].push_back(entry);
+            push_entry(result, entry);
             offset += payload_size;
         }
 
@@ -1078,6 +1097,8 @@ namespace sd::metadata_reader {
 
         result["format"]  = "WEBP";
         result["entries"] = json::array();
+
+        size_t exif_budget = max_exif_bytes_per_file;
 
         size_t offset = 12;
         while (offset + 8 <= data.size()) {
@@ -1116,7 +1137,7 @@ namespace sd::metadata_reader {
                 };
             } else if (raw_type == "EXIF") {
                 std::string exif_error;
-                json meta = parse_exif_tiff(payload, length, include_raw, exif_error);
+                json meta = parse_exif_tiff(payload, length, include_raw, exif_budget, exif_error);
                 if (!meta.empty()) {
                     entry["data"] = std::move(meta);
                 }
@@ -1135,7 +1156,7 @@ namespace sd::metadata_reader {
                 append_raw_preview(entry, payload, length, include_raw);
             }
 
-            result["entries"].push_back(entry);
+            push_entry(result, entry);
             offset += static_cast<size_t>(length) + (length & 1u);
         }
 
@@ -1171,7 +1192,7 @@ namespace sd::metadata_reader {
             } else {
                 append_raw_preview(entry, data.data() + offset, size, include_raw);
             }
-            result["entries"].push_back(std::move(entry));
+            push_entry(result, std::move(entry));
             offset += size + (size & 1u);
         }
         return true;
@@ -1285,7 +1306,7 @@ namespace sd::metadata_reader {
                 if (unknown)
                     entry["unknown_size"] = true;
                 append_raw_preview(entry, data.data() + offset, stop - offset, include_raw);
-                result["entries"].push_back(std::move(entry));
+                push_entry(result, std::move(entry));
             }
             if (container) {
                 if (!parse_webm_elements(data, offset, stop, id, id == 0x1F43B675 && unknown,
@@ -1296,7 +1317,7 @@ namespace sd::metadata_reader {
             }
         }
         if (parent == 0x67C8 && has_text) {
-            result["entries"].push_back({{"entry_type", "tag"}, {"name", tag_name}, {"metadata_like", true}, {"data", {{"text", tag_text}}}});
+            push_entry(result, {{"entry_type", "tag"}, {"name", tag_name}, {"metadata_like", true}, {"data", {{"text", tag_text}}}});
         }
         return true;
     }
@@ -1373,7 +1394,7 @@ namespace sd::metadata_reader {
             if (parent.empty()) {
                 json entry = {{"entry_type", "box"}, {"name", name}, {"length", stop - payload}, {"metadata_like", false}};
                 append_raw_preview(entry, data.data() + payload, std::min<size_t>(stop - payload, 64), include_raw);
-                result["entries"].push_back(std::move(entry));
+                push_entry(result, std::move(entry));
             }
             bool ok = true;
             if ((parent.empty() && name == "moov") || (parent == "moov" && name == "udta") || (parent == "meta" && name == "ilst")) {
@@ -1397,7 +1418,7 @@ namespace sd::metadata_reader {
                         break;
                     }
                     if (is_data) {
-                        result["entries"].push_back({{"entry_type", "tag"},
+                        push_entry(result, {{"entry_type", "tag"},
                                                      {"name", name},
                                                      {"metadata_like", true},
                                                      {"data", {{"text", bytes_to_string(data.data() + item + 16, data.data() + item + item_size)}}}});
