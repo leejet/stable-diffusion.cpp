@@ -156,6 +156,26 @@ to inspect text, scalars, tensor metadata, and encoded media. PNG appears as an
 image, WebM as a video player, and AVI as a download. WebM encoding is silent.
 Use AVI for a PCM16 soundtrack.
 
+#### Reopen a generation script
+
+In Studio, choose **Script** on a completed result to see its DGL source,
+including when file metadata embedding was disabled. Switch between images in a
+batch to see each image's source. In DGL, choose **Script** on an encoded
+result, or the code icon at the top right of a saved media preview, to see the
+source embedded in that file. **Open in DGL** opens the source as a draft.
+
+Drop an image or video on the DGL workspace to open its embedded script as a
+draft. Drop a **.dgl** file on either page to open it the same way. Images
+dropped on Studio are still used as initial or reference images. If the current
+document has unsaved changes, the UI asks before replacing it. Use **Run**
+after reviewing the draft and providing any original inputs it requires. A
+generated script with host tensor inputs may need to be adapted to decode the
+file inputs accepted by the Web UI. The generated media contains the script
+source only.
+
+Embedded source import supports PNG, JPEG, WebP (including animated WebP),
+AVI, WebM, Matroska, and MP4. Dropped media can be up to 256 MiB.
+
 #### Script forms
 
 Scripts with `# @input` or `# @output` annotations open in **Form** view.

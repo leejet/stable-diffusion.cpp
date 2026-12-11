@@ -1219,11 +1219,8 @@ and the extension against the MIME type. Image and video output embeds the
 current program when the context's `embed_metadata` option is enabled. Supply
 `metadata` explicitly when encoding output from another DGL run.
 
-`media::read_metadata(path, format="text", raw=false, brief=false, structural=false)`
-returns a text report or a JSON string when `format="json"`. It follows the
-context's file read policy and works without a model. See
-[generation metadata](guides/generation_metadata.md) for file metadata and
-WebUI infotext.
+See [generation metadata](guides/generation_metadata.md) for reading file
+metadata and WebUI infotext.
 
 ### FFmpeg fallback
 
