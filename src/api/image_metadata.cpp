@@ -44,6 +44,7 @@ namespace sd::metadata_reader {
     // Server uploads reach these parsers, so bound what small inputs can expand into.
     constexpr size_t max_decoded_metadata_bytes = 64 * 1024 * 1024;
     constexpr size_t max_ifd_count              = 64;
+    constexpr uint32_t max_exif_array_values    = 4096;
 
     uint16_t read_u16_be(const Bytes& data, size_t offset) {
         return (static_cast<uint16_t>(data[offset]) << 8) |
@@ -302,6 +303,10 @@ namespace sd::metadata_reader {
             text.clear();
             return true;
         }
+        if (budget == 0) {
+            error = "decompressed metadata exceeds the per-file limit";
+            return false;
+        }
 
         size_t capacity = std::min(budget, std::max<size_t>(256, size * 4));
         while (true) {
@@ -323,7 +328,9 @@ namespace sd::metadata_reader {
                 return false;
             }
             if (capacity >= budget) {
-                error = "decompressed metadata exceeds the per-file limit";
+                // Later chunks would only repeat the same failed expansion.
+                budget = 0;
+                error  = "decompressed metadata exceeds the per-file limit";
                 return false;
             }
             capacity = std::min(budget, capacity * 2);
@@ -343,6 +350,7 @@ namespace sd::metadata_reader {
                    const std::string& ifd_name,
                    bool include_raw,
                    std::set<uint32_t>& visited,
+                   size_t& value_budget,
                    std::string& warning);
 
     json parse_exif_tiff(const uint8_t* payload,
@@ -533,6 +541,7 @@ namespace sd::metadata_reader {
                    const std::string& ifd_name,
                    bool include_raw,
                    std::set<uint32_t>& visited,
+                   size_t& value_budget,
                    std::string& warning) {
         if (offset == 0) {
             return nullptr;
@@ -598,6 +607,12 @@ namespace sd::metadata_reader {
                 value_offset = tiff_start + value_pointer;
                 raw_ptr      = data.data() + value_offset;
             }
+            if (total_size > value_budget || (type != 2 && type != 7 && value_count > max_exif_array_values)) {
+                tag_json["error"] = "Exif value exceeds the decoding limit";
+                ifd["tags"].push_back(tag_json);
+                continue;
+            }
+            value_budget -= total_size;
 
             tag_json["value"] = parse_exif_value(data,
                                                  value_offset,
@@ -631,6 +646,7 @@ namespace sd::metadata_reader {
                                    child_name,
                                    include_raw,
                                    visited,
+                                   value_budget,
                                    warning);
             if (!child.is_null()) {
                 children.push_back(child);
@@ -648,6 +664,7 @@ namespace sd::metadata_reader {
                                       "IFD1",
                                       include_raw,
                                       visited,
+                                      value_budget,
                                       warning);
             if (!next_ifd.is_null()) {
                 ifd["next_ifd"] = std::move(next_ifd);
@@ -688,6 +705,8 @@ namespace sd::metadata_reader {
         }
 
         std::set<uint32_t> visited;
+        // Tags may point at shared bytes; decode no more than the payload holds.
+        size_t value_budget = size;
         std::string warning;
         json ifd0 = parse_ifd(data,
                               0,
@@ -696,6 +715,7 @@ namespace sd::metadata_reader {
                               "IFD0",
                               include_raw,
                               visited,
+                              value_budget,
                               warning);
 
         result["byte_order"] = little_endian ? "little_endian" : "big_endian";
@@ -1423,22 +1443,27 @@ namespace sd::metadata {
             return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
         }
 
-        // Matches the lexer's separators: whitespace and line comments.
+        // Single pass over the lexer's separators: whitespace and line comments.
         bool declares_main(std::string_view text) {
-            for (size_t offset = text.find("fn"); offset != std::string_view::npos; offset = text.find("fn", offset + 2)) {
-                if ((offset > 0 && is_identifier(text[offset - 1])) || (offset + 2 < text.size() && is_identifier(text[offset + 2])))
-                    continue;
-                size_t cursor = offset + 2;
-                while (cursor < text.size()) {
-                    if (std::isspace(static_cast<unsigned char>(text[cursor])))
-                        ++cursor;
-                    else if (text[cursor] == '#' || text.compare(cursor, 2, "//") == 0)
-                        cursor = std::min(text.size(), text.find('\n', cursor));
-                    else
-                        break;
+            bool after_fn = false;
+            for (size_t offset = 0; offset < text.size();) {
+                const char c = text[offset];
+                if (c == '#' || text.compare(offset, 2, "//") == 0) {
+                    offset = text.find('\n', offset);
+                } else if (std::isspace(static_cast<unsigned char>(c))) {
+                    ++offset;
+                } else if (is_identifier(c)) {
+                    const size_t start = offset;
+                    while (offset < text.size() && is_identifier(text[offset]))
+                        ++offset;
+                    const auto word = text.substr(start, offset - start);
+                    if (after_fn && word == "main")
+                        return true;
+                    after_fn = word == "fn";
+                } else {
+                    after_fn = false;
+                    ++offset;
                 }
-                if (text.compare(cursor, 4, "main") == 0 && (cursor + 4 == text.size() || !is_identifier(text[cursor + 4])))
-                    return true;
             }
             return false;
         }
