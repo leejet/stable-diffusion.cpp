@@ -69,9 +69,13 @@ Current endpoints include:
 ## Model management
 
 All three API families share the server's execution context and its component
-cache. The command-line model supplies the initial configuration. Native image
-and video jobs can select a recipe and component files in the request. Video
-requests with an explicit recipe require that recipe to declare
+cache. The command-line model supplies the initial configuration. When `--model`
+or `--diffusion-model` is set, the server probes the model family before
+listening and exits with an error if the probe fails. Model components are
+loaded on demand.
+
+Native image and video jobs can select a recipe and component files in the
+request. Video requests with an explicit recipe require that recipe to declare
 `defaults.video_frames`. The worker probes the selected model family and checks
 that it supports the requested mode before applying the selection. A probe or
 mode check failure is reported on the job and preserves the current model.
