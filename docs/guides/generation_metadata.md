@@ -55,11 +55,13 @@ The CLI and server image writers store native DGL and WebUI text separately:
 | PNG | UTF-8 `iTXt`, keyword `dgl` | UTF-8 `iTXt`, keyword `parameters` |
 | JPEG | COM segment labeled `dgl` | COM segment labeled `parameters` |
 | WebP / animated WebP | XMP `sdcpp:dgl` | XMP `sdcpp:parameters` |
-| AVI | RIFF INFO `ICMT` | Not stored separately |
-| WebM / Matroska | `COMMENT` tag | Not stored separately |
-| MP4 | `comment` tag | Not stored separately |
+| AVI | RIFF INFO `IDGL` | Not stored separately |
+| WebM / Matroska | `DGL` tag | Not stored separately |
+| MP4 | QuickTime metadata key `dgl` | Not stored separately |
 
-Video comments contain the DGL program. The XMP namespace is
+Video files store the DGL program under these dedicated names, not in a comment
+field. Videos written by earlier versions kept it in the comment field; these
+are not recognized as DGL sources. The XMP namespace is
 `https://github.com/leejet/stable-diffusion.cpp/ns/1.0/`.
 JPEG labels and values are separated by NUL bytes. A JPEG COM payload is limited
 to 65,533 bytes including labels and terminators; an oversized record makes
@@ -94,8 +96,8 @@ metadata without loading a model.
 Applications can call `sd_read_media_metadata(data, size, include_raw)` on an
 encoded file held in memory. It returns a borrowed JSON report with `format`,
 `entries`, and `dgl`. `dgl.status` is `found` (with the embedded `source`),
-`missing`, `invalid`, or `unsupported` for an unrecognized format. Video
-comments count as DGL source only when they contain a `main` function. The
-function does not parse or run the source. Copy the report before the next
+`missing`, `invalid`, or `unsupported` for an unrecognized format. Only the
+dedicated names in the table above count as DGL source. The function does not
+parse or run the source. Copy the report before the next
 call on the same thread. Malformed containers return a null pointer and set
 `sd_get_last_error()`.

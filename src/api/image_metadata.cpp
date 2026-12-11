@@ -1319,7 +1319,24 @@ namespace sd::metadata_reader {
         return type[0] == 0xA9 ? "\xC2\xA9" + bytes_to_string(type + 1, type + 4) : bytes_to_string(type, type + 4);
     }
 
-    static bool parse_mp4_boxes(const Bytes& data, size_t offset, size_t end, const std::string& parent, int depth, bool include_raw, json& result, std::string& error) {
+    // QuickTime metadata lists its names in a keys box; ilst items refer to
+    // them by 1-based index in place of an item type.
+    static bool parse_mp4_keys(const Bytes& data, size_t offset, size_t end, std::vector<std::string>& keys) {
+        if (end - offset < 8)
+            return false;
+        const uint32_t count = read_u32_be(data, offset + 4);
+        offset += 8;
+        for (uint32_t i = 0; i < count; ++i) {
+            const size_t size = end - offset >= 8 ? read_u32_be(data, offset) : 0;
+            if (size < 8 || size > end - offset)
+                return false;
+            keys.push_back(bytes_to_string(data.data() + offset + 8, data.data() + offset + size));
+            offset += size;
+        }
+        return true;
+    }
+
+    static bool parse_mp4_boxes(const Bytes& data, size_t offset, size_t end, const std::string& parent, int depth, bool include_raw, json& result, std::string& error, std::vector<std::string>* keys = nullptr) {
         if (depth > 16) {
             error = "MP4 box nesting exceeds limit";
             return false;
@@ -1330,7 +1347,12 @@ namespace sd::metadata_reader {
                 return false;
             }
             uint64_t size      = read_u32_be(data, offset);
-            const auto name    = mp4_box_name(data.data() + offset + 4);
+            auto name          = mp4_box_name(data.data() + offset + 4);
+            if (parent == "ilst" && keys) {
+                const uint32_t index = read_u32_be(data, offset + 4);
+                if (index >= 1 && index <= keys->size())
+                    name = (*keys)[index - 1];
+            }
             size_t header_size = 8;
             if (size == 1) {
                 if (end - offset < 16) {
@@ -1355,9 +1377,14 @@ namespace sd::metadata_reader {
             }
             bool ok = true;
             if ((parent.empty() && name == "moov") || (parent == "moov" && name == "udta") || (parent == "meta" && name == "ilst")) {
-                ok = parse_mp4_boxes(data, payload, stop, name, depth + 1, include_raw, result, error);
+                ok = parse_mp4_boxes(data, payload, stop, name, depth + 1, include_raw, result, error, keys);
+            } else if (parent == "meta" && name == "keys") {
+                ok = keys && parse_mp4_keys(data, payload, stop, *keys);
+                if (!ok)
+                    error = "invalid MP4 metadata keys";
             } else if ((parent == "moov" || parent == "udta") && name == "meta") {
-                ok = stop - payload >= 4 && parse_mp4_boxes(data, payload + 4, stop, name, depth + 1, include_raw, result, error);
+                std::vector<std::string> meta_keys;
+                ok = stop - payload >= 4 && parse_mp4_boxes(data, payload + 4, stop, name, depth + 1, include_raw, result, error, &meta_keys);
                 if (!ok && error.empty())
                     error = "truncated MP4 meta box";
             } else if (parent == "ilst") {
@@ -1448,42 +1475,6 @@ namespace sd::metadata {
             return found(std::move(source));
         }
 
-        bool is_identifier(char c) {
-            return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
-        }
-
-        // Single pass over the lexer's separators: whitespace and line comments.
-        bool declares_main(std::string_view text) {
-            bool after_fn = false;
-            for (size_t offset = 0; offset < text.size();) {
-                const char c = text[offset];
-                if (c == '#' || text.compare(offset, 2, "//") == 0) {
-                    offset = text.find('\n', offset);
-                } else if (c == '"') {
-                    for (++offset; offset < text.size() && text[offset] != '"' && text[offset] != '\n'; ++offset) {
-                        if (text[offset] == '\\')
-                            ++offset;
-                    }
-                    ++offset;
-                    after_fn = false;
-                } else if (std::isspace(static_cast<unsigned char>(c))) {
-                    ++offset;
-                } else if (is_identifier(c)) {
-                    const size_t start = offset;
-                    while (offset < text.size() && is_identifier(text[offset]))
-                        ++offset;
-                    const auto word = text.substr(start, offset - start);
-                    if (after_fn && word == "main")
-                        return true;
-                    after_fn = word == "fn";
-                } else {
-                    after_fn = false;
-                    ++offset;
-                }
-            }
-            return false;
-        }
-
         json entry_dgl(const json& entry) {
             const auto type = entry.value("entry_type", "");
             const auto name = entry.value("name", "");
@@ -1496,14 +1487,9 @@ namespace sd::metadata {
                 return found(data.value("text", ""));
             if (data.value("type", "") == "XMP")
                 return xmp_dgl(data.value("xml", ""));
-            // Video comments are shared with other tools; only a DGL program counts.
-            if ((type == "chunk" && name == "ICMT") ||
-                (type == "tag" && (name == "COMMENT" || name == "comment" || name == "\xC2\xA9"
-                                                                                     "cmt"))) {
-                auto text = metadata_reader::trim_trailing_nuls(data.value("text", ""));
-                if (declares_main(text))
-                    return found(std::move(text));
-            }
+            // AVI INFO IDs are FourCCs; FFmpeg upper-cases Matroska tag names.
+            if ((type == "chunk" && name == "IDGL") || (type == "tag" && (name == "DGL" || name == "dgl")))
+                return found(data.value("text", ""));
             return {};
         }
     }
