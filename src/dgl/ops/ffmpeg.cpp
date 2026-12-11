@@ -224,6 +224,7 @@ namespace sd::dgl::ops {
         args.insert(args.end(), {"-f", "avi", "-i", "pipe:0", "-map", "0:v:0"});
         if (audio)
             args.insert(args.end(), {"-map", "0:a:0?"});
+        args.insert(args.end(), {"-map_metadata", "0"});
         const auto crf = std::to_string(40 - options.quality * 22 / 100);
         if (format == "mp4") {
             args.insert(args.end(), {"-c:v", "libx264", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p"});

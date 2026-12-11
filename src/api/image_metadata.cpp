@@ -1,3 +1,4 @@
+#include "api/api.h"
 #include "api/metadata.h"
 
 #include <algorithm>
@@ -5,16 +6,14 @@
 #include <codecvt>
 #include <cstdint>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
 #include <iomanip>
-#include <iostream>
 #include <locale>
 #include <map>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -28,30 +27,40 @@ extern "C" int mz_uncompress(unsigned char* pDest,
                              unsigned long source_len);
 
 namespace sd::metadata_reader {
+    struct Bytes {
+        const uint8_t* bytes;
+        size_t length;
+
+        const uint8_t* data() const { return bytes; }
+        size_t size() const { return length; }
+        const uint8_t* begin() const { return bytes; }
+        const uint8_t* end() const { return bytes + length; }
+        uint8_t operator[](size_t offset) const { return bytes[offset]; }
+    };
 
     constexpr int MZ_OK        = 0;
     constexpr int MZ_BUF_ERROR = -5;
 
-    uint16_t read_u16_be(const std::vector<uint8_t>& data, size_t offset) {
+    uint16_t read_u16_be(const Bytes& data, size_t offset) {
         return (static_cast<uint16_t>(data[offset]) << 8) |
                static_cast<uint16_t>(data[offset + 1]);
     }
 
-    uint32_t read_u32_be(const std::vector<uint8_t>& data, size_t offset) {
+    uint32_t read_u32_be(const Bytes& data, size_t offset) {
         return (static_cast<uint32_t>(data[offset]) << 24) |
                (static_cast<uint32_t>(data[offset + 1]) << 16) |
                (static_cast<uint32_t>(data[offset + 2]) << 8) |
                static_cast<uint32_t>(data[offset + 3]);
     }
 
-    uint32_t read_u32_le(const std::vector<uint8_t>& data, size_t offset) {
+    uint32_t read_u32_le(const Bytes& data, size_t offset) {
         return static_cast<uint32_t>(data[offset]) |
                (static_cast<uint32_t>(data[offset + 1]) << 8) |
                (static_cast<uint32_t>(data[offset + 2]) << 16) |
                (static_cast<uint32_t>(data[offset + 3]) << 24);
     }
 
-    uint16_t read_u16_tiff(const std::vector<uint8_t>& data, size_t offset, bool little_endian) {
+    uint16_t read_u16_tiff(const Bytes& data, size_t offset, bool little_endian) {
         if (little_endian) {
             return static_cast<uint16_t>(data[offset]) |
                    (static_cast<uint16_t>(data[offset + 1]) << 8);
@@ -59,7 +68,7 @@ namespace sd::metadata_reader {
         return read_u16_be(data, offset);
     }
 
-    uint32_t read_u32_tiff(const std::vector<uint8_t>& data, size_t offset, bool little_endian) {
+    uint32_t read_u32_tiff(const Bytes& data, size_t offset, bool little_endian) {
         if (little_endian) {
             return static_cast<uint32_t>(data[offset]) |
                    (static_cast<uint32_t>(data[offset + 1]) << 8) |
@@ -69,7 +78,7 @@ namespace sd::metadata_reader {
         return read_u32_be(data, offset);
     }
 
-    int32_t read_i32_tiff(const std::vector<uint8_t>& data, size_t offset, bool little_endian) {
+    int32_t read_i32_tiff(const Bytes& data, size_t offset, bool little_endian) {
         return static_cast<int32_t>(read_u32_tiff(data, offset, little_endian));
     }
 
@@ -279,31 +288,6 @@ namespace sd::metadata_reader {
         return oss.str();
     }
 
-    bool read_file(const std::string& path, std::vector<uint8_t>& data, std::string& error) {
-        std::ifstream fin(std::filesystem::u8path(path), std::ios::binary);
-        if (!fin) {
-            error = "failed to open file: " + path;
-            return false;
-        }
-        fin.seekg(0, std::ios::end);
-        std::streampos size = fin.tellg();
-        if (size < 0) {
-            error = "failed to read file size: " + path;
-            return false;
-        }
-        fin.seekg(0, std::ios::beg);
-
-        data.resize(static_cast<size_t>(size));
-        if (!data.empty()) {
-            fin.read(reinterpret_cast<char*>(data.data()), size);
-            if (!fin) {
-                error = "failed to read file: " + path;
-                return false;
-            }
-        }
-        return true;
-    }
-
     bool decompress_zlib(const uint8_t* data,
                          size_t size,
                          std::string& text,
@@ -344,7 +328,7 @@ namespace sd::metadata_reader {
         }
     }
 
-    json parse_ifd(const std::vector<uint8_t>& data,
+    json parse_ifd(const Bytes& data,
                    size_t tiff_start,
                    uint32_t offset,
                    bool little_endian,
@@ -358,41 +342,20 @@ namespace sd::metadata_reader {
                          bool include_raw,
                          std::string& error);
 
-    bool parse_png(const std::vector<uint8_t>& data,
+    bool parse_png(const Bytes& data,
                    bool include_raw,
                    json& result,
                    std::string& error);
 
-    bool parse_jpeg(const std::vector<uint8_t>& data,
+    bool parse_jpeg(const Bytes& data,
                     bool include_raw,
                     json& result,
                     std::string& error);
 
-    bool parse_webp(const std::vector<uint8_t>& data,
+    bool parse_webp(const Bytes& data,
                     bool include_raw,
                     json& result,
                     std::string& error);
-
-    std::string abbreviate(const std::string& value, bool brief);
-
-    void print_json_value(std::ostream& out,
-                          const std::string& key,
-                          const json& value,
-                          int indent,
-                          bool brief);
-
-    void print_text_report(const std::string& path,
-                           const json& report,
-                           bool include_structural,
-                           bool brief,
-                           std::ostream& out);
-
-    json filter_visible_entries(const json& report, bool include_structural);
-
-    bool build_metadata_report(const std::string& image_path,
-                               bool include_raw,
-                               json& report,
-                               std::string& error);
 
     json parse_exif_user_comment(const uint8_t* data, size_t size) {
         if (size >= 8 && memcmp(data, "ASCII\0\0\0", 8) == 0) {
@@ -424,7 +387,7 @@ namespace sd::metadata_reader {
         }
     }
 
-    json parse_exif_value(const std::vector<uint8_t>& data,
+    json parse_exif_value(const Bytes& data,
                           size_t value_offset,
                           uint16_t tag,
                           uint16_t type,
@@ -555,7 +518,7 @@ namespace sd::metadata_reader {
         return value;
     }
 
-    json parse_ifd(const std::vector<uint8_t>& data,
+    json parse_ifd(const Bytes& data,
                    size_t tiff_start,
                    uint32_t offset,
                    bool little_endian,
@@ -686,7 +649,7 @@ namespace sd::metadata_reader {
                          size_t size,
                          bool include_raw,
                          std::string& error) {
-        std::vector<uint8_t> data(payload, payload + size);
+        const Bytes data{payload, size};
         json result;
 
         if (data.size() < 8) {
@@ -734,7 +697,7 @@ namespace sd::metadata_reader {
         return result;
     }
 
-    bool parse_png(const std::vector<uint8_t>& data,
+    bool parse_png(const Bytes& data,
                    bool include_raw,
                    json& result,
                    std::string& error) {
@@ -934,7 +897,7 @@ namespace sd::metadata_reader {
         return false;
     }
 
-    bool parse_jpeg(const std::vector<uint8_t>& data,
+    bool parse_jpeg(const Bytes& data,
                     bool include_raw,
                     json& result,
                     std::string& error) {
@@ -1057,7 +1020,7 @@ namespace sd::metadata_reader {
         return true;
     }
 
-    bool parse_webp(const std::vector<uint8_t>& data,
+    bool parse_webp(const Bytes& data,
                     bool include_raw,
                     json& result,
                     std::string& error) {
@@ -1134,7 +1097,7 @@ namespace sd::metadata_reader {
         return true;
     }
 
-    static bool parse_avi_chunks(const std::vector<uint8_t>& data, size_t offset, size_t end, bool info, bool include_raw, json& result, std::string& error) {
+    static bool parse_avi_chunks(const Bytes& data, size_t offset, size_t end, bool info, bool include_raw, json& result, std::string& error) {
         while (offset < end) {
             if (end - offset < 8) {
                 error = "truncated AVI chunk header";
@@ -1169,7 +1132,7 @@ namespace sd::metadata_reader {
         return true;
     }
 
-    static bool parse_avi(const std::vector<uint8_t>& data, bool include_raw, json& result, std::string& error) {
+    static bool parse_avi(const Bytes& data, bool include_raw, json& result, std::string& error) {
         result        = {{"format", "AVI"}, {"entries", json::array()}};
         size_t offset = 0;
         while (offset < data.size()) {
@@ -1191,7 +1154,7 @@ namespace sd::metadata_reader {
         return true;
     }
 
-    static bool read_ebml_uint(const std::vector<uint8_t>& data, size_t& offset, size_t end, bool id, uint64_t& value, bool& unknown) {
+    static bool read_ebml_uint(const Bytes& data, size_t& offset, size_t end, bool id, uint64_t& value, bool& unknown) {
         if (offset == end || data[offset] == 0)
             return false;
         uint8_t mask  = 0x80;
@@ -1215,7 +1178,7 @@ namespace sd::metadata_reader {
                id == 0x1043A770 || id == 0x1254C367;
     }
 
-    static bool parse_webm_elements(const std::vector<uint8_t>& data, size_t& offset, size_t end, uint64_t parent, bool unknown_cluster, int depth, bool include_raw, json& result, std::string& error) {
+    static bool parse_webm_elements(const Bytes& data, size_t& offset, size_t end, uint64_t parent, bool unknown_cluster, int depth, bool include_raw, json& result, std::string& error) {
         if (depth > 16) {
             error = "WebM tag nesting exceeds limit";
             return false;
@@ -1293,7 +1256,7 @@ namespace sd::metadata_reader {
         return true;
     }
 
-    static bool parse_webm(const std::vector<uint8_t>& data, bool include_raw, json& result, std::string& error) {
+    static bool parse_webm(const Bytes& data, bool include_raw, json& result, std::string& error) {
         result        = {{"format", "WEBM"}, {"entries", json::array()}};
         size_t offset = 0;
         if (!parse_webm_elements(data, offset, data.size(), 0, false, 0, include_raw, result, error))
@@ -1306,147 +1269,194 @@ namespace sd::metadata_reader {
         return true;
     }
 
-    std::string abbreviate(const std::string& value, bool brief) {
-        if (!brief || value.size() <= 240) {
-            return value;
-        }
-        return value.substr(0, 240) + "...";
+    static std::string mp4_box_name(const uint8_t* type) {
+        // iTunes item names such as (c)cmt start with the Latin-1 copyright sign.
+        return type[0] == 0xA9 ? "\xC2\xA9" + bytes_to_string(type + 1, type + 4) : bytes_to_string(type, type + 4);
     }
 
-    void print_json_value(std::ostream& out,
-                          const std::string& key,
-                          const json& value,
-                          int indent,
-                          bool brief) {
-        const std::string prefix(indent, ' ');
-        if (value.is_string()) {
-            out << prefix << key << ": " << abbreviate(value.get<std::string>(), brief) << "\n";
-            return;
-        }
-        if (value.is_primitive()) {
-            out << prefix << key << ": " << value.dump(-1, ' ', false, json::error_handler_t::replace) << "\n";
-            return;
-        }
-        if (value.is_array()) {
-            out << prefix << key << ":\n";
-            for (const auto& item : value) {
-                if (item.is_string()) {
-                    out << prefix << "  - " << abbreviate(item.get<std::string>(), brief) << "\n";
-                } else if (item.is_primitive()) {
-                    out << prefix << "  - " << item.dump(-1, ' ', false, json::error_handler_t::replace) << "\n";
-                } else {
-                    out << prefix << "  -\n";
-                    for (auto it = item.begin(); it != item.end(); ++it) {
-                        print_json_value(out, it.key(), it.value(), indent + 4, brief);
-                    }
-                }
-            }
-            return;
-        }
-
-        out << prefix << key << ":\n";
-        for (auto it = value.begin(); it != value.end(); ++it) {
-            print_json_value(out, it.key(), it.value(), indent + 2, brief);
-        }
-    }
-
-    void print_text_report(const std::string& path,
-                           const json& report,
-                           bool include_structural,
-                           bool brief,
-                           std::ostream& out) {
-        (void)include_structural;
-        out << "File: " << path << "\n";
-        out << "Format: " << report.value("format", "unknown") << "\n\n";
-
-        const auto& entries = report["entries"];
-        if (entries.empty()) {
-            out << "No metadata entries found.\n";
-            return;
-        }
-
-        for (const auto& entry : entries) {
-            const auto type   = entry.value("entry_type", "");
-            const auto name   = entry.value("name", entry.value("marker", "unknown"));
-            const char* label = type == "chunk" ? "Chunk" : type == "tag"   ? "Tag"
-                                                        : type == "element" ? "Element"
-                                                                            : "Segment";
-            out << label << ": " << name << "\n";
-            for (auto it = entry.begin(); it != entry.end(); ++it) {
-                if (it.key() == "entry_type" || it.key() == "name" || it.key() == "marker" ||
-                    it.key() == "metadata_like") {
-                    continue;
-                }
-                print_json_value(out, it.key(), it.value(), 2, brief);
-            }
-            out << "\n";
-        }
-    }
-
-    json filter_visible_entries(const json& report, bool include_structural) {
-        json filtered = report;
-        if (!filtered.contains("entries") || !filtered["entries"].is_array()) {
-            return filtered;
-        }
-
-        filtered["entries"] = json::array();
-        for (const auto& entry : report["entries"]) {
-            if (!include_structural && !entry.value("metadata_like", false)) {
-                continue;
-            }
-            json visible_entry = entry;
-            visible_entry.erase("metadata_like");
-            filtered["entries"].push_back(std::move(visible_entry));
-        }
-        return filtered;
-    }
-
-    bool build_metadata_report(const std::string& image_path,
-                               bool include_raw,
-                               json& report,
-                               std::string& error) {
-        std::vector<uint8_t> data;
-        if (!read_file(image_path, data, error)) {
+    static bool parse_mp4_boxes(const Bytes& data, size_t offset, size_t end, const std::string& parent, int depth, bool include_raw, json& result, std::string& error) {
+        if (depth > 16) {
+            error = "MP4 box nesting exceeds limit";
             return false;
         }
-        if (data.size() >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' &&
-            data[3] == 'G') {
-            return parse_png(data, include_raw, report, error);
+        while (offset < end) {
+            if (end - offset < 8) {
+                error = "truncated MP4 box header";
+                return false;
+            }
+            uint64_t size      = read_u32_be(data, offset);
+            const auto name    = mp4_box_name(data.data() + offset + 4);
+            size_t header_size = 8;
+            if (size == 1) {
+                if (end - offset < 16) {
+                    error = "truncated MP4 box header";
+                    return false;
+                }
+                size        = (uint64_t(read_u32_be(data, offset + 8)) << 32) | read_u32_be(data, offset + 12);
+                header_size = 16;
+            } else if (size == 0) {
+                size = end - offset;
+            }
+            if (size < header_size || size > end - offset) {
+                error = "MP4 box exceeds its container";
+                return false;
+            }
+            const size_t payload = offset + header_size;
+            const size_t stop    = offset + static_cast<size_t>(size);
+            if (parent.empty()) {
+                json entry = {{"entry_type", "box"}, {"name", name}, {"length", stop - payload}, {"metadata_like", false}};
+                append_raw_preview(entry, data.data() + payload, std::min<size_t>(stop - payload, 64), include_raw);
+                result["entries"].push_back(std::move(entry));
+            }
+            bool ok = true;
+            if ((parent.empty() && name == "moov") || (parent == "moov" && name == "udta") || (parent == "meta" && name == "ilst")) {
+                ok = parse_mp4_boxes(data, payload, stop, name, depth + 1, include_raw, result, error);
+            } else if ((parent == "moov" || parent == "udta") && name == "meta") {
+                ok = stop - payload >= 4 && parse_mp4_boxes(data, payload + 4, stop, name, depth + 1, include_raw, result, error);
+                if (!ok && error.empty())
+                    error = "truncated MP4 meta box";
+            } else if (parent == "ilst") {
+                for (size_t item = payload; item + 16 <= stop;) {
+                    const size_t item_size = read_u32_be(data, item);
+                    if (item_size < 8 || item_size > stop - item)
+                        break;
+                    if (item_size >= 16 && memcmp(data.data() + item + 4, "data", 4) == 0) {
+                        result["entries"].push_back({{"entry_type", "tag"},
+                                                     {"name", name},
+                                                     {"metadata_like", true},
+                                                     {"data", {{"text", bytes_to_string(data.data() + item + 16, data.data() + item + item_size)}}}});
+                        break;
+                    }
+                    item += item_size;
+                }
+            }
+            if (!ok)
+                return false;
+            offset = stop;
         }
-        if (data.size() >= 2 && data[0] == 0xFF && data[1] == 0xD8) {
-            return parse_jpeg(data, include_raw, report, error);
-        }
-        if (data.size() >= 12 && memcmp(data.data(), "RIFF", 4) == 0 &&
-            memcmp(data.data() + 8, "WEBP", 4) == 0) {
-            return parse_webp(data, include_raw, report, error);
-        }
+        return true;
+    }
 
-        if (data.size() >= 12 && memcmp(data.data(), "RIFF", 4) == 0 &&
-            memcmp(data.data() + 8, "AVI ", 4) == 0)
-            return parse_avi(data, include_raw, report, error);
+    static bool parse_mp4(const Bytes& data, bool include_raw, json& result, std::string& error) {
+        result = {{"format", "MP4"}, {"entries", json::array()}};
+        return parse_mp4_boxes(data, 0, data.size(), "", 0, include_raw, result, error);
+    }
+
+    using ContainerParser = bool (*)(const Bytes&, bool, json&, std::string&);
+
+    ContainerParser find_container_parser(const Bytes& data) {
+        if (data.size() >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G')
+            return parse_png;
+        if (data.size() >= 2 && data[0] == 0xFF && data[1] == 0xD8)
+            return parse_jpeg;
+        if (data.size() >= 12 && memcmp(data.data(), "RIFF", 4) == 0 && memcmp(data.data() + 8, "WEBP", 4) == 0)
+            return parse_webp;
+        if (data.size() >= 12 && memcmp(data.data(), "RIFF", 4) == 0 && memcmp(data.data() + 8, "AVI ", 4) == 0)
+            return parse_avi;
         if (data.size() >= 4 && read_u32_be(data, 0) == 0x1A45DFA3)
-            return parse_webm(data, include_raw, report, error);
-
-        error = "unsupported media format; only PNG, JPEG, WebP, AVI, WebM, and Matroska are supported";
-        return false;
+            return parse_webm;
+        if (data.size() >= 8 && memcmp(data.data() + 4, "ftyp", 4) == 0)
+            return parse_mp4;
+        return nullptr;
     }
 
 }  // namespace sd::metadata_reader
 
 namespace sd::metadata {
-    std::string read_report(const std::string& path, const ReportOptions& options) {
+    namespace {
+        json found(std::string source) {
+            return {{"status", "found"}, {"source", std::move(source)}};
+        }
+
+        json xmp_dgl(const std::string& xml) {
+            constexpr std::string_view open = "<sdcpp:dgl>", close = "</sdcpp:dgl>";
+            const auto start = xml.find(open);
+            if (start == std::string::npos ||
+                xml.find("xmlns:sdcpp=\"https://github.com/leejet/stable-diffusion.cpp/ns/1.0/\"") == std::string::npos)
+                return {};
+            const auto end = xml.find(close, start);
+            if (end == std::string::npos)
+                return {{"status", "invalid"}};
+            constexpr std::pair<std::string_view, char> entities[] = {{"&amp;", '&'}, {"&lt;", '<'}, {"&gt;", '>'}, {"&quot;", '"'}, {"&apos;", '\''}};
+            std::string source;
+            for (size_t offset = start + open.size(); offset < end;) {
+                const char c = xml[offset];
+                if (c == '<')
+                    return {{"status", "invalid"}};
+                if (c != '&') {
+                    source.push_back(c);
+                    ++offset;
+                    continue;
+                }
+                const auto match = std::find_if(std::begin(entities), std::end(entities), [&](const auto& entity) {
+                    return xml.compare(offset, entity.first.size(), entity.first) == 0;
+                });
+                if (match == std::end(entities))
+                    return {{"status", "invalid"}};
+                source.push_back(match->second);
+                offset += match->first.size();
+            }
+            return found(std::move(source));
+        }
+
+        json entry_dgl(const json& entry) {
+            const auto type = entry.value("entry_type", "");
+            const auto name = entry.value("name", "");
+            if (!entry.contains("data") || !entry["data"].is_object())
+                return {};
+            const auto& data = entry["data"];
+            if ((name == "tEXt" || name == "zTXt" || name == "iTXt") && data.value("keyword", "") == "dgl")
+                return data.contains("text") ? found(data["text"]) : json{{"status", "invalid"}};
+            if (data.value("label", "") == "dgl")
+                return found(data.value("text", ""));
+            if (data.value("type", "") == "XMP")
+                return xmp_dgl(data.value("xml", ""));
+            // Video comments are shared with other tools; only a DGL program counts.
+            if ((type == "chunk" && name == "ICMT") ||
+                (type == "tag" && (name == "COMMENT" || name == "comment" || name == "\xC2\xA9"
+                                                                                     "cmt"))) {
+                auto text = metadata_reader::trim_trailing_nuls(data.value("text", ""));
+                if (text.find("fn main") != std::string::npos)
+                    return found(std::move(text));
+            }
+            return {};
+        }
+    }
+
+    static json read_media_metadata(const uint8_t* data, size_t size, bool include_raw) {
+        const metadata_reader::Bytes bytes{data, size};
+        const auto parser = metadata_reader::find_container_parser(bytes);
+        if (!parser)
+            return {{"format", "unknown"}, {"entries", json::array()}, {"dgl", {{"status", "unsupported"}}}};
         json report;
         std::string error;
-        if (!metadata_reader::build_metadata_report(path, options.raw, report, error))
+        if (!parser(bytes, include_raw, report, error))
             throw std::runtime_error(error);
-        auto visible_report = metadata_reader::filter_visible_entries(report, options.structural);
-        std::ostringstream output;
-        if (options.json) {
-            visible_report["file"] = path;
-            output << visible_report.dump(2, ' ', false, json::error_handler_t::replace) << "\n";
-        } else {
-            metadata_reader::print_text_report(path, visible_report, options.structural, options.brief, output);
+        json dgl = {{"status", "missing"}};
+        for (const auto& entry : report["entries"]) {
+            auto result = entry_dgl(entry);
+            if (!result.empty()) {
+                dgl = std::move(result);
+                break;
+            }
         }
-        return output.str();
+        report["dgl"] = std::move(dgl);
+        return report;
     }
+}
+
+static thread_local std::string media_metadata_json;
+
+const char* sd_read_media_metadata(const void* data, size_t size, bool include_raw) {
+    const char* result = nullptr;
+    sd::api::call([&] {
+        if (!data && size)
+            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "data is required");
+        media_metadata_json = sd::metadata::read_media_metadata(static_cast<const uint8_t*>(data), size, include_raw)
+                                  .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        result              = media_metadata_json.c_str();
+        return SD_STATUS_OK;
+    },
+                  SD_STATUS_LOAD_FAILED);
+    return result;
 }

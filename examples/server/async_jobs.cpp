@@ -551,6 +551,15 @@ static json describe_dgl_media(const sd_dgl_result_t* result) {
         } else {
             item["b64_json"] = base64_encode(bytes, size);
             remaining -= size;
+            if (mime_type.compare(0, 6, "audio/") != 0) {
+                if (const char* report = sd_read_media_metadata(bytes, size, false)) {
+                    auto dgl = json::parse(report).at("dgl");
+                    if (dgl.at("status") == "found")
+                        item["dgl"] = {{"source", dgl.at("source")}};
+                } else {
+                    LOG_DEBUG("cannot inspect DGL result media: %s", sd_get_last_error());
+                }
+            }
         }
         media.push_back(std::move(item));
     };

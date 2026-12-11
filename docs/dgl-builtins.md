@@ -68,7 +68,6 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `math::product` | `items: i64 tensor or list<int>` | `int` |
 | `math::round` | `value: number` | `int` |
 | `math::sub` | `a: number`, `b: number` | `number` |
-| `media::read_metadata` | `path: string`, `format?: string = "text"`, `raw?: bool = false`, `brief?: bool = false`, `structural?: bool = false` | `string` |
 | `media::save` | `path: string`, `media: dict` | `string` |
 | `media::supported_formats` |  | `dict`<br>`audio: list<string>`<br>`image: list<string>`<br>`video: list<string>` |
 | `photomaker::apply` | `condition: dict`, `photomaker: photomaker`, `tokens: tensor`, `mask: tensor` | same type as `condition`<br>`crossattn: tensor` |

@@ -57,6 +57,7 @@ The CLI and server image writers store native DGL and WebUI text separately:
 | WebP / animated WebP | XMP `sdcpp:dgl` | XMP `sdcpp:parameters` |
 | AVI | RIFF INFO `ICMT` | Not stored separately |
 | WebM / Matroska | `COMMENT` tag | Not stored separately |
+| MP4 | `comment` tag | Not stored separately |
 
 Video comments contain the DGL program. The XMP namespace is
 `https://github.com/leejet/stable-diffusion.cpp/ns/1.0/`.
@@ -79,11 +80,22 @@ argument also produces output without embedded generation metadata.
 scripts. Server SD API responses populate `infotexts` independently of this
 setting.
 
-Inspect metadata with `sd-cli -M metadata --image FILE`, optionally adding
-`--metadata-format json` for a structured report. This command reads container
+The Web UI can show the DGL source for a generated result and load an embedded
+script as a DGL workspace draft when you drop a media file. See
+[the Web UI guide](../../examples/server/README.md#reopen-a-generation-script).
+
+Inspect metadata for PNG, JPEG, WebP, AVI, WebM/Matroska, and MP4 with
+`sd-cli -M metadata --image FILE`, optionally adding
+`--metadata-format json` for a structured report. Add `--metadata-raw` for raw
+payload previews, `--metadata-brief` for a compact text report, or
+`--metadata-all` to include structural entries. This command reads container
 metadata without loading a model.
 
-DGL provides the same report through `media::read_metadata(path)` as text.
-Set `format="json"` for a JSON string. Use `raw=true` for raw payloads,
-`brief=true` for a compact text report, or `structural=true` to include
-structural entries. The read follows the DGL context's file access policy.
+Applications can call `sd_read_media_metadata(data, size, include_raw)` on an
+encoded file held in memory. It returns a borrowed JSON report with `format`,
+`entries`, and `dgl`. `dgl.status` is `found` (with the embedded `source`),
+`missing`, `invalid`, or `unsupported` for an unrecognized format. Video
+comments count as DGL source only when they contain a `main` function. The
+function does not parse or run the source. Copy the report before the next
+call on the same thread. Malformed containers return a null pointer and set
+`sd_get_last_error()`.
