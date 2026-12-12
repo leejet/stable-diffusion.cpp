@@ -224,6 +224,43 @@ bool read_safetensors_file(const std::string& file_path,
         }
     }
 
+    // ComfyUI checkpoints can name the attention their layers were exported for in per-module
+    // `<module>.comfy_attention.config` U8 tensors ({"attention": "comfy_kitchen_int8"}). When every such
+    // tensor names the same method, expose it as metadata "sd.comfy_attention" for attention auto-selection.
+    if (metadata != nullptr) {
+        std::string attention;
+        bool consistent = true;
+        for (const auto& item : header_.items()) {
+            const std::string& name = item.key();
+            if (!consistent || name == "__metadata__" || !ends_with(name, ".comfy_attention.config") ||
+                item.value().value("dtype", "") != "U8") {
+                continue;
+            }
+            const size_t begin = item.value()["data_offsets"][0].get<size_t>();
+            const size_t end   = item.value()["data_offsets"][1].get<size_t>();
+            if (begin > end || end > file_size_ - data_start || end - begin > 4096) {
+                continue;
+            }
+            std::string data(end - begin, '\0');
+            file.clear();
+            file.seekg((std::streamoff)(data_start + begin), std::ios::beg);
+            file.read(data.data(), (std::streamsize)data.size());
+            std::string method;
+            try {
+                method = nlohmann::json::parse(data).value("attention", "");
+            } catch (const std::exception&) {
+            }
+            if (method.empty() || (!attention.empty() && method != attention)) {
+                consistent = false;
+            } else {
+                attention = method;
+            }
+        }
+        if (consistent && !attention.empty()) {
+            (*metadata)["sd.comfy_attention"] = attention;
+        }
+    }
+
     std::unordered_map<std::string, ComfyQuantConfig> comfy_quant_configs;
     for (const auto& item : header_.items()) {
         const std::string& name = item.key();

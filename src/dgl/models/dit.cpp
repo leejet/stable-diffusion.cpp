@@ -75,6 +75,7 @@ namespace sd::dgl::models {
         if (high_noise_diffusion_model) {
             runtime_.configure_runner(*high_noise_diffusion_model, true);
         }
+        apply_checkpoint_attention();
         if (!check_quantized_attention(diffusion_model->attention_type())) {
             return false;
         }
@@ -138,12 +139,7 @@ namespace sd::dgl::models {
         LOG_VERBOSE("loaded alphas_cumprod from model file");
     }
 
-    bool DiT::check_quantized_attention(SDAttentionType type) {
-        if (type != SDAttentionType::SAGE && type != SDAttentionType::INT8) {
-            return true;
-        }
-        const bool int8  = type == SDAttentionType::INT8;
-        const char* name = int8 ? "INT8 attention" : "SageAttention";
+    bool DiT::quantized_attention_supported(SDAttentionType type, std::vector<std::string>* unsupported) {
 #ifndef SD_USE_UPSTREAM_GGML
         auto* ctx = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
         if (ctx == nullptr) {
@@ -154,17 +150,64 @@ namespace sd::dgl::models {
         auto* v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 128, 1, 1);
         GGMLRunnerContext probe_ctx;
         probe_ctx.ggml_ctx = ctx;
-        auto* op           = ggml_ext_sage_attn(&probe_ctx, q, k, v, 1.f / sqrtf(128.f), int8 ? GGML_SAGE_ATTN_INT8 : GGML_SAGE_ATTN_AUTO);
+        auto* op           = ggml_ext_sage_attn(&probe_ctx, q, k, v, 1.f / sqrtf(128.f), type == SDAttentionType::INT8 ? GGML_SAGE_ATTN_INT8 : GGML_SAGE_ATTN_AUTO);
         bool supported     = true;
         for (auto backend : runtime_.backend_manager.runtime_backends(SDBackendModule::DIFFUSION)) {
             if (!ggml_backend_supports_op(backend, op)) {
-                LOG_ERROR("%s is unavailable on %s; it requires patched GGML, CUDA Toolkit 12.0 or newer, and %s or newer kernels",
-                          name, ggml_backend_name(backend), int8 ? "SM75" : "SM80");
+                if (unsupported != nullptr) {
+                    unsupported->push_back(ggml_backend_name(backend));
+                }
                 supported = false;
             }
         }
         ggml_free(ctx);
-        if (!supported) {
+        return supported;
+#else
+        (void)type;
+        (void)unsupported;
+        return false;
+#endif
+    }
+
+    void DiT::apply_checkpoint_attention() {
+        // ComfyUI INT8 checkpoints can carry the attention their layers were exported for
+        // (`comfy_attention.config`, e.g. FLUX.3 Klein int8 convrot: "comfy_kitchen_int8"). Follow it only when
+        // the user left the attention on auto and the diffusion backends support it; otherwise keep the default.
+        if (runtime_.params.attn_type != AttnType::Auto) {
+            return;
+        }
+        const std::string method = runtime_.file_metadata("sd.comfy_attention");
+        if (method.empty()) {
+            return;
+        }
+        if (method != "comfy_kitchen_int8") {
+            LOG_INFO("checkpoint requests %s attention; not mapped, using the default attention", method.c_str());
+            return;
+        }
+        if (!quantized_attention_supported(SDAttentionType::INT8)) {
+            LOG_INFO("checkpoint requests INT8 attention, which these backends do not support; using the default attention");
+            return;
+        }
+        LOG_INFO("checkpoint requests INT8 attention (comfy_attention.config); set --attn-type to override");
+        diffusion_model->set_attention_type(SDAttentionType::INT8);
+        if (high_noise_diffusion_model) {
+            high_noise_diffusion_model->set_attention_type(SDAttentionType::INT8);
+        }
+    }
+
+    bool DiT::check_quantized_attention(SDAttentionType type) {
+        if (type != SDAttentionType::SAGE && type != SDAttentionType::INT8) {
+            return true;
+        }
+        const bool int8  = type == SDAttentionType::INT8;
+        const char* name = int8 ? "INT8 attention" : "SageAttention";
+#ifndef SD_USE_UPSTREAM_GGML
+        std::vector<std::string> unsupported;
+        if (!quantized_attention_supported(type, &unsupported)) {
+            for (const auto& backend : unsupported) {
+                LOG_ERROR("%s is unavailable on %s; it requires patched GGML, CUDA Toolkit 12.0 or newer, and %s or newer kernels",
+                          name, backend.c_str(), int8 ? "SM75" : "SM80");
+            }
             return false;
         }
 #else

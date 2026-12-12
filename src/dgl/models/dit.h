@@ -33,6 +33,8 @@ namespace sd::dgl::models {
         bool build_runners();
         bool is_using_v_parameterization_for_sd2(bool is_inpaint);
         bool check_quantized_attention(SDAttentionType type);
+        bool quantized_attention_supported(SDAttentionType type, std::vector<std::string>* unsupported = nullptr);
+        void apply_checkpoint_attention();
         void load_alphas_cumprod();
         int get_diffusion_model_down_factor();
         std::vector<float> process_timesteps(const std::vector<float>& timesteps, const Tensor<float>& init_latent, const Tensor<float>& denoise_mask);

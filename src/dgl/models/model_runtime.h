@@ -59,6 +59,8 @@ namespace sd::dgl::models {
 
         sd::model_builders::Context model_build_context();
         SDAttentionType attention_type_for();
+        // A value from the loaded model files' metadata, or "" (e.g. "sd.comfy_attention").
+        std::string file_metadata(const std::string& key);
         bool conv_direct_for(bool conv3d);
         void configure_runner(GGMLRunner& runner, bool conv_direct = false);
         bool ensure_backend_pair();

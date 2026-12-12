@@ -433,6 +433,12 @@ namespace sd::dgl::models {
         return {std::move(build_params), version, model_.model_weights->loader().get_tensor_storage_map(), backend_manager, model_.model_weights};
     }
 
+    std::string ModelRuntime::file_metadata(const std::string& key) {
+        const auto& metadata = model_.model_weights->loader().get_metadata();
+        const auto found     = metadata.find(key);
+        return found == metadata.end() ? std::string() : found->second;
+    }
+
     SDAttentionType ModelRuntime::attention_type_for() {
         const bool diffusion = component == ModelComponent::Diffusion || component == ModelComponent::HighNoiseDiffusion ||
                                component == ModelComponent::AnimateDiff;
