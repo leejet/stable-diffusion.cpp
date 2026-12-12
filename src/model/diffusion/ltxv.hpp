@@ -737,7 +737,9 @@ namespace LTXV {
                     auto v2a_audio       = get_ada_values(ctx, v2a_audio_table, a_cross_scale_shift_timestep, a_dim, 4);
                     auto v2a_video       = get_ada_values(ctx, v2a_video_table, v_cross_scale_shift_timestep, v_dim, 4);
                     auto ax_scaled       = LTXV::modulate(ctx, ax_norm3, v2a_audio[3], v2a_audio[2]);
-                    auto vx_scaled       = LTXV::modulate(ctx, vx_norm3, v2a_video[3], v2a_video[2]);
+                    // video-to-audio sees the video stream after the audio-to-video update
+                    auto vx_norm_v2a     = run_a2v ? rms_norm(ctx->ggml_ctx, vx) : vx_norm3;
+                    auto vx_scaled       = LTXV::modulate(ctx, vx_norm_v2a, v2a_video[3], v2a_video[2]);
                     auto v2a_out         = video_to_audio_attn->forward(ctx, ax_scaled, vx_scaled, nullptr, a_cross_pe, v_cross_pe);
                     auto v2a_gate_table  = ggml_ext_slice(ctx, params["scale_shift_table_a2v_ca_audio"], 1, 4, 5);
                     auto v2a_gate        = get_ada_values(ctx, v2a_gate_table, a_cross_gate_timestep, a_dim, 1)[0];
@@ -963,17 +965,22 @@ namespace LTXV {
             auto av_ca_audio_timestep  = global_timestep != nullptr ? a_timestep_scaled : effective_audio_timestep;
             auto av_ca_factor          = config.av_ca_timestep_scale_multiplier / config.timestep_scale_multiplier;
             auto av_ca_global_timestep = global_timestep != nullptr ? ggml_ext_scale(ctx, prompt_timestep_scaled, av_ca_factor) : nullptr;
+            // Without audio conditioning av_ca_*_timestep are raw sigmas. Like every other AdaLN, the
+            // scale/shift AdaLNs take timestep * timestep_scale_multiplier, and the gates take that
+            // scaled timestep * av_ca_factor (matches the reference / ComfyUI LTXAV implementation).
+            auto av_ca_video_ss_timestep = global_timestep != nullptr ? av_ca_video_timestep : ggml_ext_scale(ctx, av_ca_video_timestep, config.timestep_scale_multiplier);
+            auto av_ca_audio_ss_timestep = global_timestep != nullptr ? av_ca_audio_timestep : ggml_ext_scale(ctx, av_ca_audio_timestep, config.timestep_scale_multiplier);
             auto av_ca_video_scale_shift_timestep =
-                std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_video_scale_shift_adaln_single"])->forward(ctx, av_ca_video_timestep).first;
+                std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_video_scale_shift_adaln_single"])->forward(ctx, av_ca_video_ss_timestep).first;
             auto av_ca_a2v_gate_noise_timestep =
                 std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_a2v_gate_adaln_single"])
-                    ->forward(ctx, av_ca_global_timestep != nullptr ? av_ca_global_timestep : ggml_ext_scale(ctx, av_ca_video_timestep, av_ca_factor))
+                    ->forward(ctx, av_ca_global_timestep != nullptr ? av_ca_global_timestep : ggml_ext_scale(ctx, av_ca_video_ss_timestep, av_ca_factor))
                     .first;
             auto av_ca_audio_scale_shift_timestep =
-                std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_audio_scale_shift_adaln_single"])->forward(ctx, av_ca_audio_timestep).first;
+                std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_audio_scale_shift_adaln_single"])->forward(ctx, av_ca_audio_ss_timestep).first;
             auto av_ca_v2a_gate_noise_timestep =
                 std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_v2a_gate_adaln_single"])
-                    ->forward(ctx, av_ca_global_timestep != nullptr ? av_ca_global_timestep : ggml_ext_scale(ctx, av_ca_audio_timestep, av_ca_factor))
+                    ->forward(ctx, av_ca_global_timestep != nullptr ? av_ca_global_timestep : ggml_ext_scale(ctx, av_ca_audio_ss_timestep, av_ca_factor))
                     .first;
 
             auto mark_prelude = [](ggml_tensor* tensor, const char* name) {
