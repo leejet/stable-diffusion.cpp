@@ -559,7 +559,7 @@ jobs:
     runs-on: windows-2022
 
     env:
-      ROCM_VERSION: "10.1.0"
+      ROCM_VERSION: "10.2.0"
       gpu_targets: "gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1033;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201"
 
     steps:
@@ -715,7 +715,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - ROCM_VERSION: "10.1.0"
+          - ROCM_VERSION: "10.2.0"
             gpu_targets: "gfx900;gfx906;gfx908;gfx90a;gfx90c;gfx942;gfx950;gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1033;gfx1034;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201"
             build: 'x64'
 
