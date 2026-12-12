@@ -63,6 +63,7 @@ namespace sageattention {
         float sm_scale;
         const uint32_t* routed_tiles;
         const float* proxy_log_norm;
+        const int* output_order;
     };
 
     // Adapted from qk_int_sv_f8_attn_kernel: Q/K use per-thread INT8 groups as in
@@ -394,6 +395,10 @@ namespace sageattention {
                 if (row < p.qo_len) {
                     float* O_row = O_base + size_t(row) * stride_seq_o;
                     if constexpr (ROUTED) {
+                        if (p.output_order) {
+                            const auto original_row = p.output_order[size_t(q_plane) * p.qo_len + row];
+                            O_row                   = O_base + size_t(original_row) * stride_seq_o;
+                        }
                         const float w = exact_weight[fq][h];
 #pragma unroll
                         for (uint32_t fv = 0; fv < num_tiles_v; fv++) {

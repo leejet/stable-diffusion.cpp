@@ -576,6 +576,24 @@ kernel compiled for SM80 or newer. CPU, HIP, MUSA, and Vulkan do not advertise
 support. ggml no longer contains a Sol-Attn opcode, constructor, allocation rule,
 or backend kernel.
 
+## Spark-Attn
+
+`sd.spark_attn.v1` uses the same F32 views and output layout as Sol-Attn.
+The H3 transformer passes the target-video offset as the exact KV prefix.
+Blocks touching this prefix retain their order and use token-level attention.
+Wan and LTX-2 video self-attention pass zero because their text conditioning
+uses separate cross-attention. The default prefix of `-1` disables Spark-Attn
+even if the query and key lengths happen to match.
+
+The CUDA extension builds a per-head permutation from sampled Q projections of
+K and sorts balanced partitions into 64-token blocks. Quantization reads the
+input through that permutation and the output stores directly to its original
+rows. Top-K routing and weighted KV summaries feed the shared Sol/Sage kernels.
+The compressed branch uses a per-block log-mass bias and shares the routed
+INT8 branch's log-normalizer convention. Scheduler workspace holds the
+permutation, routing, and sort scratch. The kernel regenerates them from the
+current inputs for every execution, including CUDA Graph replay.
+
 ## Public graph access
 
 `ggml-graph.h` exposes leaf enumeration, append-only leaf construction, recorded
