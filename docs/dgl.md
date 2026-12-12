@@ -633,8 +633,8 @@ to RAM and VRAM pressure. Run-once contexts can release shared buffers after
 their last use.
 In both persistent and run-once contexts, `auto` selects `merge` for
 unquantized and [INT8 tensorwise weights](guides/int8_convrot.md) on the compute
-backend without row splitting. It selects `forward` for other quantized
-formats, offloaded weights, or row-split weights.
+backend or in CPU RAM. It selects `forward` for row splitting, disk offload,
+weights stored on a different GPU, or other quantized formats.
 
 The deprecated names `immediately` (use `merge`) and `at_runtime` (use
 `forward`) are still accepted and will be removed in a future release.

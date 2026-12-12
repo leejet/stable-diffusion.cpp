@@ -806,8 +806,8 @@ ArgOptions SDContextParams::get_options() {
         {"",
          "--lora-apply-mode",
          "Select auto (default), merge (merge into model weights), or forward (apply in the forward graph). "
-         "Auto selects merge for unquantized and INT8 tensorwise weights on the compute backend without row splitting. "
-         "It selects forward for other quantized formats, offloaded weights, or row-split weights. "
+         "Auto selects merge for unquantized and INT8 tensorwise weights on the compute backend or in CPU RAM, "
+         "unless row splitting is active. It selects forward otherwise. "
          "The deprecated aliases immediately (merge) and at_runtime (forward) still work and will be removed in a future release.",
          on_lora_apply_mode_arg},
     };
