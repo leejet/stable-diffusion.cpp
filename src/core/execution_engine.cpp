@@ -971,9 +971,12 @@ namespace sd {
 
     void ExecutionEngine::discard_graph(ExecutionSession& session) {
         GGML_ASSERT(!session.executing_);
+        // Free the workspace first. The cache entries hold tensors whose buffer
+        // belongs to the scheduler that release() tears down, so dropping them
+        // after the release leaves dangling buffers for the next graph.
+        session.workspace_.release();
         session.cache_.graph_end(false);
         session.cut_cache_.clear();
-        session.workspace_.release();
         sync_residency(session);
     }
 
