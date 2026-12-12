@@ -955,7 +955,15 @@ struct LoraModel : public GGMLRunner {
                                       forward_params.conv2d.scale);
             }
 
-            auto curr_out_diff = ggml_ext_scale(runner_ctx, lx, scale_value, true);
+#ifndef SD_USE_UPSTREAM_GGML
+            const bool fuse_scale = !is_conv2d && !lora_mid && !out_diff &&
+                                    lx->op == GGML_OP_MUL_MAT && lx->type == GGML_TYPE_F32 &&
+                                    lx->ne[0] == model_weight->ne[1] && ggml_is_contiguous(lx) &&
+                                    sd_backend_is(runner_ctx->backend, "CUDA");
+#else
+            const bool fuse_scale = false;
+#endif
+            auto curr_out_diff = ggml_ext_scale(runner_ctx, lx, scale_value, !fuse_scale);
             if (out_diff == nullptr) {
                 out_diff = curr_out_diff;
             } else {
@@ -1157,6 +1165,14 @@ struct MultiLoraAdapter : public WeightAdapter {
 protected:
     std::vector<std::shared_ptr<LoraModel>> lora_models;
 
+    static ggml_tensor* add_out_diff(ggml_context* ctx, ggml_tensor* output, ggml_tensor* diff) {
+        if (diff->op == GGML_OP_SCALE && !diff->view_src && diff->src[0]->op == GGML_OP_MUL_MAT &&
+            output->type == GGML_TYPE_F32 && ggml_is_contiguous(output) && ggml_are_same_shape(output, diff)) {
+            return ggml_add(ctx, output, diff);
+        }
+        return ggml_add_inplace(ctx, output, diff);
+    }
+
 public:
     explicit MultiLoraAdapter(const std::vector<std::shared_ptr<LoraModel>>& lora_models)
         : lora_models(lora_models) {
@@ -1222,7 +1238,7 @@ public:
             if (out_diff == nullptr) {
                 continue;
             }
-            out = ggml_add_inplace(ctx, out, out_diff);
+            out = add_out_diff(ctx, out, out_diff);
         }
         return out;
     }
@@ -1259,7 +1275,7 @@ public:
 
             ggml_tensor* out_diff = lora_model->get_out_diff(runner_ctx, x, w, forward_params, prefix + "weight");
             if (out_diff != nullptr) {
-                output = ggml_add_inplace(ctx, output, out_diff);
+                output = add_out_diff(ctx, output, out_diff);
             }
         }
         return output;
