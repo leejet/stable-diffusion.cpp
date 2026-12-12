@@ -98,6 +98,8 @@ namespace sd::weights {
         PrefetchPublication publication;
         ModelLoader::Dependencies sources;
         FileReadQueue::Ticket read;
+        std::vector<TensorState*> upload;
+        bool ready = false;
         bool read_succeeded = false;
     };
 
@@ -178,9 +180,7 @@ namespace sd::weights {
         uploads_.clear();
     }
 
-    void PrefetchJob::prepare(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer) {
-        if (!prepare_resident(policy, resources, plan, buffer))
-            erase_entries(PrefetchSource::Resident);
+    void PrefetchJob::read_ahead(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan) {
         try {
             prepare_file(policy, resources, plan);
         } catch (const std::exception& error) {
@@ -276,7 +276,7 @@ namespace sd::weights {
             return;
 
         std::vector<ThreadedRead> targets;
-        std::vector<TensorState*> upload;
+        auto& upload = host->upload;
         ggml_backend_buffer_type_t storage_type = nullptr;
         targets.reserve(count);
         for (auto it = first; it != plan.entries.end(); ++it) {
@@ -336,21 +336,8 @@ namespace sd::weights {
         if (host->read_ahead_buffer)
             host->read_ahead_memory = resources.reservations.reserve_host(ggml_backend_buffer_get_size(host->read_ahead_buffer.get()));
         host->reading_memory = resources.reservations.reserve_read(scratch, pageable);
-        if (!upload.empty() && ggml_backend_buffer_get_type(host->buffer.get()) == pinned) {
-            const auto type = ggml_backend_get_default_buffer_type(backend);
-            const auto commit = device_commit(backend, allocation_bytes(type, upload.begin(), upload.end(),
-                                                                         [](auto* state) { return state->tensor; }));
-            if (policy.admit_host(0, commit)) {
-                if (auto queue = resources.file_transfers.queue_for(backend)) {
-                    auto group = std::make_unique<UploadGroup>(PrefetchSource::File, backend, queue);
-                    auto staging = allocate_staging(resources.reservations, backend, upload);
-                    if (staging.block) {
-                        group->buffers.push_back(std::move(staging));
-                        uploads_.push_back(std::move(group));
-                    }
-                }
-            }
-        }
+        if (ggml_backend_buffer_get_type(host->buffer.get()) != pinned)
+            upload.clear();
 
         host_ = std::move(host);
         host_->read = resources.reader.enqueue([this, read = std::move(read), bytes, count, stats = segment_transfer_stats()] {
@@ -365,6 +352,7 @@ namespace sd::weights {
             size_t submitted = 0;
             {
                 std::lock_guard<std::mutex> lock(upload_mutex_);
+                host_->ready = true;
                 for (const auto& group : uploads_) {
                     if (group->source == PrefetchSource::File) {
                         WeightTransfer::submit_direct(group->transfer, upload_copies(*group));
@@ -377,6 +365,47 @@ namespace sd::weights {
                       bytes / (1024.0 * 1024.0), read_us / 1000.0, size_t(count), submitted);
             return true;
         });
+    }
+
+    std::vector<ggml_tensor*> PrefetchJob::file_uploads(const PrefetchPolicy& policy) const {
+        std::vector<ggml_tensor*> tensors;
+        if (host_ && host_->read) {
+            for (auto* state : host_->upload) {
+                if (!policy.still_current(*state, entries_.at(state).expected))
+                    return {};
+                tensors.push_back(state->tensor);
+            }
+        }
+        return tensors;
+    }
+
+    void PrefetchJob::prepare_uploads(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan,
+                                      PrefetchBuffer& buffer, bool upload_file) {
+        // The reader may finish before or after the batch becomes the next segment.
+        // Whichever side sees both a completed read and a destination submits the copy.
+        std::lock_guard<std::mutex> lock(upload_mutex_);
+        if (!prepare_resident(policy, resources, plan, buffer))
+            erase_entries(PrefetchSource::Resident);
+        if (!upload_file)
+            return;
+        const auto& upload = host_->upload;
+        const auto backend = upload.front()->compute_backend;
+        const auto type = ggml_backend_get_default_buffer_type(backend);
+        const auto commit = device_commit(backend, allocation_bytes(type, upload.begin(), upload.end(),
+                                                                     [](auto* state) { return state->tensor; }));
+        if (!policy.admit_host(0, commit))
+            return;
+        auto queue = resources.file_transfers.queue_for(backend);
+        if (!queue)
+            return;
+        auto group = std::make_unique<UploadGroup>(PrefetchSource::File, backend, queue);
+        auto staging = allocate_staging(resources.reservations, backend, upload);
+        if (!staging.block)
+            return;
+        group->buffers.push_back(std::move(staging));
+        if (host_->ready)
+            WeightTransfer::submit_direct(group->transfer, upload_copies(*group));
+        uploads_.push_back(std::move(group));
     }
 
     std::vector<WeightTransfer::Copy> PrefetchJob::upload_copies(const UploadGroup& group) {

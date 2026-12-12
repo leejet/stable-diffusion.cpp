@@ -216,12 +216,18 @@ directly before compute when all its sources can upload without host staging.
 For batches with pageable weights, it submits after compute is queued and uses
 two reusable host staging slots of up to 64 MiB each per device when available.
 
-When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute. On devices that support asynchronous transfer, the runner can prefetch several upcoming segments as memory allows. Space for the next segment takes priority over uploads for later segments. No opt-in streaming flag is required.
+When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute. On devices that support asynchronous transfer, the runner can upload weights for the next segment with parameters while the current segment computes. No opt-in streaming flag is required.
+
+During segmented execution, `Weights ready` shows how far the graph can run
+in order with weights already prepared or available for compute. Each graph
+starts by counting consecutive ready segments from the beginning. A pending
+upload or a read into RAM alone does not count as GPU readiness. `Compute done`
+counts segments that have finished executing in this graph.
 
 For disk-backed weights, the runner can read ahead for several segments while
-the current segment runs. With pinned host memory and available VRAM, it
-queues each batch for upload and continues reading while the device copies
-it. When VRAM fills, upcoming segments can still use batches read into RAM.
+the current segment runs. Reads for later segments stay in RAM until their
+segment is next. With pinned host memory and available VRAM, the runner
+can overlap that upload with further reads and the current computation.
 CPU-offloaded weights can use the same pipeline on first use. The runner can
 keep the prefetched host buffer as the RAM copy for later iterations. CUDA
 parameters can also use this pipeline during segmented execution and keep
