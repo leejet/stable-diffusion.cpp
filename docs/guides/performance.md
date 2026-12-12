@@ -234,6 +234,11 @@ parameters can also use this pipeline during segmented execution and keep
 the uploaded buffer as the device copy. Weights outside the read budget load
 on demand.
 
+On a single device, the runner can use spare RAM to prefetch the next
+model's weights while the current model runs. This can reduce the wait
+between stages. Use `--max-ram` to limit RAM used for weights or
+`--disable-prefetch` to turn off all weight prefetching.
+
 When planning a new monolithic workspace allocation, the runner requires an
 additional 128 MiB in both available device memory and any explicit managed
 budget. New device allocations also reserve 512 MiB for backend scratch

@@ -231,7 +231,7 @@ static MediaResult write_video(const char* filename, const std::string& format, 
         source << ", format=" << nlohmann::json(format).dump();
     source << ", quality=" << std::clamp(quality, 1, 100) << ", audio_format=\"pcm16\", metadata="
            << nlohmann::json(parameters).dump() << ") }";
-    return run_media(source.str(), inputs.data(), inputs.size());
+    return run_media(source.str(), inputs.data(), inputs.size(), filename == nullptr);
 }
 
 std::vector<uint8_t> create_video_from_sd_images_to_vector(const std::string& format, SDImage* images, int count, int fps, int quality, const SDAudio* audio, const std::string& parameters, std::string* mime_type, const sd_tensor_t* packed_frames) {
@@ -253,7 +253,7 @@ bool write_wav_to_file(const std::string& path, const float* samples, uint64_t c
     const sd_dgl_input_t inputs[] = {tensor_input("samples", tensor.get()), media_path_input(path.c_str())};
     const auto source             = "fn main(samples,path) { audio::save(path, { samples=samples, sample_rate=" +
                                     std::to_string(rate) + " }, format=\"pcm16\") }";
-    return bool(run_media(source, inputs, 2));
+    return bool(run_media(source, inputs, 2, false));
 }
 
 static bool read_audio_result(const MediaResult& result, std::vector<float>& samples, uint32_t& rate, uint32_t& channels) {

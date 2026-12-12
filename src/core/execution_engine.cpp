@@ -491,6 +491,9 @@ namespace sd {
 #else
         weights.submit_queued(sd::weights::UploadPhase::BeforeCompute);
 #endif
+        const bool model_prefetch = session_.prefetch_enabled_ && manager_ && !is_multi_device();
+        if (model_prefetch && sd_backend_is_cpu(session_.backend_))
+            manager_->residency().prefetch_next_model();
         const auto status = ggml_backend_sched_graph_compute_async(scheduler, graph);
 #ifndef SD_USE_UPSTREAM_GGML
         ggml_backend_sched_set_compute_callback(scheduler, nullptr, nullptr);
@@ -498,6 +501,8 @@ namespace sd {
         if (status == GGML_STATUS_SUCCESS) {
             // Vulkan's pageable uploads fill host staging buffers on this thread.
             weights.submit_queued(sd::weights::UploadPhase::AfterCompute);
+            if (model_prefetch && !sd_backend_is_cpu(session_.backend_))
+                manager_->residency().prefetch_next_model();
         }
         session_.workspace_.synchronize();
         if (status != GGML_STATUS_SUCCESS) {
@@ -705,7 +710,7 @@ namespace sd {
                 }
                 return weights.ensure_segment_capacity(index, requests, &device_memory_error_);
             };
-            const auto prepared = weights.segment_start(index, ensure_capacity);
+            const auto prepared = weights.segment_start(index, ensure_capacity, session_.prefetch_enabled_ && !is_multi_device());
             if (prepared != AllocStatus::Success) {
                 record_failure(prepared);
                 return fail_segment("weight preparation");
