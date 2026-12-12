@@ -76,17 +76,9 @@ namespace sd::weights {
         for (auto* state : states) {
             if (!state || (files_only && state->loaded()) || !state->tensor || state->tensor->view_src || state->sources.empty() ||
                 should_ignore(*state) || compute_params_resident(*state) || state->pin_count() ||
-                state->usage_op == GGML_OP_CUSTOM || split_buffer_type_for(*state) ||
+                state->usage_op == GGML_OP_CUSTOM || split_buffer_type_for(*state) || prefetcher_.contains(state) ||
                 !state->compute_backend || (!model && sd_backend_is_cpu(state->compute_backend)))
                 continue;
-            ModelUpload ready;
-            if (prefetcher_.contains(state)) {
-                if (files_only)
-                    continue;
-                ready = prefetcher_.model_upload(state);
-                if (!ready.tensor)
-                    continue;
-            }
             if (!compute_backend) {
                 compute_backend   = state->compute_backend;
                 const auto device = ggml_backend_get_device(compute_backend);
@@ -109,13 +101,7 @@ namespace sd::weights {
             const bool cached   = reusable_lora_weight(*state) &&
                                   (!pair || (requested.count(state->lora_int8_partner) && !partner->staged() &&
                                              !partner->pin_count() && !prefetcher_.contains(partner)));
-            if (ready.tensor) {
-                if (async_file_upload && !pair && !cached && !state->loaded() && file_publication(*state) == PrefetchPublication::ComputeCopy) {
-                    PrefetchPlan::Entry entry{state, PrefetchSource::Resident};
-                    entry.model = std::move(ready);
-                    candidates.push_back({std::move(entry)});
-                }
-            } else if (!files_only && async && (cached || (!pair && state->loaded() && state->compute_backend != state->params_backend()))) {
+            if (!files_only && async && (cached || (!pair && state->loaded() && state->compute_backend != state->params_backend()))) {
                 PrefetchPlan::Entry entry{state, PrefetchSource::Resident};
                 if (cached)
                     entry.merged = state->cached_lora();
@@ -133,8 +119,6 @@ namespace sd::weights {
                     entry.read.target = read_target(*state, nullptr);
                     if (storage == PrefetchPublication::HostStorage)
                         entry.host_type = params_buffer_type_for(*state);
-                    else if (storage == PrefetchPublication::ComputeCopy && async_file_upload)
-                        entry.host_type = sd_backend_dev_host_buffer_type(ggml_backend_get_device(compute_backend));
                 }
                 candidates.push_back({std::move(entry), bytes, file_prefetch_scratch(*state), std::max<size_t>(1, state->sources.size())});
             }

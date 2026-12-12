@@ -54,7 +54,6 @@ namespace sd::weights {
         bool reclaim_host_without_read_wait();
         bool reclaim_queued_host();
         bool contains(TensorState* state) const;
-        ModelUpload model_upload(TensorState* state) const;
         void collect_protected(std::unordered_set<TensorState*>& states) const;
         void invalidate(const std::function<bool(TensorState*)>& matches);
         void clear();
@@ -65,7 +64,6 @@ namespace sd::weights {
         using Segment = std::pair<uintptr_t, size_t>;
         using Jobs = std::map<Segment, std::unique_ptr<PrefetchJob>>;
 
-        const PrefetchJob* find_job(TensorState* state) const;
         void schedule_segment(Segment key, const DeviceMemoryRequest& memory,
                               const std::vector<ggml_tensor*>& tensors,
                               const std::vector<std::vector<ggml_tensor*>>& segments,

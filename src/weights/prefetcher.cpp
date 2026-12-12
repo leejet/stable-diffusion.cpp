@@ -344,24 +344,12 @@ namespace sd::weights {
         return drop_host(victim([](const auto& job) { return job.has_file() || job.has_host_staging(); }), true);
     }
 
-    const PrefetchJob* WeightPrefetcher::find_job(TensorState* state) const {
-        for (const auto& [_, job] : jobs_)
-            if (job->contains(state))
-                return job.get();
+    bool WeightPrefetcher::contains(TensorState* state) const {
         for (const auto* phase : {&current_model_, &next_model_})
             for (const auto& job : phase->jobs)
                 if (job->contains(state))
-                    return job.get();
-        return nullptr;
-    }
-
-    bool WeightPrefetcher::contains(TensorState* state) const {
-        return find_job(state) != nullptr;
-    }
-
-    ModelUpload WeightPrefetcher::model_upload(TensorState* state) const {
-        const auto* job = find_job(state);
-        return job ? job->model_upload(state) : ModelUpload{};
+                    return true;
+        return std::any_of(jobs_.begin(), jobs_.end(), [&](const auto& entry) { return entry.second->contains(state); });
     }
 
     void WeightPrefetcher::collect_protected(std::unordered_set<TensorState*>& states) const {
