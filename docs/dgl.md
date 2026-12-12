@@ -1825,6 +1825,7 @@ argument for each selected module.
 | `auto_fit` | `--auto-fit on\|off` | On |
 | `batched_cfg` | `--batched-cfg on\|off` | On |
 | `embed_metadata` | `--disable-image-metadata` to turn off | On |
+| `log_execution_time` | C API only | On |
 | `enable_mmap` | `--mmap` | Off |
 | `eager_load` | `--eager-load` | Off |
 | `disable_prefetch` | `--disable-prefetch` | Off |
