@@ -116,7 +116,7 @@ namespace sd::weights {
         bool has_file() const { return host_ != nullptr; }
         bool has_completed_host_read() const;
         bool has_queued_host_read() const;
-        bool try_cancel_host_read();
+        bool release_model_read(bool wait);
         size_t ready_model_bytes() const;
         ModelUpload model_upload(TensorState* state) const;
         bool consumed() const;

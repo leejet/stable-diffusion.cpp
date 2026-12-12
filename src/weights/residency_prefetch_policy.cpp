@@ -80,8 +80,13 @@ namespace sd::weights {
                 !state->compute_backend || (!model && sd_backend_is_cpu(state->compute_backend)))
                 continue;
             ModelUpload ready;
-            if (prefetcher_.contains(state, files_only ? nullptr : &ready) && !ready.tensor)
-                continue;
+            if (prefetcher_.contains(state)) {
+                if (files_only)
+                    continue;
+                ready = prefetcher_.model_upload(state);
+                if (!ready.tensor)
+                    continue;
+            }
             if (!compute_backend) {
                 compute_backend   = state->compute_backend;
                 const auto device = ggml_backend_get_device(compute_backend);
@@ -120,8 +125,7 @@ namespace sd::weights {
                 const bool can_adopt = storage != PrefetchPublication::ReadAheadOnly;
                 const size_t bytes   = file_prefetch_bytes(*state);
                 const int threads = std::clamp(state->resource->n_threads_, 1, 4);
-                const bool upload = async_file_upload && (model ? storage == PrefetchPublication::ComputeCopy : can_adopt);
-                PrefetchPlan::Entry entry{state, PrefetchSource::File, upload, storage};
+                PrefetchPlan::Entry entry{state, PrefetchSource::File, !model && async_file_upload && can_adopt, storage};
                 entry.read.threads = threads;
                 if (model) {
                     if (!state->metadata_validated && !validate_tensor(*state))
@@ -129,6 +133,8 @@ namespace sd::weights {
                     entry.read.target = read_target(*state, nullptr);
                     if (storage == PrefetchPublication::HostStorage)
                         entry.host_type = params_buffer_type_for(*state);
+                    else if (storage == PrefetchPublication::ComputeCopy && async_file_upload)
+                        entry.host_type = sd_backend_dev_host_buffer_type(ggml_backend_get_device(compute_backend));
                 }
                 candidates.push_back({std::move(entry), bytes, file_prefetch_scratch(*state), std::max<size_t>(1, state->sources.size())});
             }
@@ -243,7 +249,7 @@ namespace sd::weights {
 
     bool Residency::fits_host_capacity_after_prefetch_reclaim(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) {
         while (!fits_host_capacity(pending, weight_allocation, pending_device_commit, available)) {
-            if (!prefetcher_.reclaim_completed_host())
+            if (!prefetcher_.reclaim_host_without_read_wait())
                 return false;
         }
         return true;

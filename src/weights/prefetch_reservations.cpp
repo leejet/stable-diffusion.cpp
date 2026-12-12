@@ -10,7 +10,8 @@
 namespace sd::weights {
     PrefetchReservations::Reservation::Reservation(Reservation&& other) noexcept
         : reservations_(std::exchange(other.reservations_, nullptr)), device_(other.device_),
-          bytes_(other.bytes_), pending_(other.pending_), planned_(other.planned_), tensors_(std::move(other.tensors_)) {}
+          bytes_(other.bytes_), pending_(other.pending_), planned_(other.planned_),
+          model_pin_(other.model_pin_), tensors_(std::move(other.tensors_)) {}
 
     PrefetchReservations::Reservation& PrefetchReservations::Reservation::operator=(Reservation&& other) noexcept {
         if (this != &other) {
@@ -20,6 +21,7 @@ namespace sd::weights {
             bytes_ = other.bytes_;
             pending_ = other.pending_;
             planned_ = other.planned_;
+            model_pin_ = other.model_pin_;
             tensors_ = std::move(other.tensors_);
         }
         return *this;
@@ -44,7 +46,24 @@ namespace sd::weights {
             owner->host_bytes_ -= bytes_;
             owner->pending_read_bytes_ -= pending_;
             owner->planned_bytes_ -= planned_;
+            if (model_pin_)
+                owner->model_pin_bytes_ -= bytes_;
         }
+    }
+
+    bool PrefetchReservations::Reservation::try_reserve_model_pin() {
+        if (!reservations_ || !bytes_ || device_)
+            return false;
+        if (model_pin_)
+            return true;
+        // Share the pin budget across both phases and any outstanding segment uploads.
+        constexpr size_t limit = 1024ULL * 1024 * 1024;
+        std::lock_guard<std::mutex> lock(reservations_->mutex_);
+        if (bytes_ > limit - reservations_->model_pin_bytes_)
+            return false;
+        reservations_->model_pin_bytes_ += bytes_;
+        model_pin_ = true;
+        return true;
     }
 
     bool PrefetchReservations::fits_system_locked(size_t pending, size_t pending_device_commit, size_t& available) const {

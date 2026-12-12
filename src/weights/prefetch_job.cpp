@@ -91,17 +91,18 @@ namespace sd::weights {
         ~UploadGroup() { WeightTransfer::wait(transfer); }
 
         bool holds_host_staging() const {
+            // A device destination can still keep pinned model sources alive until the upload finishes.
             return source == PrefetchSource::Resident &&
                    (!model_sources.empty() || ggml_backend_buffer_is_host(buffers.front().block->buffer));
         }
     };
 
     struct PrefetchJob::HostBatch {
+        PrefetchReservations::Reservation memory;
         std::unique_ptr<ggml_context, decltype(&ggml_free)> context{nullptr, ggml_free};
         std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
         std::unique_ptr<ggml_context, decltype(&ggml_free)> read_ahead_context{nullptr, ggml_free};
         std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> read_ahead_buffer{nullptr, ggml_backend_buffer_free};
-        PrefetchReservations::Reservation memory;
         PrefetchReservations::Reservation read_ahead_memory;
         PrefetchReservations::Reservation reading_memory;
         PrefetchReservations::Reservation planned;
@@ -214,6 +215,8 @@ namespace sd::weights {
             }
         } rollback{*this};
         const auto cpu = ggml_backend_cpu_buffer_type();
+        if (preferred != cpu && publication == PrefetchPublication::ComputeCopy && !claim->main.try_reserve_model_pin())
+            preferred = cpu;
         if (!allocate(preferred) && (preferred == cpu || !allocate(cpu))) {
             LOG_DEBUG("model prefetch could not allocate host buffers");
             return false;
@@ -353,7 +356,7 @@ namespace sd::weights {
             if (!valid(*it))
                 continue;
             auto* state = it->state;
-            if (it->publication == PrefetchPublication::HostStorage && !storage_type)
+            if (!storage_type)
                 storage_type = it->host_type;
             auto* tensor = ggml_dup_tensor((read_ahead(*it) ? host->read_ahead_context : host->context).get(), state->tensor);
             ggml_set_name(tensor, state->tensor->name);
@@ -371,7 +374,7 @@ namespace sd::weights {
         const auto pinned = sd_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
         const auto cpu = ggml_backend_cpu_buffer_type();
         const auto scratch = plan.file_scratch;
-        const bool use_pinned = pinned && (storage ? storage_type == pinned : !upload.empty());
+        const bool use_pinned = pinned && ((resources.model || storage) ? storage_type == pinned : !upload.empty());
         const auto separate_bytes = context_bytes(cpu, host->read_ahead_context.get());
 
         if (resources.model) {
@@ -746,7 +749,9 @@ namespace sd::weights {
 
     bool PrefetchJob::has_queued_host_read() const { return host_ && host_->read.queued(); }
 
-    bool PrefetchJob::try_cancel_host_read() { return !host_ || (host_.use_count() == 1 && host_->read.reset(false)); }
+    bool PrefetchJob::release_model_read(bool wait) {
+        return !host_ || (host_.use_count() == 1 && host_->read.reset(wait));
+    }
 
     size_t PrefetchJob::ready_model_bytes() const {
         // The ticket publishes the reader's writes to the batch, including ready.

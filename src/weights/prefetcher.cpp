@@ -247,7 +247,7 @@ namespace sd::weights {
         for (auto* phase : {&next_model_, &current_model_}) {
             auto& jobs = phase->jobs;
             for (size_t i = jobs.size(); i-- > 0;) {
-                if (!wait && !jobs[i]->try_cancel_host_read())
+                if (!jobs[i]->release_model_read(wait))
                     continue;
                 LOG_DEBUG("model prefetch: reclaiming batch for phase %zu", phase->phase + 1);
                 jobs.erase(jobs.begin() + i);
@@ -331,29 +331,37 @@ namespace sd::weights {
         return true;
     }
 
-    bool WeightPrefetcher::reclaim_completed_host() {
+    bool WeightPrefetcher::reclaim_host_without_read_wait() {
         if (reclaim_model())
             return true;
+        // Prefer losing a completed segment prefetch to stalling the foreground on unrelated model I/O.
         return drop_host(victim([](const auto& job) { return job.has_completed_host_read(); }), false);
     }
 
     bool WeightPrefetcher::reclaim_queued_host() {
-        if (reclaim_completed_host() || reclaim_model(true))
+        if (reclaim_host_without_read_wait() || reclaim_model(true))
             return true;
         return drop_host(victim([](const auto& job) { return job.has_file() || job.has_host_staging(); }), true);
     }
 
-    bool WeightPrefetcher::contains(TensorState* state, ModelUpload* ready) const {
-        if (std::any_of(jobs_.begin(), jobs_.end(), [&](const auto& entry) { return entry.second->contains(state); }))
-            return true;
+    const PrefetchJob* WeightPrefetcher::find_job(TensorState* state) const {
+        for (const auto& [_, job] : jobs_)
+            if (job->contains(state))
+                return job.get();
         for (const auto* phase : {&current_model_, &next_model_})
             for (const auto& job : phase->jobs)
-                if (job->contains(state)) {
-                    if (ready)
-                        *ready = job->model_upload(state);
-                    return true;
-                }
-        return false;
+                if (job->contains(state))
+                    return job.get();
+        return nullptr;
+    }
+
+    bool WeightPrefetcher::contains(TensorState* state) const {
+        return find_job(state) != nullptr;
+    }
+
+    ModelUpload WeightPrefetcher::model_upload(TensorState* state) const {
+        const auto* job = find_job(state);
+        return job ? job->model_upload(state) : ModelUpload{};
     }
 
     void WeightPrefetcher::collect_protected(std::unordered_set<TensorState*>& states) const {

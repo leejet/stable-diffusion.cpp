@@ -22,6 +22,7 @@ namespace sd::weights {
             Reservation& operator=(Reservation&& other) noexcept;
             ~Reservation() { reset(); }
             void reset();
+            bool try_reserve_model_pin();
 
         private:
             friend class PrefetchReservations;
@@ -30,6 +31,7 @@ namespace sd::weights {
             size_t bytes_ = 0;
             size_t pending_ = 0;
             size_t planned_ = 0;
+            bool model_pin_ = false;
             std::vector<const TensorState*> tensors_;
         };
 
@@ -62,6 +64,7 @@ namespace sd::weights {
         bool fits_system_locked(size_t pending, size_t device_commit, size_t& available) const;
         mutable std::mutex mutex_;
         size_t planned_bytes_ = 0;
+        size_t model_pin_bytes_ = 0;
         size_t host_bytes_ = 0;
         size_t pending_read_bytes_ = 0;
         std::map<ggml_backend_dev_t, size_t> device_bytes_;

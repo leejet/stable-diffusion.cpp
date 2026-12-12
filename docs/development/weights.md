@@ -290,13 +290,18 @@ cancelled and reclaimed batches. Segment transfer totals are separate.
 Preparation activates only batches intersecting the requested weights.
 It can adopt compatible RAM storage or use the file bytes in a `ReadBatch`.
 For disk-backed weights, the next segment can upload its subset of a
-completed pinned model batch. The upload keeps the batch alive through
-the transfer and rechecks the source files before publishing the copies.
-If the upload does not fit, preparation can still use the host data.
+completed pinned model batch. On CUDA, both phases share a 1 GiB pinning
+budget for these temporary `ComputeCopy` batches. Further reads use
+pageable RAM. The limit does not apply to persistent `HostStorage` or
+segment reads. The upload keeps the batch and its reservation alive
+through the transfer and rechecks the source files before publishing the
+copies. If the upload does not fit, preparation can still use the host data.
 
 Under memory pressure, reclaim first cancels queued model reads or drops
-completed model batches, then releases completed segment buffers. Only
-required allocations can wait for a running model read. Phase advancement
+completed model batches, then releases completed segment buffers to avoid
+stalling on unrelated I/O. Only required allocations can wait for a
+running model read. Reclaim skips batches held by uploads until those
+uploads release their references. Phase advancement
 discards unused batches after their target phase and run teardown clears
 all remaining model jobs.
 
