@@ -445,8 +445,9 @@ SDVersion ModelLoader::get_sd_version() const {
             tensor_storage_map.count(prefix + "visual_transformer_blocks.0.visual_modulation_table"))
             return VERSION_KANDINSKY_IMAGESR;
         if (prefix != "wan." && tensor_storage_map.count(prefix + "vid_in.proj.weight") &&
-            tensor_storage_map.count(prefix + "blocks.0.attn.rope.rope.freqs") &&
-            tensor_storage_map.count(prefix + "positive_conditioning"))
+            tensor_storage_map.count(prefix + "vid_out.proj.weight") &&
+            tensor_storage_map.count(prefix + "txt_in.weight") &&
+            tensor_storage_map.count(prefix + "blocks.0.attn.rope.rope.freqs"))
             return VERSION_SEEDVR2;
         if (tensor_storage_map.count(prefix + "model.x_embedder.proj1.weight") &&
             tensor_storage_map.count(prefix + "model.language_model.layers.0.self_attn.q_proj.weight"))
