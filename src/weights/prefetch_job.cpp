@@ -180,16 +180,21 @@ namespace sd::weights {
         uploads_.clear();
     }
 
-    void PrefetchJob::read_ahead(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan) {
+    template <typename Prepare>
+    static void try_file_prefetch(PrefetchJob& job, Prepare prepare) {
         try {
-            prepare_file(policy, resources, plan);
+            prepare();
         } catch (const std::exception& error) {
-            drop_host();
+            job.drop_host();
             LOG_DEBUG("weight prefetch skipped file prefetch: %s", error.what());
         } catch (...) {
-            drop_host();
+            job.drop_host();
             LOG_DEBUG("weight prefetch skipped file prefetch after an unknown exception");
         }
+    }
+
+    void PrefetchJob::read_ahead(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan) {
+        try_file_prefetch(*this, [&] { prepare_file(policy, resources, plan); });
     }
 
     bool PrefetchJob::prepare_resident(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer) {
@@ -381,31 +386,37 @@ namespace sd::weights {
 
     void PrefetchJob::prepare_uploads(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan,
                                       PrefetchBuffer& buffer, bool upload_file) {
-        // The reader may finish before or after the batch becomes the next segment.
-        // Whichever side sees both a completed read and a destination submits the copy.
-        std::lock_guard<std::mutex> lock(upload_mutex_);
-        if (!prepare_resident(policy, resources, plan, buffer))
-            erase_entries(PrefetchSource::Resident);
+        {
+            std::lock_guard<std::mutex> lock(upload_mutex_);
+            if (!prepare_resident(policy, resources, plan, buffer))
+                erase_entries(PrefetchSource::Resident);
+        }
         if (!upload_file)
             return;
-        const auto& upload = host_->upload;
-        const auto backend = upload.front()->compute_backend;
-        const auto type = ggml_backend_get_default_buffer_type(backend);
-        const auto commit = device_commit(backend, allocation_bytes(type, upload.begin(), upload.end(),
-                                                                     [](auto* state) { return state->tensor; }));
-        if (!policy.admit_host(0, commit))
-            return;
-        auto queue = resources.file_transfers.queue_for(backend);
-        if (!queue)
-            return;
-        auto group = std::make_unique<UploadGroup>(PrefetchSource::File, backend, queue);
-        auto staging = allocate_staging(resources.reservations, backend, upload);
-        if (!staging.block)
-            return;
-        group->buffers.push_back(std::move(staging));
-        if (host_->ready)
-            WeightTransfer::submit_direct(group->transfer, upload_copies(*group));
-        uploads_.push_back(std::move(group));
+        try_file_prefetch(*this, [&] {
+            const auto& upload = host_->upload;
+            const auto backend = upload.front()->compute_backend;
+            const auto type = ggml_backend_get_default_buffer_type(backend);
+            const auto commit = device_commit(backend, allocation_bytes(type, upload.begin(), upload.end(),
+                                                                         [](auto* state) { return state->tensor; }));
+            if (!policy.admit_host(0, commit))
+                return;
+            auto queue = resources.file_transfers.queue_for(backend);
+            if (!queue)
+                return;
+            auto group = std::make_unique<UploadGroup>(PrefetchSource::File, backend, queue);
+            auto staging = allocate_staging(resources.reservations, backend, upload);
+            if (!staging.block)
+                return;
+            group->buffers.push_back(std::move(staging));
+
+            // Whichever side sees both a completed read and a destination submits the copy.
+            // Keep the lock inside the callback so drop_host() can join the reader on failure.
+            std::lock_guard<std::mutex> lock(upload_mutex_);
+            if (host_->ready)
+                WeightTransfer::submit_direct(group->transfer, upload_copies(*group));
+            uploads_.push_back(std::move(group));
+        });
     }
 
     std::vector<WeightTransfer::Copy> PrefetchJob::upload_copies(const UploadGroup& group) {
