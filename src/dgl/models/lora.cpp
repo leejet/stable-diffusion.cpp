@@ -67,7 +67,7 @@ namespace sd::dgl::models {
 
     void LoraExecution::end() {
         for (const auto& model : models_) {
-            if (adapter_ && (!model->applied_lora_tensors.empty() || !model->skipped_incompatible_lora_tensors.empty())) {
+            if (!model->applied_lora_tensors.empty() || !model->skipped_incompatible_lora_tensors.empty()) {
                 model->stat(true, sd_backend_module_name(module_));
                 model->applied_lora_tensors.clear();
                 model->skipped_incompatible_lora_tensors.clear();
