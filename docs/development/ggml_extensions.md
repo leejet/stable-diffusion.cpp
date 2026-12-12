@@ -393,6 +393,25 @@ gate overlap, and FP16 copy overlap use scheduler workspace. These registrations
 require no CUTLASS, compile for CUDA/HIP/MUSA, and support reusable CUDA Graph
 replay. Their former native fusion implementations have been removed from ggml.
 
+`src/core/cuda/lora.cu` registers CUDA fusion for the scale and residual add of
+a linear LoRA in `forward` mode. On SM 80 or newer, supported up projections can
+also fuse the matrix multiplication, omitting both full-width intermediates.
+With default precision, FP16 weights keep the native up projection. BF16
+weights use WMMA through rank 128 or a CUTLASS epilogue for larger ranks
+through 256. Both paths round the scale and add separately in FP32.
+
+For explicit `GGML_PREC_F32` accumulation, cuBLASLt reads the FP32 down
+projection and residual, and writes the result directly to the ADD output.
+It follows the backend cuBLAS handle's TF32 math mode. FP16 and BF16 up
+weights are expanded to FP32 in scheduler workspace. FP32 weights are used
+directly. The GEMM epilogue can round scaling and addition together. This
+path requires a single matrix with at least 512 rows and total scratch
+smaller than the up projection, including 4 MiB of cuBLASLt workspace.
+If cuBLASLt reports an unsupported operation, SGEMM accumulates into the
+output after copying the residual there when needed.
+Unsupported layouts or an explicit `GGML_CUDA_CUBLAS_COMPUTE_TYPE` keep the
+native GEMM. `GGML_CUDA_DISABLE_FUSION` disables both LoRA fusions.
+
 CUDA kernels can opt into device replay with `ggml_ext_register_kernel_ex` and
 `GGML_EXT_KERNEL_CAPTURE_SAFE`. The original registration function retains its
 per-execution callback behavior, and the descriptor ABI is unchanged. Opting in
