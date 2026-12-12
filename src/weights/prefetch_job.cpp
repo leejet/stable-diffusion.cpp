@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <set>
 
 #include "core/ggml_extend_backend.h"
 #include "core/progress.h"
@@ -83,10 +84,16 @@ namespace sd::weights {
         UploadPhase phase = UploadPhase::BeforeCompute;
         PendingTransfer transfer;
         std::vector<StagedBuffer> buffers;
+        std::set<std::shared_ptr<const ModelLoader::Dependencies>> model_sources;
 
         UploadGroup(PrefetchSource source, ggml_backend_t backend, ggml_backend_t queue)
             : source(source), backend(backend) { transfer.queue = queue; }
         ~UploadGroup() { WeightTransfer::wait(transfer); }
+
+        bool holds_host_staging() const {
+            return source == PrefetchSource::Resident &&
+                   (!model_sources.empty() || ggml_backend_buffer_is_host(buffers.front().block->buffer));
+        }
     };
 
     struct PrefetchJob::HostBatch {
@@ -253,6 +260,7 @@ namespace sd::weights {
 
     bool PrefetchJob::prepare_resident(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer) {
         std::vector<TensorState*> states;
+        std::set<std::shared_ptr<const ModelLoader::Dependencies>> model_sources;
         for (const auto& item : plan.entries) {
             if (item.source != PrefetchSource::Resident)
                 continue;
@@ -260,14 +268,16 @@ namespace sd::weights {
             if (!state->tensor || state->staged() || state->pin_count())
                 return false;
             auto merged = item.merged.lock();
-            const auto* source = merged ? &merged->tensor : state->tensor;
-            if (!source->buffer || !source->data || (!merged && !state->params_backend()) ||
+            const auto* source = item.model.tensor ? item.model.tensor : (merged ? &merged->tensor : state->tensor);
+            if (!source->buffer || !source->data || (!merged && !item.model.tensor && !state->params_backend()) ||
                 (ggml_backend_buffer_is_host(source->buffer) &&
                  (!ggml_is_contiguous(source) || ggml_nbytes(source) != ggml_nbytes(state->tensor))))
                 return false;
+            if (item.model.tensor)
+                model_sources.insert(item.model.sources);
             states.push_back(state);
             entries_.emplace(state, Entry{{PrefetchSource::Resident, PrefetchPublication::ComputeCopy, UINT64_MAX, merged.get()},
-                                          nullptr, std::move(merged)});
+                                          item.model.tensor, std::move(merged)});
         }
         if (states.empty())
             return true;
@@ -288,6 +298,7 @@ namespace sd::weights {
             return false;
 
         auto group = std::make_unique<UploadGroup>(PrefetchSource::Resident, backend, queue);
+        group->model_sources = std::move(model_sources);
         for (auto first = states.begin(); first != states.end();) {
             auto last = std::next(first);
             size_t chunk_bytes = tensor_bytes(type, (*first)->tensor);
@@ -323,7 +334,7 @@ namespace sd::weights {
         if (first == plan.entries.end())
             return;
         const auto count = std::count_if(first, plan.entries.end(), valid);
-        auto host = std::make_unique<HostBatch>();
+        auto host = std::make_shared<HostBatch>();
         host->publication = plan.file_publication;
         const bool storage = host->publication == PrefetchPublication::HostStorage;
         const auto read_ahead = [&](const auto& entry) { return storage && entry.publication == PrefetchPublication::ReadAheadOnly; };
@@ -495,7 +506,7 @@ namespace sd::weights {
         for (const auto& staging : group.buffers) {
             for (const auto& [state, destination] : staging.block->staged_tensors) {
                 auto& entry = entries_.at(state);
-                if (group.source == PrefetchSource::File) {
+                if (entry.host) {
                     copies.push_back({entry.host, nullptr, destination});
                 } else {
                     const auto* source = entry.merged ? &entry.merged->tensor : state->tensor;
@@ -608,10 +619,16 @@ namespace sd::weights {
 
         // Validate every copy in a group together, including INT8 weights and their scales.
         const auto current = [&](const UploadGroup& group) {
+            for (const auto& sources : group.model_sources)
+                if (!std::all_of(sources->begin(), sources->end(), ModelLoader::file_unchanged))
+                    return false;
             return std::all_of(group.buffers.begin(), group.buffers.end(), [&](const auto& staging) {
                 const auto& tensors = staging.block->staged_tensors;
                 return std::all_of(tensors.begin(), tensors.end(), [&](const auto& item) {
-                    return policy.still_current(*item.first, entries_.at(item.first).expected);
+                    const auto& entry = entries_.at(item.first);
+                    if (entry.host && group.source == PrefetchSource::Resident)
+                        return policy.still_current(*item.first, {PrefetchSource::File, PrefetchPublication::ComputeCopy});
+                    return policy.still_current(*item.first, entry.expected);
                 });
             });
         };
@@ -698,13 +715,13 @@ namespace sd::weights {
 
     bool PrefetchJob::has_host_staging() const {
         return std::any_of(uploads_.begin(), uploads_.end(), [](const auto& group) {
-            return group->source == PrefetchSource::Resident && ggml_backend_buffer_is_host(group->buffers.front().block->buffer);
+            return group->holds_host_staging();
         });
     }
 
     bool PrefetchJob::drop_host_staging() {
         return drop_uploads([](const auto& group) {
-            return group.source == PrefetchSource::Resident && ggml_backend_buffer_is_host(group.buffers.front().block->buffer);
+            return group.holds_host_staging();
         });
     }
 
@@ -729,16 +746,29 @@ namespace sd::weights {
 
     bool PrefetchJob::has_queued_host_read() const { return host_ && host_->read.queued(); }
 
+    bool PrefetchJob::try_cancel_host_read() { return !host_ || (host_.use_count() == 1 && host_->read.reset(false)); }
+
     size_t PrefetchJob::ready_model_bytes() const {
         // The ticket publishes the reader's writes to the batch, including ready.
         return has_completed_host_read() && host_->ready ? host_->payload : 0;
+    }
+
+    ModelUpload PrefetchJob::model_upload(TensorState* state) const {
+        if (!ready_model_bytes() || host_->publication != PrefetchPublication::ComputeCopy)
+            return {};
+        const auto& entry = entries_.at(state);
+        const auto pinned = sd_backend_dev_host_buffer_type(ggml_backend_get_device(state->compute_backend));
+        if (entry.expected.publication != PrefetchPublication::ComputeCopy || !pinned ||
+            ggml_backend_buffer_get_type(entry.host->buffer) != pinned)
+            return {};
+        return {entry.host, {host_, &host_->sources}};
     }
 
     const ggml_tensor* PrefetchJob::host_copy(const TensorState& state) const {
         if (!host_ || !host_->read_succeeded)
             return nullptr;
         const auto it = entries_.find(const_cast<TensorState*>(&state));
-        return it == entries_.end() ? nullptr : it->second.host;
+        return it == entries_.end() || it->second.expected.source != PrefetchSource::File ? nullptr : it->second.host;
     }
 
     bool PrefetchJob::consumed() const {

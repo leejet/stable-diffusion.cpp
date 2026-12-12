@@ -20,6 +20,12 @@ namespace sd::weights {
     enum class PrefetchPublication { ReadAheadOnly, ComputeCopy, HostStorage, DeviceStorage };
     enum class PrefetchSource { Resident, File };
 
+    struct ModelUpload {
+        ggml_tensor* tensor = nullptr;
+        // The dependency list aliases the batch that owns the pinned tensor.
+        std::shared_ptr<const ModelLoader::Dependencies> sources;
+    };
+
     struct PrefetchPlan {
         struct Entry {
             TensorState* state;
@@ -29,6 +35,7 @@ namespace sd::weights {
             ThreadedRead read;
             ggml_backend_buffer_type_t host_type = nullptr;
             std::weak_ptr<const CachedLoraWeight> merged;
+            ModelUpload model;
         };
         std::vector<Entry> entries;
         PrefetchPublication file_publication = PrefetchPublication::ReadAheadOnly;
@@ -109,7 +116,9 @@ namespace sd::weights {
         bool has_file() const { return host_ != nullptr; }
         bool has_completed_host_read() const;
         bool has_queued_host_read() const;
+        bool try_cancel_host_read();
         size_t ready_model_bytes() const;
+        ModelUpload model_upload(TensorState* state) const;
         bool consumed() const;
         bool has_host_staging() const;
         bool has_device(ggml_backend_t backend) const;
@@ -145,7 +154,7 @@ namespace sd::weights {
         std::map<TensorState*, Entry> entries_;
         mutable std::mutex upload_mutex_;
         std::vector<std::unique_ptr<UploadGroup>> uploads_;
-        std::unique_ptr<HostBatch> host_;
+        std::shared_ptr<HostBatch> host_;
     };
 }
 

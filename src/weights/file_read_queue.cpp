@@ -63,9 +63,9 @@ namespace sd::weights {
         return job_->result;
     }
 
-    void FileReadQueue::Ticket::reset() {
+    bool FileReadQueue::Ticket::reset(bool wait) {
         if (!job_)
-            return;
+            return true;
         std::function<bool()> cancelled;
         {
             std::unique_lock<std::mutex> lock(state_->mutex);
@@ -74,12 +74,15 @@ namespace sd::weights {
                 cancelled = std::move(job_->read);
                 job_->status = Job::Status::Finished;
                 state_->queued.erase(it);
-            } else {
+            } else if (job_->status == Job::Status::Running) {
+                if (!wait)
+                    return false;
                 state_->ready.wait(lock, [&] { return job_->status == Job::Status::Finished; });
             }
         }
         job_.reset();
         state_.reset();
+        return true;
     }
 
     FileReadQueue::FileReadQueue() : state_(std::make_shared<State>()) {}

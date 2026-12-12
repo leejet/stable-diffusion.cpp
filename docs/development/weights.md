@@ -289,7 +289,14 @@ cancelled and reclaimed batches. Segment transfer totals are separate.
 
 Preparation activates only batches intersecting the requested weights.
 It can adopt compatible RAM storage or use the file bytes in a `ReadBatch`.
-Memory pressure reclaims model jobs before segment jobs. Phase advancement
+For disk-backed weights, the next segment can upload its subset of a
+completed pinned model batch. The upload keeps the batch alive through
+the transfer and rechecks the source files before publishing the copies.
+If the upload does not fit, preparation can still use the host data.
+
+Under memory pressure, reclaim first cancels queued model reads or drops
+completed model batches, then releases completed segment buffers. Only
+required allocations can wait for a running model read. Phase advancement
 discards unused batches after their target phase and run teardown clears
 all remaining model jobs.
 

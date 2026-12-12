@@ -243,13 +243,16 @@ namespace sd::weights {
         }
     }
 
-    bool WeightPrefetcher::reclaim_model() {
+    bool WeightPrefetcher::reclaim_model(bool wait) {
         for (auto* phase : {&next_model_, &current_model_}) {
-            if (phase->jobs.empty())
-                continue;
-            LOG_DEBUG("model prefetch: reclaiming batch for phase %zu", phase->phase + 1);
-            phase->jobs.pop_back();
-            return true;
+            auto& jobs = phase->jobs;
+            for (size_t i = jobs.size(); i-- > 0;) {
+                if (!wait && !jobs[i]->try_cancel_host_read())
+                    continue;
+                LOG_DEBUG("model prefetch: reclaiming batch for phase %zu", phase->phase + 1);
+                jobs.erase(jobs.begin() + i);
+                return true;
+            }
         }
         return false;
     }
@@ -335,17 +338,22 @@ namespace sd::weights {
     }
 
     bool WeightPrefetcher::reclaim_queued_host() {
-        if (reclaim_model())
+        if (reclaim_completed_host() || reclaim_model(true))
             return true;
         return drop_host(victim([](const auto& job) { return job.has_file() || job.has_host_staging(); }), true);
     }
 
-    bool WeightPrefetcher::contains(TensorState* state) const {
+    bool WeightPrefetcher::contains(TensorState* state, ModelUpload* ready) const {
+        if (std::any_of(jobs_.begin(), jobs_.end(), [&](const auto& entry) { return entry.second->contains(state); }))
+            return true;
         for (const auto* phase : {&current_model_, &next_model_})
             for (const auto& job : phase->jobs)
-                if (job->contains(state))
+                if (job->contains(state)) {
+                    if (ready)
+                        *ready = job->model_upload(state);
                     return true;
-        return std::any_of(jobs_.begin(), jobs_.end(), [&](const auto& entry) { return entry.second->contains(state); });
+                }
+        return false;
     }
 
     void WeightPrefetcher::collect_protected(std::unordered_set<TensorState*>& states) const {

@@ -76,8 +76,11 @@ namespace sd::weights {
         for (auto* state : states) {
             if (!state || (files_only && state->loaded()) || !state->tensor || state->tensor->view_src || state->sources.empty() ||
                 should_ignore(*state) || compute_params_resident(*state) || state->pin_count() ||
-                state->usage_op == GGML_OP_CUSTOM || split_buffer_type_for(*state) || prefetcher_.contains(state) ||
+                state->usage_op == GGML_OP_CUSTOM || split_buffer_type_for(*state) ||
                 !state->compute_backend || (!model && sd_backend_is_cpu(state->compute_backend)))
+                continue;
+            ModelUpload ready;
+            if (prefetcher_.contains(state, files_only ? nullptr : &ready) && !ready.tensor)
                 continue;
             if (!compute_backend) {
                 compute_backend   = state->compute_backend;
@@ -101,7 +104,13 @@ namespace sd::weights {
             const bool cached   = reusable_lora_weight(*state) &&
                                   (!pair || (requested.count(state->lora_int8_partner) && !partner->staged() &&
                                              !partner->pin_count() && !prefetcher_.contains(partner)));
-            if (!files_only && async && (cached || (!pair && state->loaded() && state->compute_backend != state->params_backend()))) {
+            if (ready.tensor) {
+                if (async_file_upload && !pair && !cached && !state->loaded() && file_publication(*state) == PrefetchPublication::ComputeCopy) {
+                    PrefetchPlan::Entry entry{state, PrefetchSource::Resident};
+                    entry.model = std::move(ready);
+                    candidates.push_back({std::move(entry)});
+                }
+            } else if (!files_only && async && (cached || (!pair && state->loaded() && state->compute_backend != state->params_backend()))) {
                 PrefetchPlan::Entry entry{state, PrefetchSource::Resident};
                 if (cached)
                     entry.merged = state->cached_lora();
@@ -111,7 +120,8 @@ namespace sd::weights {
                 const bool can_adopt = storage != PrefetchPublication::ReadAheadOnly;
                 const size_t bytes   = file_prefetch_bytes(*state);
                 const int threads = std::clamp(state->resource->n_threads_, 1, 4);
-                PrefetchPlan::Entry entry{state, PrefetchSource::File, !model && async_file_upload && can_adopt, storage};
+                const bool upload = async_file_upload && (model ? storage == PrefetchPublication::ComputeCopy : can_adopt);
+                PrefetchPlan::Entry entry{state, PrefetchSource::File, upload, storage};
                 entry.read.threads = threads;
                 if (model) {
                     if (!state->metadata_validated && !validate_tensor(*state))

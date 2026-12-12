@@ -45,7 +45,7 @@ namespace sd::weights {
         bool planned(size_t phase, uint64_t resource) const;
         void activate_model(const std::vector<TensorState*>& states);
         void release_loaded_model_batches();
-        bool reclaim_model();
+        bool reclaim_model(bool wait = false);
         const ggml_tensor* host_copy(const TensorState& state) const;
         bool drop_current_host();
         bool revoke_device(ggml_backend_t backend);
@@ -53,7 +53,7 @@ namespace sd::weights {
         RevocableDevice revocable_device(ggml_backend_t backend) const;
         bool reclaim_completed_host();
         bool reclaim_queued_host();
-        bool contains(TensorState* state) const;
+        bool contains(TensorState* state, ModelUpload* ready = nullptr) const;
         void collect_protected(std::unordered_set<TensorState*>& states) const;
         void invalidate(const std::function<bool(TensorState*)>& matches);
         void clear();
