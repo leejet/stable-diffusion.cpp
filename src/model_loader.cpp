@@ -997,11 +997,15 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
 // Alignment a tensor's file offset needs to be read in place from the mapping.
 // A CPU buffer reads the element type, so its size is enough (4 for block types).
 // A GPU device buffer over the mapping (Metal) is read by kernels that load F16 and BF16
-// weights as half4/half4x4 and bfloat4/bfloat4x4, which Metal wants aligned to 8 bytes
-// (Metal Shading Language specification 4.1, tables 2.3 and 2.5).
+// weights as half4/half4x4 and bfloat4/bfloat4x4 and F32 weights as float4/float4x4, which
+// Metal wants aligned to 8 and 16 bytes (Metal Shading Language specification 4.1,
+// tables 2.3 and 2.5).
 static size_t mmap_required_alignment(ggml_type type, bool device_buffer) {
     if (device_buffer && (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16)) {
         return 8;
+    }
+    if (device_buffer && type == GGML_TYPE_F32) {
+        return 16;
     }
     return ggml_is_quantized(type) ? 4 : ggml_type_size(type);
 }
