@@ -1070,6 +1070,27 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
 
         const std::vector<TensorStorage>& file_tensors = fdata.tensors;
 
+        // A device buffer covers the whole file, and every tensor below its alignment needs a
+        // copy on top of it. When the copies outweigh what can be read in place, mapping the file
+        // costs more device memory than loading it, so the whole file is loaded instead.
+        if (device != nullptr && !fdata.device_mmbuffers.count(device)) {
+            uint64_t aligned_bytes   = 0;
+            uint64_t unaligned_bytes = 0;
+            for (const auto& ts : file_tensors) {
+                size_t required_align = mmap_required_alignment(ts.type, true);
+                if (required_align > 1 && ts.offset % required_align != 0) {
+                    unaligned_bytes += ts.nbytes();
+                } else {
+                    aligned_bytes += ts.nbytes();
+                }
+            }
+            if (unaligned_bytes > 0 && unaligned_bytes >= aligned_bytes) {
+                LOG_WARN("mmap: %.2f MB of '%s' are not aligned for in-place reads against %.2f MB that are, loading the file instead of mapping it",
+                         unaligned_bytes / (1024.0 * 1024.0), fdata.path.c_str(), aligned_bytes / (1024.0 * 1024.0));
+                continue;
+            }
+        }
+
         size_t file_mapped_bytes   = 0;
         size_t file_mapped_tensors = 0;
         size_t misaligned_tensors  = 0;
