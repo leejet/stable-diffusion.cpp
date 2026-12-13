@@ -33,7 +33,7 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `encode_vision` | `encoder: vision_encoder`, `image: tensor`, `pooled?: bool = false`, `clip_skip?: int = -2`, `zero?: bool = false`, `zero_input?: bool = false` | `tensor` |
 | `image::canny` | `image: tensor`, `high_threshold?: number = 0.08`, `low_threshold?: number = 0.04`, `weak?: number = 0.5`, `strong?: number = 1`, `invert?: bool = false` | `tensor` |
 | `image::decode` | `data: bytes`, `channels?: int = 0`, `strict_channels?: bool = false` | `tensor` |
-| `image::encode` | `image: tensor`, `format?: string = "png"`, `quality?: int = 90`, `metadata?: string` | `dict`<br>`data: bytes`<br>`mime_type: string` |
+| `image::encode` | `image: tensor`, `format?: string = "png"`, `quality?: int = 90`, `metadata?: string`, `lossless?: bool = false` | `dict`<br>`data: bytes`<br>`mime_type: string` |
 | `image::load` | `path: string`, `channels?: int = 0`, `strict_channels?: bool = false` | `tensor` |
 | `image::load_dir` | `path: string`, `max_images?: int = 0` | `list<tensor>` |
 | `image::save` | `path: string`, `image: tensor`, `quality?: int = 90`, `metadata?: string` | `string` |
