@@ -603,8 +603,11 @@ void refresh_model_catalog(ServerRuntime& runtime) {
                 !seen_files.insert(category + '\n' + model_path_key(canonical)).second)
                 continue;
             const auto relative = it->path().lexically_relative(root).generic_u8string();
-            const auto id       = source.primary ? relative : source.id + "/" + relative;
-            files[id]           = {category, it->path().lexically_relative(directory).generic_u8string(), relative, source};
+            auto id             = source.primary ? relative : source.id + "/" + relative;
+            // A LoRA directory can overlap a model root; keep the existing entry and its ID.
+            if (files.count(id))
+                id = category + ":" + id;
+            files[id] = {category, it->path().lexically_relative(directory).generic_u8string(), relative, source};
         }
     };
     for (const auto& source : get_model_roots(*runtime.svr_params)) {
@@ -680,8 +683,10 @@ void refresh_model_catalog(ServerRuntime& runtime) {
         }
     }
     // The LoRA picker reads --lora-model-dir; list the same files for DGL forms.
-    if (!runtime.ctx_params->lora_model_dir.empty()) {
-        const auto source = make_model_root(fs::u8path(runtime.ctx_params->lora_model_dir), false);
+    // Read the startup snapshot: model switches replace ctx_params under another lock.
+    const auto& lora_model_dir = models.base_context.lora_model_dir;
+    if (!lora_model_dir.empty()) {
+        const auto source = make_model_root(fs::u8path(lora_model_dir), false);
         try {
             if (fs::exists(source.path))
                 scan_category(source, source.path, "loras");
