@@ -42,6 +42,7 @@ automatically.
 | Example | Description |
 | --- | --- |
 | [Text to image](../../dgl-templates/krea2/krea2-raw-txt2img.dgl) | Krea2 Raw. |
+| [Turbo text to image](../../dgl-templates/krea2/krea2-turbo-txt2img.dgl) | Krea2 Turbo with INT8 convrot weights, 8 steps without CFG. |
 
 #### Run a script
 
