@@ -599,18 +599,28 @@ bool SafetensorsStreamingWriter::write_metadata(const std::string& file_path,
     data_start_ = 0;
     file_size_  = 0;
 
+    // Validate every dtype before computing the layout: the sizes below are only defined for
+    // types that safetensors can store.
+    std::vector<std::string> dtypes(tensors.size());
+    for (size_t i = 0; i < tensors.size(); i++) {
+        if (!ggml_type_to_safetensors_dtype(tensors[i].type, &dtypes[i])) {
+            set_error(error,
+                      "unsupported safetensors dtype '" + std::string(ggml_type_name(tensors[i].type)) +
+                          "' for tensor '" + tensors[i].name + "'");
+            return false;
+        }
+    }
+
     // Lay the data out by element size, largest first, as the safetensors reference writer does.
+    // Every safetensors dtype has a block size of 1, so ggml_type_size() is the element size.
     // With the header padded to a multiple of 8 bytes below, every tensor then starts at a
     // multiple of its element size, so a loader that maps the file can read it in place.
-    auto element_size = [](const TensorWritePlan& plan) -> size_t {
-        return ggml_type_size(plan.type) / ggml_blck_size(plan.type);
-    };
     std::vector<size_t> layout(tensors.size());
     for (size_t i = 0; i < layout.size(); i++) {
         layout[i] = i;
     }
     std::stable_sort(layout.begin(), layout.end(), [&](size_t a, size_t b) {
-        return element_size(tensors[a]) > element_size(tensors[b]);
+        return ggml_type_size(tensors[a].type) > ggml_type_size(tensors[b].type);
     });
     uint64_t data_offset = 0;
     tensor_offsets_.resize(tensors.size());
@@ -622,16 +632,8 @@ bool SafetensorsStreamingWriter::write_metadata(const std::string& file_path,
     nlohmann::ordered_json header = nlohmann::ordered_json::object();
     for (size_t i = 0; i < tensors.size(); i++) {
         const TensorWritePlan& plan = tensors[i];
-        std::string dtype;
-        if (!ggml_type_to_safetensors_dtype(plan.type, &dtype)) {
-            set_error(error,
-                      "unsupported safetensors dtype '" + std::string(ggml_type_name(plan.type)) +
-                          "' for tensor '" + plan.name + "'");
-            return false;
-        }
-
         nlohmann::ordered_json json_tensor_info = nlohmann::ordered_json::object();
-        json_tensor_info["dtype"]               = dtype;
+        json_tensor_info["dtype"]               = dtypes[i];
 
         nlohmann::ordered_json shape = nlohmann::ordered_json::array();
         for (int j = 0; j < plan.n_dims; ++j) {
