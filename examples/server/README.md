@@ -231,9 +231,10 @@ form displays outputs in annotation order. Click an image to enlarge it.
   file path. The form previews that file the same way the **Script** view
   previews media paths, so it supports the same output folders and image,
   video and AVI formats. When the variable is also a text input, the form
-  previews the path submitted with the run. For an image output, set
-  `compare` to a `file` input or a path variable to compare the result with
-  that image using a slider. If `main` returns a string field with the
+  previews the path submitted with the run. For an image or video output, set
+  `compare` to an input or a path variable to compare the result with that
+  image or video using a slider. Video comparisons play both videos on the
+  result's timeline and audio. If `main` returns a string field with the
   variable's name, the form previews that path instead. Set `result` to read a
   differently named field. Return the saved path this way when the file name
   uses a [numbered output path](../../docs/dgl.md#numbered-output-paths).
