@@ -69,7 +69,6 @@ Select optional components when required by your checkpoint or task.
 | --- | --- |
 | [FLUX.1 dev](../../dgl-templates/flux/flux1-dev-txt2img.dgl) | Text-to-image generation. |
 | [FLUX.1 schnell](../../dgl-templates/flux/flux1-schnell-txt2img.dgl) | Distilled text-to-image generation. |
-| [FLUX.1 dev with LoRA](../../dgl-templates/flux/flux1-dev-lora.dgl) | Apply a LoRA before generation. |
 
 #### Run a script
 

@@ -65,7 +65,7 @@ Select optional components when required by your checkpoint or task.
 
 | Example | Description |
 | --- | --- |
-| [Image editing](../../dgl-templates/kontext/flux1-kontext-dev-edit.dgl) | Edit a reference image with FLUX.1 Kontext dev. |
+| [Image editing](../../dgl-templates/flux/flux1-kontext-dev-edit.dgl) | Edit a reference image with FLUX.1 Kontext dev. |
 
 #### Run a script
 
@@ -75,13 +75,13 @@ the repository root. Paths inside the script resolve from the working directory.
 **Windows (PowerShell)**
 
 ```powershell
-.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\kontext\flux1-kontext-dev-edit.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\flux\flux1-kontext-dev-edit.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./build/bin/sd-cli -M dgl --script dgl-templates/kontext/flux1-kontext-dev-edit.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/flux/flux1-kontext-dev-edit.dgl
 ```
 
 Choose another script from the table to run a different task. Add `--check`

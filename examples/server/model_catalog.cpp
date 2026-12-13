@@ -642,7 +642,8 @@ void refresh_model_catalog(ServerRuntime& runtime) {
             recipes[item.first] = std::move(item.second.front());
         }
 
-        std::set<std::string> categories;
+        // LoRAs are not recipe slots, but DGL forms list them as model inputs.
+        std::set<std::string> categories{"loras"};
         for (const auto& slot : k_model_slots)
             categories.insert(slot.categories.begin(), slot.categories.end());
         for (const auto& category : categories) {

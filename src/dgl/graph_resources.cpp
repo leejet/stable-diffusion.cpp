@@ -275,6 +275,27 @@ namespace sd::dgl {
                     merge_resources(result, value);
                 return result;
             }
+            if (operation_name == "list::concat") {
+                auto result         = args.at("first");
+                const auto& second  = args.at("second");
+                const bool literals = result.literal && second.literal;
+                if (result.known_items && second.known_items) {
+                    result.items.insert(result.items.end(), second.items.begin(), second.items.end());
+                } else {
+                    ResourceValue aggregate;
+                    merge_origins(aggregate.origins, result);
+                    merge_origins(aggregate.origins, second);
+                    aggregate.literal = std::move(result.literal);
+                    result            = std::move(aggregate);
+                }
+                if (literals) {
+                    auto items = result.literal->items;
+                    items.insert(items.end(), second.literal->items.begin(), second.literal->items.end());
+                    result.literal = Value::list(std::move(items));
+                } else
+                    result.literal.reset();
+                return result;
+            }
             ResourceValue inputs;
             for (const auto& [_, value] : args)
                 merge_origins(inputs.origins, value, operation.model_use == Operation::ModelUse::Preview);
