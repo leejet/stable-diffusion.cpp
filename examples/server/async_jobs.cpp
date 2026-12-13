@@ -420,7 +420,8 @@ bool execute_img_gen_job(ServerRuntime& runtime,
                                                             results[i].height,
                                                             results[i].channel,
                                                             metadata,
-                                                            job.img_gen.output_compression);
+                                                            job.img_gen.output_compression,
+                                                            job.img_gen.output_lossless);
         if (image_bytes.empty()) {
             continue;
         }

@@ -25,7 +25,8 @@ namespace sd::dgl {
 
     Value execute_encode_image(Values& args, RunState& state) {
         const auto format = get_string(args, "format");
-        return media_result(ops::encode_image(*object<sd_tensor_t>(args, "image"), media_metadata(args, state), format, int(get_int(args, "quality"))),
+        return media_result(ops::encode_image(*object<sd_tensor_t>(args, "image"), media_metadata(args, state), format, int(get_int(args, "quality")),
+                                              get_bool(args, "lossless")),
                             ops::media_mime_type(format));
     }
 

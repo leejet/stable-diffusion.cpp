@@ -269,7 +269,7 @@ namespace sd::dgl::ops {
         return result;
     }
 
-    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata, const std::string& format, int quality) {
+    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata, const std::string& format, int quality, bool lossless) {
         const auto image = image_view(input);
         std::vector<uint8_t> bytes;
         auto append = [](void* context, void* data, int size) {
@@ -286,8 +286,14 @@ namespace sd::dgl::ops {
                     rgb[i] = image.data[i / 3];
             }
             uint8_t* raw       = nullptr;
-            const size_t count = image.channel == 4 ? WebPEncodeRGBA(image.data, image.width, image.height, image.width * 4, float(quality), &raw)
-                                                    : WebPEncodeRGB(rgb.empty() ? image.data : rgb.data(), image.width, image.height, image.width * 3, float(quality), &raw);
+            const uint8_t* src = rgb.empty() ? image.data : rgb.data();
+            size_t count       = 0;
+            if (lossless)
+                count = image.channel == 4 ? WebPEncodeLosslessRGBA(image.data, image.width, image.height, image.width * 4, &raw)
+                                           : WebPEncodeLosslessRGB(src, image.width, image.height, image.width * 3, &raw);
+            else
+                count = image.channel == 4 ? WebPEncodeRGBA(image.data, image.width, image.height, image.width * 4, float(quality), &raw)
+                                           : WebPEncodeRGB(src, image.width, image.height, image.width * 3, float(quality), &raw);
             std::unique_ptr<uint8_t, decltype(&WebPFree)> encoded(raw, WebPFree);
             if (!count)
                 throw std::runtime_error("cannot encode WebP image");

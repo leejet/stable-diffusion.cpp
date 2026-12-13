@@ -98,6 +98,7 @@ struct ImgGenJobRequest {
     SDGenerationParams gen_params;
     std::string output_format = "png";
     int output_compression    = 100;
+    bool output_lossless      = false;
     std::string preview_mode  = "none";
     int preview_interval      = 1;
     bool adetailer_enabled    = true;

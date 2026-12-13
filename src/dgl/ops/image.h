@@ -14,7 +14,7 @@ namespace sd::dgl::ops {
     std::shared_ptr<sd_tensor_t> decode_image(const std::vector<uint8_t>& bytes, int requested_channels = 0, bool strict_channels = false);
     std::vector<std::shared_ptr<sd_tensor_t>> read_image_directory(const std::filesystem::path& path, size_t max_images, int channels);
     void save_image(const sd_tensor_t& input, const std::string& path, const std::string& metadata = {}, int quality = 90);
-    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata = {}, const std::string& format = "png", int quality = 90);
+    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata = {}, const std::string& format = "png", int quality = 90, bool lossless = false);
     void embed_webp_metadata(std::vector<uint8_t>& bytes, const std::string& metadata);
     std::shared_ptr<sd_tensor_t> decode_video_jpeg(const std::vector<uint8_t>& bytes, int width, int height);
     std::vector<uint8_t> encode_video_jpeg(const sd::Image& image, int quality);
