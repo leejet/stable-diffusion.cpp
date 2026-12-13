@@ -115,6 +115,20 @@ Running the script with `sd-cli -M dgl` writes the final PNG. Add
 registering a DGL progress callback with preview mode `"tae"`.
 See [progress and previews](../dgl.md#progress-preview-and-cancellation).
 
+After editing the script, run it from the repository root:
+
+**Windows (PowerShell)**
+
+```powershell
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd\sd1-5-txt2img.dgl --preview on
+```
+
+**Linux/macOS**
+
+```sh
+./build/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --preview on
+```
+
 ### Legacy CLI
 
 CLI examples use the [shared path and shell conventions](README.md#example-conventions).

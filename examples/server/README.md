@@ -368,8 +368,8 @@ SD WebUI model directory. Run these examples from the build directory:
 ```
 
 With no `--model-dir`, the server uses `./models`. Explicit roots replace that
-default and are scanned in argument order. Duplicate canonical roots and file
-paths are scanned once. Every root can contain a `recipes/` directory.
+default and are scanned in argument order. Duplicate canonical roots are scanned
+once, and a file is listed once per category. Every root can contain a `recipes/` directory.
 Directory names are matched case-insensitively on all platforms:
 
 | Category | Directory names |
@@ -377,6 +377,7 @@ Directory names are matched case-insensitively on all platforms:
 | Checkpoints | `checkpoints`, `Stable-diffusion` |
 | VAE | `vae`, `VAE` |
 | LoRA | `loras`, `Lora` |
+| Text encoders | `text_encoders`, `clip` |
 | ControlNet | `controlnet`, `ControlNet` |
 
 Other categories keep their existing directory names. Classification uses only

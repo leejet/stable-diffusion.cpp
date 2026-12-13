@@ -41,7 +41,8 @@ character is closer to v2.
 - Domain Adapter LoRA (optional, v3 only, sharpens the base UNet's output
   toward the motion module's trained distribution)
     - ckpt: https://huggingface.co/guoyww/animatediff/resolve/main/v3_sd15_adapter.ckpt
-    - add it to the script's `lora_paths` list.
+    - add its path to the script's `lora_paths` list and a matching strength,
+      such as `1.0`, to `lora_strengths`.
 
 The motion module is `~836 MB` and loads alongside the SD 1.5 UNet via
 `animatediff::load` / `animatediff::apply`.
@@ -61,7 +62,8 @@ inside its `output/` directory. See the [Web UI guide](../../examples/server/REA
 | [Text to video](../../dgl-templates/animatediff/animatediff-realisticvision-v6-txt2video.dgl) | 16 frames, the motion module's native context, at 512 x 512. |
 | [Image to video](../../dgl-templates/animatediff/animatediff-realisticvision-v6-img2video.dgl) | Animate an existing image. |
 
-Add the v3 Domain Adapter LoRA to `lora_paths` to apply it to the UNet. The
+Add the v3 Domain Adapter LoRA to `lora_paths`, with a matching strength in
+`lora_strengths`, to apply it to the UNet. The
 text-to-video script keeps weights in CPU memory; pass `--max-vram` to limit
 VRAM further.
 

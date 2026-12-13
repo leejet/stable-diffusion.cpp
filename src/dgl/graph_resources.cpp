@@ -201,8 +201,14 @@ namespace sd::dgl {
                 for (const auto& arg : iteration.arguments)
                     if (arg.parameter != item_parameter)
                         locals.emplace(iteration.function->parameters[arg.parameter], this->expression(arg.expression, scope));
-                if (collection.literal && collection.items.empty())
-                    return iteration.initial ? locals.at(iteration.function->parameters[0]) : ResourceValue{};
+                if (collection.literal && collection.items.empty()) {
+                    if (iteration.initial)
+                        return locals.at(iteration.function->parameters[0]);
+                    ResourceValue empty;
+                    empty.literal     = Value::list({});
+                    empty.known_items = true;
+                    return empty;
+                }
                 ResourceValue item;
                 for (const auto& candidate : collection.items) {
                     merge_origins(item.origins, candidate);

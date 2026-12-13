@@ -658,6 +658,9 @@ namespace sd::dgl {
                     const bool known = first.length && first.items.size() == *first.length &&
                                        second.length && second.items.size() == *second.length;
                     if (known) {
+                        visits_ += first.items.size() + second.items.size();
+                        if (visits_ > 100000)
+                            throw std::runtime_error("expanded graph limit exceeded");
                         result.length = *first.length + *second.length;
                         result.items  = first.items;
                         result.items.insert(result.items.end(), second.items.begin(), second.items.end());

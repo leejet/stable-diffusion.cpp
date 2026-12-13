@@ -105,8 +105,8 @@ For example:
 .\bin\Release\sd-cli.exe `
   --diffusion-model ..\models\diffusion_models\flux1-kontext-dev-q8_0.gguf `
   --vae ..\models\vae\ae.sft `
-  --clip_l ..\models\text_encoders\clip_l.safetensors `
-  --t5xxl ..\models\text_encoders\t5xxl_fp16.safetensors `
+  --clip_l ..\models\clip\clip_l.safetensors `
+  --t5xxl ..\models\clip\t5xxl_fp16.safetensors `
   -r .\flux1-dev-q8_0.png `
   -p "change 'flux.cpp' to 'kontext.cpp'" `
   --cfg-scale 1.0 `
@@ -121,8 +121,8 @@ For example:
 ./bin/sd-cli \
   --diffusion-model ../models/diffusion_models/flux1-kontext-dev-q8_0.gguf \
   --vae ../models/vae/ae.sft \
-  --clip_l ../models/text_encoders/clip_l.safetensors \
-  --t5xxl ../models/text_encoders/t5xxl_fp16.safetensors \
+  --clip_l ../models/clip/clip_l.safetensors \
+  --t5xxl ../models/clip/t5xxl_fp16.safetensors \
   -r ./flux1-dev-q8_0.png \
   -p "change 'flux.cpp' to 'kontext.cpp'" \
   --cfg-scale 1.0 \

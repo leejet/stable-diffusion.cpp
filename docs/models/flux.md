@@ -108,8 +108,8 @@ For example:
 .\bin\Release\sd-cli.exe `
   --diffusion-model ..\models\diffusion_models\flux1-dev-q8_0.gguf `
   --vae ..\models\vae\ae.sft `
-  --clip_l ..\models\text_encoders\clip_l.safetensors `
-  --t5xxl ..\models\text_encoders\t5xxl_fp16.safetensors `
+  --clip_l ..\models\clip\clip_l.safetensors `
+  --t5xxl ..\models\clip\t5xxl_fp16.safetensors `
   -p "a lovely cat holding a sign says 'flux.cpp'" `
   --cfg-scale 1.0 `
   --sampling-method euler `
@@ -123,8 +123,8 @@ For example:
 ./bin/sd-cli \
   --diffusion-model ../models/diffusion_models/flux1-dev-q8_0.gguf \
   --vae ../models/vae/ae.sft \
-  --clip_l ../models/text_encoders/clip_l.safetensors \
-  --t5xxl ../models/text_encoders/t5xxl_fp16.safetensors \
+  --clip_l ../models/clip/clip_l.safetensors \
+  --t5xxl ../models/clip/t5xxl_fp16.safetensors \
   -p "a lovely cat holding a sign says 'flux.cpp'" \
   --cfg-scale 1.0 \
   --sampling-method euler \
@@ -147,8 +147,8 @@ Using formats of different precisions will yield results of varying quality.
 .\bin\Release\sd-cli.exe `
   --diffusion-model ..\models\diffusion_models\flux1-schnell-q8_0.gguf `
   --vae ..\models\vae\ae.sft `
-  --clip_l ..\models\text_encoders\clip_l.safetensors `
-  --t5xxl ..\models\text_encoders\t5xxl_fp16.safetensors `
+  --clip_l ..\models\clip\clip_l.safetensors `
+  --t5xxl ..\models\clip\t5xxl_fp16.safetensors `
   -p "a lovely cat holding a sign says 'flux.cpp'" `
   --cfg-scale 1.0 `
   --sampling-method euler `
@@ -163,8 +163,8 @@ Using formats of different precisions will yield results of varying quality.
 ./bin/sd-cli \
   --diffusion-model ../models/diffusion_models/flux1-schnell-q8_0.gguf \
   --vae ../models/vae/ae.sft \
-  --clip_l ../models/text_encoders/clip_l.safetensors \
-  --t5xxl ../models/text_encoders/t5xxl_fp16.safetensors \
+  --clip_l ../models/clip/clip_l.safetensors \
+  --t5xxl ../models/clip/t5xxl_fp16.safetensors \
   -p "a lovely cat holding a sign says 'flux.cpp'" \
   --cfg-scale 1.0 \
   --sampling-method euler \
@@ -191,8 +191,8 @@ Since many flux LoRA training libraries have used various LoRA naming formats, i
 .\bin\Release\sd-cli.exe `
   --diffusion-model ..\models\diffusion_models\flux1-dev-q8_0.gguf `
   --vae ..\models\vae\ae.sft `
-  --clip_l ..\models\text_encoders\clip_l.safetensors `
-  --t5xxl ..\models\text_encoders\t5xxl_fp16.safetensors `
+  --clip_l ..\models\clip\clip_l.safetensors `
+  --t5xxl ..\models\clip\t5xxl_fp16.safetensors `
   --lora-model-dir ..\models\loras `
   -p "a lovely cat holding a sign says 'flux.cpp'<lora:realism_lora_comfy_converted:1>" `
   --cfg-scale 1.0 `
@@ -207,8 +207,8 @@ Since many flux LoRA training libraries have used various LoRA naming formats, i
 ./bin/sd-cli \
   --diffusion-model ../models/diffusion_models/flux1-dev-q8_0.gguf \
   --vae ../models/vae/ae.sft \
-  --clip_l ../models/text_encoders/clip_l.safetensors \
-  --t5xxl ../models/text_encoders/t5xxl_fp16.safetensors \
+  --clip_l ../models/clip/clip_l.safetensors \
+  --t5xxl ../models/clip/t5xxl_fp16.safetensors \
   --lora-model-dir ../models/loras \
   -p "a lovely cat holding a sign says 'flux.cpp'<lora:realism_lora_comfy_converted:1>" \
   --cfg-scale 1.0 \

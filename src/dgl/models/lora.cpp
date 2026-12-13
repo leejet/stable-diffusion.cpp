@@ -88,9 +88,9 @@ namespace sd::dgl::models {
             return true;
         std::vector<ModelManager::LoraSpec> specs;
         std::set<std::string> optional_paths;
+        std::set<std::string> strict_paths;
         for (const auto& binding : config.bindings) {
-            if (!binding.require_match)
-                optional_paths.insert(binding.file->path);
+            (binding.require_match ? strict_paths : optional_paths).insert(binding.file->path);
             ModelManager::LoraSpec spec;
             spec.path       = binding.file->path;
             spec.multiplier = binding.weight;
@@ -132,7 +132,7 @@ namespace sd::dgl::models {
                 }
             }
             if (!matches) {
-                if (!optional_paths.count(spec.path))
+                if (!optional_paths.count(spec.path) || strict_paths.count(spec.path))
                     throw std::runtime_error("LoRA '" + spec.path + "' has no matching model weights");
                 LOG_INFO("LoRA '%s' has no weights for %s, skipping", spec.path.c_str(), sd_backend_module_name(module));
                 continue;

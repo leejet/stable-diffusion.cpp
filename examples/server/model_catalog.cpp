@@ -190,7 +190,7 @@ std::vector<fs::path> model_category_directories(const ModelRoot& root, const st
         auto name = entry.path().filename().u8string();
         std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
         if (name == category || (category == "checkpoints" && name == "stable-diffusion") ||
-            (category == "loras" && name == "lora")) {
+            (category == "loras" && name == "lora") || (category == "text_encoders" && name == "clip")) {
             directories.push_back(entry.path());
         }
     }
@@ -662,7 +662,7 @@ void refresh_model_catalog(ServerRuntime& runtime) {
                             continue;
                         }
                         if (!it->is_regular_file() || !supported_model_file(it->path(), category) ||
-                            !seen_files.insert(model_path_key(canonical)).second)
+                            !seen_files.insert(category + '\n' + model_path_key(canonical)).second)
                             continue;
                         const auto relative = it->path().lexically_relative(root).generic_u8string();
                         const auto id       = source.primary ? relative : source.id + "/" + relative;
