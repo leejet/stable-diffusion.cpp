@@ -1313,6 +1313,8 @@ HTTP-only output fields:
 | `output_compression` | `integer` |
 | `output_lossless` | `boolean` |
 
+`output_lossless: true` encodes `webp` losslessly, ignoring `output_compression`. It has no effect on `png`, which is always lossless, or `jpeg`, which is always lossy.
+
 ### Optional Field Handling
 
 Optional sampling fields may be omitted.
