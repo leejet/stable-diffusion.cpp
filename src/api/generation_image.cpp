@@ -185,6 +185,22 @@ namespace sd::api {
         // bound and encoded but silently ignored; refuse it up front.
         if (image.ref_images_count > 0)
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 draws from noise; reference images are not supported");
+        // The prompt reader takes plain caption tokens, so an inline prompt image has
+        // nothing to bind to. Escape rule matches prepare_prompt_images: a marker with
+        // an odd run of backslashes in front of it is literal text, not an image.
+        const auto inline_prompt_image = [](const std::string& prompt) {
+            for (size_t at = 0; (at = prompt.find("<image:", at)) != std::string::npos; at += 7) {
+                size_t slashes = 0;
+                while (at > slashes && prompt[at - slashes - 1] == '\\')
+                    ++slashes;
+                if (slashes % 2 == 0)
+                    return true;
+            }
+            return false;
+        };
+        if (inline_prompt_image(request.values.at("prompt").get<std::string>()) ||
+            inline_prompt_image(request.values.at("negative_prompt").get<std::string>()))
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 conditions on plain caption tokens; inline prompt images are not supported");
         if (image.hires.enabled && text(image.hires.upscaler) != "none")
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support hires fix; draw at 64 x 64 and scale separately");
         const auto background = text(image.rd_flow_background);
