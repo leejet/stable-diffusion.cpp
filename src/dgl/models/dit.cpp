@@ -420,10 +420,16 @@ namespace sd::dgl::models {
                 extra.text_mask = params.y;
             }
             // The pointer head scores slots over features and carries no text; every
-            // other call indexes the text mask rows, so a missing or empty mask is an
-            // argument error rather than a runner-side failure.
-            if (!extra.pointer_head && (extra.text_mask == nullptr || extra.text_mask->empty())) {
-                throw Error(SD_STATUS_INVALID_ARGUMENT, "RD Flow draws need a text mask; pass the prompt condition's c_vector rows");
+            // other call reads the prompt embeddings and indexes the text mask rows,
+            // so a missing or empty one is an argument error rather than a runner-side
+            // failure. The dedicated sampler validates its own inputs up front.
+            if (!extra.pointer_head) {
+                if (condition.c_crossattn.empty()) {
+                    throw Error(SD_STATUS_INVALID_ARGUMENT, "RD Flow draws need prompt embeddings in c_crossattn");
+                }
+                if (extra.text_mask == nullptr || extra.text_mask->empty()) {
+                    throw Error(SD_STATUS_INVALID_ARGUMENT, "RD Flow draws need a text mask; pass the prompt condition's c_vector rows");
+                }
             }
             params.extra = extra;
         } else if (sd_version_is_sensenova_u1(version())) {
