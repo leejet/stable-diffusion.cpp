@@ -10,25 +10,45 @@
 #include "dgl/ops/rd_flow_sampling.h"
 #include "model/diffusion/rd_flow_sampler.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 
 namespace sd::dgl {
+    // The grammar RDFlow::parse_hex accepts: optional surrounding whitespace, an
+    // optional leading '#', and 3, 6 or 8 hex digits.
+    static bool is_hex_colour(const std::string& token) {
+        std::string h = token;
+        while (!h.empty() && (h.front() == ' ' || h.front() == '\t'))
+            h.erase(h.begin());
+        while (!h.empty() && (h.back() == ' ' || h.back() == '\t' || h.back() == '\r' || h.back() == '\n'))
+            h.pop_back();
+        if (!h.empty() && h.front() == '#')
+            h.erase(h.begin());
+        if (h.size() != 3 && h.size() != 6 && h.size() != 8)
+            return false;
+        return std::all_of(h.begin(), h.end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        });
+    }
+
+    // A token that names a directory or a relative path is a file even when its name
+    // happens to be a hex colour ("./beef12").
+    static bool looks_like_path(const std::string& text) {
+        return text.find('/') != std::string::npos || text.find('\\') != std::string::npos ||
+               (text.size() >= 2 && text[0] == '.' && (text[1] == '.' || text[1] == '/' || text[1] == '\\'));
+    }
+
     // The "palette" argument is either a comma-separated list of "#rrggbb" colours
-    // or the path of a palette file (Lospec/paint.net/GIMP/JASC). A path is only
-    // assumed for a single token that is not a colour, so "#abc,#def" never reads a
-    // file.
+    // or the path of a palette file (Lospec/paint.net/GIMP/JASC). A path is assumed
+    // for an explicit path token, otherwise only for a single token that is not a
+    // colour, so "#abc,#def" never reads a file.
     static std::vector<std::string> palette_colours(const std::string& text) {
         if (text.empty()) {
             return {};
         }
-        const auto is_colour = [](std::string token) {
-            while (!token.empty() && (token.front() == ' ' || token.front() == '#'))
-                token.erase(token.begin());
-            return token.size() == 3 || token.size() == 6 || token.size() == 8;
-        };
-        if (text.find(',') == std::string::npos && !is_colour(text)) {
+        if (text.find(',') == std::string::npos && (looks_like_path(text) || !is_hex_colour(text))) {
             const auto path = std::filesystem::u8path(text);
             std::error_code error;
             if (std::filesystem::is_regular_file(path, error)) {
@@ -39,7 +59,12 @@ namespace sd::dgl {
                 }
                 std::stringstream contents;
                 contents << file.rdbuf();
-                return RDFlow::parse_palette_text(contents.str());
+                try {
+                    return RDFlow::parse_palette_text(contents.str());
+                } catch (const std::invalid_argument& parse_error) {
+                    throw Error(SD_STATUS_INVALID_ARGUMENT,
+                                "rd_flow::sample palette file '" + text + "': " + parse_error.what());
+                }
             }
             throw Error(SD_STATUS_INVALID_ARGUMENT,
                         "rd_flow::sample palette '" + text + "' is neither a colour list nor a palette file");
