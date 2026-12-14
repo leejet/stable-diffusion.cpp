@@ -606,14 +606,30 @@ namespace RDFlow {
         };
         std::vector<std::string> colours;
         // The reference turns "r g b" triplets into hex before calling parse_hex, so do
-        // the same and keep parse_hex the only colour parser.
-        auto to_hex = [](const std::string& r, const std::string& g, const std::string& b) {
+        // the same and keep parse_hex the only colour parser. Channels must be plain
+        // decimal values in 0..255; atoi plus a 0xff mask would silently turn a typo
+        // or an out-of-range value into a different colour.
+        auto channel = [](const std::string& v, int& out) {
+            if (v.empty() || v.size() > 3)
+                return false;
+            int value = 0;
+            for (char c : v) {
+                if (c < '0' || c > '9')
+                    return false;
+                value = value * 10 + (c - '0');
+            }
+            out = value;
+            return value <= 255;
+        };
+        auto to_hex = [](int r, int g, int b) {
             char hex[8];
-            std::snprintf(hex, sizeof(hex), "%02x%02x%02x",
-                          std::atoi(r.c_str()) & 0xff, std::atoi(g.c_str()) & 0xff, std::atoi(b.c_str()) & 0xff);
+            std::snprintf(hex, sizeof(hex), "%02x%02x%02x", r, g, b);
             return std::string(hex);
         };
-        auto triplets = [&](const std::vector<std::string>& rows, size_t from, bool digits_only) {
+        // metadata_tolerant skips rows whose first three tokens cannot be a colour
+        // triplet at all (a GIMP "Name:"/"Columns:" line); a row that does carry three
+        // numbers must have them in range, and a strict-format row must be one.
+        auto triplets = [&](const std::vector<std::string>& rows, size_t from, bool metadata_tolerant) {
             for (size_t i = from; i < rows.size(); ++i) {
                 std::stringstream fields(rows[i]);
                 std::string values[3];
@@ -622,16 +638,18 @@ namespace RDFlow {
                     ++count;
                 if (count < 3)
                     continue;
-                if (digits_only) {
-                    for (const std::string& v : values) {
-                        if (v.empty() || std::any_of(v.begin(), v.end(), [](char c) { return c < '0' || c > '9'; })) {
-                            count = 0;
-                            break;
-                        }
-                    }
+                const bool numeric = std::all_of(std::begin(values), std::end(values), [](const std::string& v) {
+                    return !v.empty() && std::all_of(v.begin(), v.end(), [](char c) { return c >= '0' && c <= '9'; });
+                });
+                if (!numeric) {
+                    if (metadata_tolerant)
+                        continue;
+                    throw std::invalid_argument("invalid colour row: '" + trim(rows[i]) + "'");
                 }
-                if (count == 3)
-                    colours.push_back(to_hex(values[0], values[1], values[2]));
+                int rgb[3];
+                if (!channel(values[0], rgb[0]) || !channel(values[1], rgb[1]) || !channel(values[2], rgb[2]))
+                    throw std::invalid_argument("colour channel out of range in row: '" + trim(rows[i]) + "'");
+                colours.push_back(to_hex(rgb[0], rgb[1], rgb[2]));
             }
         };
         if (!lines.empty() && trim(lines[0]) == "JASC-PAL") {
