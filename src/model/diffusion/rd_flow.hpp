@@ -806,9 +806,13 @@ namespace RDFlow {
                 tok     = ggml_concat(g, tok, ggml_add(g, pt, modality(ctx, 3)), 1);
             }
             tok = ggml_concat(g, tok, ggml_add(g, mc, modality(ctx, 2)), 1);
+            // core_ada is shared by every core block and c does not change inside the
+            // loop, so project the conditioning once; each block still adds its own
+            // modulation table on top of the shared result.
+            auto core_mod = ggml_reshape_3d(g, lin("core_ada")->forward(ctx, ggml_silu(g, c)), cfg.dc, 6, B);
             for (int i = 0; i < cfg.depth_core; ++i) {
                 auto blk = std::dynamic_pointer_cast<RDBlock>(blocks["core." + std::to_string(i)]);
-                tok      = blk->forward(ctx, tok, ggml_reshape_3d(g, lin("core_ada")->forward(ctx, ggml_silu(g, c)), cfg.dc, 6, B), [&](ggml_tensor* h) { return attn_joint(ctx, blk.get(), h, in.core_cos, in.core_sin, in.core_key_mask); }, 0);
+                tok      = blk->forward(ctx, tok, core_mod, [&](ggml_tensor* h) { return attn_joint(ctx, blk.get(), h, in.core_cos, in.core_sin, in.core_key_mask); }, 0);
             }
             const int64_t S = cfg.n_registers + 1 + in.n_text + in.n_pal;
             GGML_ASSERT(tok->ne[1] == S + nc * nc);
