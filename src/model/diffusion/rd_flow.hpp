@@ -1143,6 +1143,9 @@ namespace RDFlow {
             GGML_ASSERT(request.text_mask != nullptr);
             const int64_t batch = batch_of(*request.x);
             GGML_ASSERT((int64_t)request.t.size() == batch);
+            if (batch != 1) {
+                throw std::runtime_error("rd-flow-64 predict_one draws one image per call; batch must be 1");
+            }
 
             auto temb = make_timestep_embedding(request.t, 256);
             auto text = repeat_text(*request.text, batch);
