@@ -413,6 +413,12 @@ namespace sd::dgl::models {
             if (extra.text_mask == nullptr) {
                 extra.text_mask = params.y;
             }
+            // The pointer head scores slots over features and carries no text; every
+            // other call indexes the text mask rows, so a missing or empty mask is an
+            // argument error rather than a runner-side failure.
+            if (!extra.pointer_head && (extra.text_mask == nullptr || extra.text_mask->empty())) {
+                throw Error(SD_STATUS_INVALID_ARGUMENT, "RD Flow draws need a text mask; pass the prompt condition's c_vector rows");
+            }
             params.extra = extra;
         } else if (sd_version_is_sensenova_u1(version())) {
             params.extra = SenseNovaU1DiffusionExtra{present(condition.c_input_ids)};
