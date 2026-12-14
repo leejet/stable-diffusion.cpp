@@ -163,7 +163,7 @@ static json make_img_gen_features_json() {
         {"cancel_queued", true},
         {"cancel_generating", true},
         {"preview", true},
-        {"output_lossless", true},
+        {"lossless_webp", true},
     };
 }
 
@@ -408,7 +408,6 @@ static bool parse_img_gen_request(const json& body,
     if (!assign_output_options(request, output_format, output_compression, true, error_message)) {
         return false;
     }
-    request.output_lossless  = body.value("output_lossless", false);
     request.preview_mode     = body.value("preview", std::string("none"));
     request.preview_interval = body.value("preview_interval", 1);
     // Intentionally disable prompt-embedded LoRA tag parsing for server APIs.

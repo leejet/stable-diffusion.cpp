@@ -269,7 +269,7 @@ namespace sd::dgl::ops {
         return result;
     }
 
-    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata, const std::string& format, int quality, bool lossless) {
+    std::vector<uint8_t> encode_image(const sd_tensor_t& input, const std::string& metadata, const std::string& format, int quality) {
         const auto image = image_view(input);
         std::vector<uint8_t> bytes;
         auto append = [](void* context, void* data, int size) {
@@ -285,10 +285,10 @@ namespace sd::dgl::ops {
                 for (size_t i = 0; i < rgb.size(); ++i)
                     rgb[i] = image.data[i / 3];
             }
-            uint8_t* raw       = nullptr;
             const uint8_t* src = rgb.empty() ? image.data : rgb.data();
+            uint8_t* raw       = nullptr;
             size_t count       = 0;
-            if (lossless)
+            if (quality >= 100)
                 count = image.channel == 4 ? WebPEncodeLosslessRGBA(image.data, image.width, image.height, image.width * 4, &raw)
                                            : WebPEncodeLosslessRGB(src, image.width, image.height, image.width * 3, &raw);
             else

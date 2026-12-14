@@ -458,7 +458,7 @@ Currently supported top-level request fields:
 | `n` | `integer` | Number of images |
 | `size` | `string` | Format `WIDTHxHEIGHT` |
 | `output_format` | `string` | `png`, `jpeg`, or `webp` |
-| `output_compression` | `integer` | Range is clamped to `0..100` |
+| `output_compression` | `integer` | Range is clamped to `0..100`; `webp` at 100 is lossless |
 
 Native extension fields:
 
@@ -1023,7 +1023,9 @@ Fields returned in `features_by_mode.img_gen`:
 - `cancel_queued`
 - `cancel_generating`
 - `preview`
-- `output_lossless`
+- `lossless_webp`
+
+`lossless_webp: true` means `webp` output at `output_compression` 100 is encoded losslessly.
 
 Fields returned in `features_by_mode.vid_gen`:
 
@@ -1171,8 +1173,7 @@ Example:
   "preview_interval": 1,
 
   "output_format": "png",
-  "output_compression": 100,
-  "output_lossless": false
+  "output_compression": 100
 }
 ```
 
@@ -1311,9 +1312,8 @@ HTTP-only output fields:
 | --- | --- |
 | `output_format` | `string` |
 | `output_compression` | `integer` |
-| `output_lossless` | `boolean` |
 
-`output_lossless: true` encodes `webp` losslessly, ignoring `output_compression`. It has no effect on `png`, which is always lossless, or `jpeg`, which is always lossy.
+`webp` at `output_compression` 100, the default, is encoded losslessly; lower values give lossy WebP. `png` is always lossless and `jpeg` always lossy.
 
 ### Optional Field Handling
 

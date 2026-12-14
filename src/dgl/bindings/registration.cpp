@@ -285,7 +285,7 @@ namespace sd::dgl {
             {Kind::String}, execute_save_image);
         registry["image::encode"] = make_operation(
             {required("image", Kind::Tensor), choice("format", {"png", "jpeg", "webp"}, "png"), integer("quality", 1, 100, 90),
-             optional("metadata", Kind::String), optional("lossless", Kind::Boolean, false)},
+             optional("metadata", Kind::String)},
             media_signature(), execute_encode_image);
         registry["image::canny"] = make_operation(
             {

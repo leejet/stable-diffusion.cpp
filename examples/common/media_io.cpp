@@ -84,7 +84,7 @@ EncodedImageFormat encoded_image_format_from_path(const std::string& path) {
     return EncodedImageFormat::UNKNOWN;
 }
 
-std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format, const uint8_t* image, int width, int height, int channels, const std::string& parameters, int quality, bool lossless) {
+std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format, const uint8_t* image, int width, int height, int channels, const std::string& parameters, int quality) {
     const char* name = format == EncodedImageFormat::JPEG ? "jpeg" : format == EncodedImageFormat::PNG ? "png"
                                                                  : format == EncodedImageFormat::WEBP  ? "webp"
                                                                                                        : nullptr;
@@ -96,7 +96,7 @@ std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format, const uin
     const auto input  = tensor_input("pixels", tensor.get());
     const auto source = "fn main(pixels) { return image::encode(pixels, format=" + nlohmann::json(name).dump() +
                         ", metadata=" + nlohmann::json(parameters).dump() +
-                        ", quality=" + std::to_string(std::clamp(quality, 1, 100)) + (lossless ? ", lossless=true" : "") + ") }";
+                        ", quality=" + std::to_string(std::clamp(quality, 1, 100)) + ") }";
     return encoded_result(run_media(source, &input, 1));
 }
 

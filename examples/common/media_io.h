@@ -32,8 +32,7 @@ std::vector<uint8_t> encode_image_to_vector(EncodedImageFormat format,
                                             int height,
                                             int channels,
                                             const std::string& parameters = "",
-                                            int quality                   = 90,
-                                            bool lossless                 = false);
+                                            int quality                   = 90);
 
 bool write_image_to_file(const std::string& path,
                          const uint8_t* image,
