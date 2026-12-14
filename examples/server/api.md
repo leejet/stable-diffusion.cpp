@@ -969,7 +969,6 @@ Shared default fields used by both `img_gen` and `vid_gen`:
 | `scm_policy_dynamic` | `boolean` |
 | `output_format` | `string` |
 | `output_compression` | `integer` |
-| `output_lossless` | `boolean` |
 
 `vae_tiling_params.tile_size_w` and `tile_size_h` are in **image pixels**, with `0` selecting the 256-pixel default. Both encode and decode use these sizes without an encoding multiplier. Positive `rel_size_w`/`rel_size_h` values override the corresponding absolute size: values up to 1 are dimension fractions, and values greater than 1 are target tile counts. Set `enabled` to use spatial tiling. Sizes are aligned down to the VAE scale factor and capped at the input dimensions; explicit sizes below the minimum supported tile size are rejected. These fields previously used latent units; see [VAE tiling](../../docs/guides/performance.md#use-vae-tiling-to-reduce-encode-and-decode-memory-usage) for migration and OOM retry behavior.
 
@@ -1172,7 +1171,8 @@ Example:
   "preview_interval": 1,
 
   "output_format": "png",
-  "output_compression": 100
+  "output_compression": 100,
+  "output_lossless": false
 }
 ```
 
@@ -1311,6 +1311,7 @@ HTTP-only output fields:
 | --- | --- |
 | `output_format` | `string` |
 | `output_compression` | `integer` |
+| `output_lossless` | `boolean` |
 
 ### Optional Field Handling
 
