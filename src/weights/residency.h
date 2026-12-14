@@ -8,6 +8,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -273,8 +274,9 @@ namespace sd::weights {
         size_t host_weight_bytes() const;
         // Executes the first RAM reclaim action the planner allows.
         bool evict_host_weight_block(const std::unordered_set<TensorState*>& protected_states, const PriorityLimit* limit);
-        // reload: weights whose device reload size the plan needs, i.e. the request's weights.
-        Snapshot residency_snapshot(const Request& plan, ggml_backend_t backend) const;
+        using HostPins = std::unordered_map<uintptr_t, HostPin*>;
+        // With pins, the planner ranks only these registrations and leaves the RAM copies in place.
+        Snapshot residency_snapshot(const Request& plan, ggml_backend_t backend, const HostPins* pins = nullptr) const;
         bool fits_host_capacity(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available) const;
         bool fits_host_capacity_after_prefetch_reclaim(size_t pending, bool weight_allocation, size_t pending_device_commit, size_t& available);
         bool ensure_host_capacity(size_t pending, const std::vector<TensorState*>& required_states, bool weight_allocation = true, size_t pending_device_commit = 0, HostCapacityPolicy policy = HostCapacityPolicy::Advisory, const PriorityLimit* limit = nullptr);
