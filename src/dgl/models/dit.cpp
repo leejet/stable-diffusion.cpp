@@ -313,6 +313,12 @@ namespace sd::dgl::models {
                          (!unet_batch && shape.back() != 1) || shape[0] % down_factor || shape[1] % down_factor)) {
             throw std::runtime_error("latent shape does not match the diffusion model");
         }
+        // RD Flow skips the latent contract above, so check its pixel contract here:
+        // a draw takes a [64, 64, 4, batch] sprite, the pointer head takes features.
+        if (rd_flow && (options.rd_flow == nullptr || !options.rd_flow->pointer_head) &&
+            (shape.size() != 4 || shape[0] != 64 || shape[1] != 64 || shape[2] != 4)) {
+            throw Error(SD_STATUS_INVALID_ARGUMENT, "RD Flow draws 64 x 64 sprites; the input must be shaped [64, 64, 4, batch]");
+        }
         if (!condition.c_concat.empty()) {
             auto concat_shape = condition.c_concat.shape();
             if (concat_shape.size() == shape.size()) {
