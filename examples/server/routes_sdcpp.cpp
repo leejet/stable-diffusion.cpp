@@ -149,7 +149,7 @@ static json make_vid_gen_defaults_json(const SDGenerationParams& defaults, const
     return result;
 }
 
-static json make_img_gen_features_json() {
+static json make_img_gen_features_json(bool webp_output) {
     return {
         {"init_image", true},
         {"mask_image", true},
@@ -163,7 +163,7 @@ static json make_img_gen_features_json() {
         {"cancel_queued", true},
         {"cancel_generating", true},
         {"preview", true},
-        {"lossless_webp", true},
+        {"lossless_webp", webp_output},
     };
 }
 
@@ -317,7 +317,8 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     json features_by_mode       = json::object();
     if (supports_img) {
         defaults_by_mode["img_gen"] = make_img_gen_defaults_json(defaults, default_img_output_format);
-        features_by_mode["img_gen"] = recipe_features(make_img_gen_features_json(), false);
+        const bool webp_output      = std::find(image_output_formats.begin(), image_output_formats.end(), "webp") != image_output_formats.end();
+        features_by_mode["img_gen"] = recipe_features(make_img_gen_features_json(webp_output), false);
     }
     if (supports_vid) {
         const bool high_noise       = generation_features.at("high_noise").get<bool>();

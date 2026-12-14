@@ -1025,8 +1025,6 @@ Fields returned in `features_by_mode.img_gen`:
 - `preview`
 - `lossless_webp`
 
-`lossless_webp: true` means `webp` output at `output_compression` 100 is encoded losslessly.
-
 Fields returned in `features_by_mode.vid_gen`:
 
 - `init_image`
