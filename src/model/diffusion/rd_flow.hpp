@@ -22,6 +22,7 @@
 #include "core/ggml_runner.h"
 #include "core/pe_cache.h"
 #include "core/util.h"
+#include "dgl/diagnostic.h"
 #include "model/common/ggml_block.hpp"
 #include "model/diffusion/model.hpp"
 #include "model_loader.h"
@@ -1235,12 +1236,17 @@ namespace RDFlow {
                 return gf;
             };
             auto read_outputs = [&]() {
-                prediction.x_hat = sd::make_sd_tensor_from_ggml<float>(graph_x_hat);
+                // make_sd_tensor_from_ggml drops trailing singleton axes, so the batch
+                // axis of a single-image prediction has to be restored explicitly.
+                prediction.x_hat = restore_trailing_singleton_dims(sd::make_sd_tensor_from_ggml<float>(graph_x_hat), 4);
                 if (graph_feats != nullptr)
                     prediction.feats = sd::make_sd_tensor_from_ggml<float>(graph_feats);
                 return !prediction.x_hat.empty() && (graph_feats == nullptr || !prediction.feats.empty());
             };
             if (!GGMLRunner::compute(get_graph, n_threads, true, true, read_outputs).has_value()) {
+                if (!device_memory_error().empty()) {
+                    throw sd::dgl::Error(SD_STATUS_OUT_OF_MEMORY, device_memory_error());
+                }
                 throw std::runtime_error("rd-flow-64 forward pass failed");
             }
             return prediction;
@@ -1277,6 +1283,9 @@ namespace RDFlow {
                 return !logits.empty();
             };
             if (!GGMLRunner::compute(get_graph, n_threads, true, true, read_outputs).has_value()) {
+                if (!device_memory_error().empty()) {
+                    throw sd::dgl::Error(SD_STATUS_OUT_OF_MEMORY, device_memory_error());
+                }
                 throw std::runtime_error("rd-flow-64 pointer head failed");
             }
             return logits;
