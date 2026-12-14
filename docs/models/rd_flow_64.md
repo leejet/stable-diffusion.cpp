@@ -123,7 +123,7 @@ command.
   --model ..\models\rd-flow-64\rd-flow-64.safetensors `
   --llm ..\models\rd-flow-64\text_encoder_model.safetensors `
   --tokenizer ..\models\rd-flow-64\text_encoder\tokenizer.json `
-  --prompt "A small glass flask of red health potion stands upright, centred in the frame. The flask has a rounded, bulbous body that tapers upward into a narrow neck, topped with a short cork stopper in warm tan-brown. [...] The background is transparent. A dark outline surrounds the flask, with soft shading and a light source from the upper left, giving a saturated palette of red, pale blue-white, tan and dark brown." `
+  --prompt "A small glass flask of red health potion stands upright, centred in the frame. The flask has a rounded, bulbous body that tapers upward into a narrow neck, topped with a short cork stopper in warm tan-brown. The glass is rendered in pale translucent blue-white, with a bright white highlight running down the left side of the bulb. Inside, the red liquid fills the lower two-thirds of the flask, its surface forming a flat horizontal line just below the neck. The liquid is a deep crimson at the bottom, shifting to a lighter red near the top, with a few darker red swirls and a single small bubble rising near the centre. The cork is slightly wider than the neck and sits flush on top, its surface marked with faint darker brown lines. The flask rests on a flat base with no feet or stand. It faces forward, standing still and upright, its widest point at the middle of the body. The flask is centred and fills roughly the middle third of the frame, surrounded by empty space. The whole flask is visible with a clear margin on every side and nothing cut off. The background is transparent. A dark outline surrounds the flask, with soft shading and a light source from the upper left, giving a saturated palette of red, pale blue-white, tan and dark brown." `
   --seed 5 --steps 16 --cfg-scale 4 --rng cpu -o flask.png
 ```
 
@@ -134,14 +134,14 @@ command.
   --model ../models/rd-flow-64/rd-flow-64.safetensors \
   --llm ../models/rd-flow-64/text_encoder_model.safetensors \
   --tokenizer ../models/rd-flow-64/text_encoder/tokenizer.json \
-  --prompt "A small glass flask of red health potion stands upright, centred in the frame. The flask has a rounded, bulbous body that tapers upward into a narrow neck, topped with a short cork stopper in warm tan-brown. [...] The background is transparent. A dark outline surrounds the flask, with soft shading and a light source from the upper left, giving a saturated palette of red, pale blue-white, tan and dark brown." \
+  --prompt "A small glass flask of red health potion stands upright, centred in the frame. The flask has a rounded, bulbous body that tapers upward into a narrow neck, topped with a short cork stopper in warm tan-brown. The glass is rendered in pale translucent blue-white, with a bright white highlight running down the left side of the bulb. Inside, the red liquid fills the lower two-thirds of the flask, its surface forming a flat horizontal line just below the neck. The liquid is a deep crimson at the bottom, shifting to a lighter red near the top, with a few darker red swirls and a single small bubble rising near the centre. The cork is slightly wider than the neck and sits flush on top, its surface marked with faint darker brown lines. The flask rests on a flat base with no feet or stand. It faces forward, standing still and upright, its widest point at the middle of the body. The flask is centred and fills roughly the middle third of the frame, surrounded by empty space. The whole flask is visible with a clear margin on every side and nothing cut off. The background is transparent. A dark outline surrounds the flask, with soft shading and a light source from the upper left, giving a saturated palette of red, pale blue-white, tan and dark brown." \
   --seed 5 --steps 16 --cfg-scale 4 --rng cpu -o flask.png
 ```
 
 <img width="256" alt="RD Flow 64 sprite: a red health potion flask with a cork stopper" src="../../assets/rd_flow_64/sprite.png" />
 
 The caption is the worked example from the reference's `PROMPTING.md` (about 190
-words, elided above): what the object is, its parts, the liquid level and
+words): what the object is, its parts, the liquid level and
 highlight, how much of the frame it fills, "The background is transparent", and
 the palette intent last. Each of those reads through. Long captions with explicit
 counts ("three gulls, one tall pine") are followed literally.
