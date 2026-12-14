@@ -51,6 +51,8 @@ namespace sd::dgl::ops {
         const int64_t height = colour_first ? shape[2] : shape[1];
         if (width != height)
             throw std::runtime_error("rd_flow::sample draws square sprites; width and height must match");
+        if (width != 64)
+            throw std::runtime_error("rd_flow::sample draws 64 x 64 sprites only");
         const int64_t n     = width;
         const int64_t batch = colour_first ? 1 : shape[3];
         if (batch != 1)
