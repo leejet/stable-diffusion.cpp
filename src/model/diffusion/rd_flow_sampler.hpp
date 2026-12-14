@@ -569,8 +569,12 @@ namespace RDFlow {
             seen.insert(RDFlowRGB{hex(h, 0), hex(h, 2), hex(h, 4)});
         }
         std::vector<RDFlowRGB> out(seen.begin(), seen.end());
-        if (out.size() > (size_t)RD_FLOW_SLOTS)
+        if (out.size() > (size_t)RD_FLOW_SLOTS) {
+            if (strict) {
+                throw std::invalid_argument("palette has more than 256 distinct colours");
+            }
             out.resize((size_t)RD_FLOW_SLOTS);
+        }
         std::vector<size_t> order = ramp_order(out);
         std::vector<RDFlowRGB> sorted;
         for (size_t i = 0; i < order.size(); ++i)
