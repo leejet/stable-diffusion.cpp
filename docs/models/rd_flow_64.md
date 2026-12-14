@@ -246,9 +246,26 @@ A twelve-word caption is far below the 120-200 words the model likes, but
 explicit counts still read: a lighthouse, a cliff, a gradient sky, one pine and
 three gulls.
 
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-cli.exe `
+  --model ..\models\rd-flow-64\rd-flow-64.safetensors `
+  --llm ..\models\rd-flow-64\text_encoder_model.safetensors `
+  --tokenizer ..\models\rd-flow-64\text_encoder\tokenizer.json `
+  --prompt "a lighthouse on a cliff at dusk; three gulls, one tall pine, gradient sky" `
+  --seed 7 --steps 16 --cfg-scale 4 --rng cpu -o lighthouse.png
+```
+
+**Linux/macOS**
+
 ```sh
+./bin/sd-cli \
+  --model ../models/rd-flow-64/rd-flow-64.safetensors \
+  --llm ../models/rd-flow-64/text_encoder_model.safetensors \
+  --tokenizer ../models/rd-flow-64/text_encoder/tokenizer.json \
   --prompt "a lighthouse on a cliff at dusk; three gulls, one tall pine, gradient sky" \
-  --seed 7 --steps 16 --rng cpu
+  --seed 7 --steps 16 --cfg-scale 4 --rng cpu -o lighthouse.png
 ```
 
 <img width="256" alt="RD Flow 64 output from a short caption with explicit counts" src="../../assets/rd_flow_64/lighthouse.png" />
