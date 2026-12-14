@@ -547,10 +547,16 @@ namespace RDFlow {
                     e += ch, e += ch;
                 h = e;
             } else if (h.size() == 8) {
-                bool ff = raw.size() >= 2 && (raw[0] == 'F' || raw[0] == 'f') && (raw[1] == 'F' || raw[1] == 'f');
+                // Alpha-first "FFrrggbb": the leading pair is dropped, so FF112233
+                // and #FF112233 name the same colour. Check the normalized token,
+                // which may still carry a prefix the raw one has.
+                bool ff = (h[0] == 'F' || h[0] == 'f') && (h[1] == 'F' || h[1] == 'f');
                 h       = ff ? h.substr(2) : h.substr(0, 6);
             }
-            if (h.size() != 6) {
+            const bool hex_digits = std::all_of(h.begin(), h.end(), [](char c) {
+                return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            });
+            if (h.size() != 6 || !hex_digits) {
                 if (strict) {
                     throw std::invalid_argument("not a colour: '" + raw + "'");
                 }
