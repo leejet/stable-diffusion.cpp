@@ -81,8 +81,9 @@ built-ins](../dgl-builtins.md)). It owns its shifted schedule, applies guidance
 by dropping the prompt rows (the model has no negative prompt), extracts the
 palette partway through the run, then commits pointer-head palette tokens per
 pixel. It returns a dict: `image` (RGBA float pixels in 0..1), `palette` (the
-colours it drew with, three values per slot) and `tokens` (the palette slot each
-pixel uses, 0 for transparent). The [worked program](../dgl/rd_flow_64/rd-flow-64-txt2img.dgl)
+colours it drew with, three values per slot) and `tokens` (0 for a transparent
+pixel; otherwise a positive token `t` naming palette entry `t - 1`, so tokens are
+not direct palette indices). The [worked program](../dgl/rd_flow_64/rd-flow-64-txt2img.dgl)
 saves all three. Beyond `steps` and `guidance` it
 takes the reference defaults: `interval_lo` / `interval_hi` (guidance window),
 `shift`, `palette_at`, `pointer_from`, `commit_from`, `commit_thresh`,
