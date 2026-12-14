@@ -181,6 +181,10 @@ namespace sd::api {
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support mask_image");
         if (image.control_image.data)
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support control_image");
+        // rd_flow::sample only conditions on the prompt, so a reference image would be
+        // bound and encoded but silently ignored; refuse it up front.
+        if (image.ref_images_count > 0)
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 draws from noise; reference images are not supported");
         if (image.hires.enabled && text(image.hires.upscaler) != "none")
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support hires fix; draw at 64 x 64 and scale separately");
         const auto background = text(image.rd_flow_background);
