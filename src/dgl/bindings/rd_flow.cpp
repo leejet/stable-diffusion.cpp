@@ -99,8 +99,13 @@ namespace sd::dgl {
         params.source        = (int)get_int(args, "source");
         // Optional locked palette: every pixel is drawn from these colours instead
         // of a palette the model extracts. A bad colour is an error rather than a
-        // silently smaller palette.
-        const auto colours = palette_colours(get_string(args, "palette"));
+        // silently smaller palette, and a non-empty option must yield at least one
+        // colour rather than quietly falling back to an extracted palette.
+        const auto palette_text = get_string(args, "palette");
+        const auto colours      = palette_colours(palette_text);
+        if (!palette_text.empty() && colours.empty()) {
+            throw Error(SD_STATUS_INVALID_ARGUMENT, "rd_flow::sample palette option names no colours");
+        }
         if (!colours.empty()) {
             try {
                 RDFlow::parse_hex(colours, true);
