@@ -631,7 +631,7 @@ bool SafetensorsStreamingWriter::write_metadata(const std::string& file_path,
 
     nlohmann::ordered_json header = nlohmann::ordered_json::object();
     for (size_t i = 0; i < tensors.size(); i++) {
-        const TensorWritePlan& plan = tensors[i];
+        const TensorWritePlan& plan             = tensors[i];
         nlohmann::ordered_json json_tensor_info = nlohmann::ordered_json::object();
         json_tensor_info["dtype"]               = dtypes[i];
 
