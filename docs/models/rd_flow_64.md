@@ -91,16 +91,15 @@ takes the reference defaults: `interval_lo` / `interval_hi` (guidance window),
 `palette` locks every pixel to a comma-separated list of `#rrggbb` colours
 instead of letting the model choose one.
 
-Write the noise as `[4, width, height, 1]`, not as a pixel tensor:
+Write the noise as `[4, width, height, 1]`:
 
 ```dgl
 noise = tensor::randn_like(tensor::zeros([4, width, height, 1]), rng = sampler_rng)
 ```
 
-ggml fills the fastest axis first, so that order gives a fixed seed the same
-noise the reference's `randn((64, 64, 4))` does. A `[width, height, 4, 1]` pixel
-tensor holds the same draws with the channels apart, and `rd_flow::sample`
-accepts either; only which pixel gets which draw changes.
+Why that shape, and how a fixed seed maps to the reference's noise, is covered in
+the port notes ([noise layout and seeded
+parity](../development/rd-flow-64-port.md#noise-layout-and-seeded-parity)).
 
 ### Legacy CLI
 
