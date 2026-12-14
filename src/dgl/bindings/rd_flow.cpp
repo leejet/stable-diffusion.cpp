@@ -82,6 +82,12 @@ namespace sd::dgl {
 
     Value sample_rd_flow_tensor(Values& args, RunState& state) {
         const auto predictor = object<ops::Predictor>(args, "predict");
+        // The sampler owns guidance and drives the model itself, so a composite
+        // predictor (cfg/apg/slg/switch) would be silently reduced to its primary
+        // branch instead of having its switching behaviour evaluated.
+        if (!std::holds_alternative<ops::ModelPredictor>(predictor->node))
+            throw Error(SD_STATUS_UNSUPPORTED,
+                        "rd_flow::sample takes a plain predictor(...); composite predictors are not supported");
 
         ops::RDFlowSampleArgs params;
         params.steps         = (int)get_int(args, "steps");
