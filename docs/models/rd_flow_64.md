@@ -312,17 +312,14 @@ values; set them in a [DGL](#dgl) program if you need them.
   fewer and by less).
 - The prompt reader takes the caption as raw tokens, capped at 512 of them: a
   longer caption is cut from the end, with no chat template and no re-ordering.
-- One seed reproduces exactly, on CPU and on Vulkan alike: repeated runs at one
-  seed give pixel-identical sprites. What can differ between two otherwise
-  identical runs is which kernels were chosen, not what they compute. On CPU the
-  attention and convolution paths follow fixed rules, so CPU reproduces by
-  construction. On Vulkan, `--flash-attn auto` and `--conv-direct auto` time
-  both paths and take the faster one by a 5% margin, and fall back to off when
-  the probe cannot run at all (under 128 MiB free VRAM at model load). A run
-  that lands on the other path draws a different picture rather than a slightly
-  altered one: on a GPU, `--flash-attn on` against `off` moves every
-  pixel at 16 steps, and a few hundred to a few thousand at 1 to 8 steps. Pin
-  `--flash-attn` and `--conv-direct` when a run has to match a saved sample.
+- One seed reproduces exactly when the run keeps the same kernel choices: on CPU
+  the attention and convolution paths follow fixed rules, so CPU reproduces by
+  construction. On Vulkan a repeated run is pixel-identical only while it lands
+  on the same kernels; a run that lands on a different one draws a different
+  picture rather than a slightly altered one. Pin `--flash-attn` and
+  `--conv-direct` when a run has to match a saved sample; how the automatic
+  kernel choice works is covered in the port notes ([kernel selection and
+  reproducibility](../development/rd-flow-64-port.md#kernel-selection-and-reproducibility)).
   The samples above are all CPU runs, so the commands reproduce them.
 - `--prompt-file` passes the file through as written, trailing newline included,
   and that one extra token changes the drawing (199 of 4096 pixels on the flask
