@@ -98,8 +98,7 @@ noise = tensor::randn_like(tensor::zeros([4, width, height, 1]), rng = sampler_r
 ```
 
 Why that shape, and how a fixed seed maps to the reference's noise, is covered in
-the port notes ([noise layout and seeded
-parity](../development/rd-flow-64-port.md#noise-layout-and-seeded-parity)).
+the [RD Flow 64 internals notes](../development/rd_flow_64_internals.md#noise-layout-and-seeded-parity).
 
 ### Legacy CLI
 
@@ -318,8 +317,8 @@ values; set them in a [DGL](#dgl) program if you need them.
   on the same kernels; a run that lands on a different one draws a different
   picture rather than a slightly altered one. Pin `--flash-attn` and
   `--conv-direct` when a run has to match a saved sample; how the automatic
-  kernel choice works is covered in the port notes ([kernel selection and
-  reproducibility](../development/rd-flow-64-port.md#kernel-selection-and-reproducibility)).
+  kernel choice works is covered in the [RD Flow 64 internals
+  notes](../development/rd_flow_64_internals.md#kernel-selection-and-reproducibility).
   The samples above are all CPU runs, so the commands reproduce them.
 - `--prompt-file` passes the file through as written, trailing newline included,
   and that one extra token changes the drawing (199 of 4096 pixels on the flask
