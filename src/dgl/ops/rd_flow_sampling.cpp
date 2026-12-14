@@ -24,7 +24,12 @@ namespace sd::dgl::ops {
                                       RunEvents& events) {
         const auto& leaf = primary_predictor(predictor);
         auto& dit        = leaf.dit();
-        auto* runner     = dynamic_cast<RDFlow::RDFlowRunner*>(dit.diffusion_model.get());
+        // Prepare the model before touching it: the scope may (re)build the diffusion
+        // model, so the runner is only taken once preparation succeeded and the
+        // callbacks below then use the current model.
+        models::Model::ExecutionScope scope(dit);
+        scope.require_ready();
+        auto* runner = dynamic_cast<RDFlow::RDFlowRunner*>(dit.diffusion_model.get());
         if (!runner)
             throw std::runtime_error("rd_flow::sample requires an RD Flow diffusion model");
         // The rd_flow conditioner keeps the prompt embeddings in c_crossattn
@@ -82,7 +87,6 @@ namespace sd::dgl::ops {
         // The drawing model is called directly: the sampler works in model space
         // (the network predicts the clean sprite), which is what the shared solver
         // would have to be told to believe.
-        models::Model::ExecutionScope scope(dit);
         const int n_threads = dit.n_threads;
         sampler.predict     = [runner, n_threads](const RDFlow::RDFlowRunner::Request& request, sd::Tensor<float>& x_hat,
                                               sd::Tensor<float>& feats) {
