@@ -1204,7 +1204,9 @@ namespace RDFlow {
                 in.bg_ids     = config.bg_mode ? make_input(ids[2]) : nullptr;
                 if (config.attrs)
                     for (int j = 0; j < 4; ++j)
-                        in.attr_ids[j] = make_input(ids[config.bg_mode ? 3 + j : j]);
+                        // ids are [style, source, (bg), attr 0..3]: attribute IDs start
+                        // after the background ID when one was pushed.
+                        in.attr_ids[j] = make_input(ids[config.bg_mode ? 3 + j : 2 + j]);
                 in.text       = make_input(text);
                 in.text_mask  = make_input(mask_all_t);
                 in.text_kept  = make_input(kept_t);
