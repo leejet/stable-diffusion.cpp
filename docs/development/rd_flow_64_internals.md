@@ -6,7 +6,8 @@ guide that go beyond user-facing behaviour.
 ## Noise layout and seeded parity
 
 `rd_flow::sample` accepts noise shaped `[n, n, 4, batch]` (pixel tensor, colour
-axis second to last) or `[4, n, n, 1]`. Write the noise as `[4, width, height, 1]`:
+axis second to last) or `[4, n, n, 1]`, but only a batch size of 1: a larger
+batch dimension is unsupported. Write the noise as `[4, width, height, 1]`:
 
 ```dgl
 noise = tensor::randn_like(tensor::zeros([4, width, height, 1]), rng = sampler_rng)
