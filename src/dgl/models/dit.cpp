@@ -461,9 +461,9 @@ namespace sd::dgl::models {
                     // one (after the fallback assignment above this covers both the
                     // explicit text_mask and the c_vector fallback), so a token-count
                     // mismatch would otherwise surface as a ggml shape assertion.
-                    if (extra.text_mask->shape()[0] != text.shape()[1]) {
+                    if (extra.text_mask->shape()[0] != text.shape()[1] || extra.text_mask->numel() != text.shape()[1]) {
                         throw Error(SD_STATUS_INVALID_ARGUMENT,
-                                    "RD Flow text mask rows must match the prompt token count");
+                                    "RD Flow text mask must hold one entry per prompt token");
                     }
                 }
             }
