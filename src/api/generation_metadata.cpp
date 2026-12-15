@@ -54,23 +54,61 @@ namespace sd::api {
         return {};
     }
 
-    static void collect_calls(const Expression& expr, const Bindings& bindings, std::map<std::string, std::vector<Expression>>& calls) {
+    struct LoRAMetadata {
+        JSON items = JSON::array();
+        std::set<std::pair<std::string, double>> patches;
+
+        void add(const JSON& path, const JSON& weight) {
+            if (path.is_string() && weight.is_number() && patches.emplace(path.get<std::string>(), weight.get<double>()).second)
+                items.push_back({{"path", path}, {"weight", weight}});
+        }
+
+        void collect(const dgl::Expr& call, const Bindings& bindings) {
+            const bool plural = call.name == "apply_loras";
+            const auto patch  = resolve_expression(argument(call, plural ? "loras" : "lora", 1), bindings);
+            if (!patch || patch->form != dgl::Expr::Form::Call || patch->name != (plural ? "load_loras" : "load_lora"))
+                return;
+            if (!plural) {
+                const auto weight = argument(call, "weight", 2);
+                add(constant(argument(*patch, "path", 0), bindings), weight ? constant(weight, bindings) : JSON(1.0));
+                return;
+            }
+            const auto paths   = resolve_expression(argument(*patch, "paths", 0), bindings);
+            const auto weights = resolve_expression(argument(call, "weights", 2), bindings);
+            if (!paths || paths->form != dgl::Expr::Form::List || !weights || weights->form != dgl::Expr::Form::List || paths->arguments.size() != weights->arguments.size())
+                return;
+            for (size_t i = 0; i < paths->arguments.size(); ++i)
+                add(constant(paths->arguments[i].second, bindings), constant(weights->arguments[i].second, bindings));
+        }
+    };
+
+    static void collect_calls(const Expression& expr, const Bindings& bindings, std::map<std::string, std::vector<Expression>>& calls, LoRAMetadata& loras) {
         if (!expr)
             return;
         if (expr->form == dgl::Expr::Form::Conditional) {
             const auto condition = constant(argument(*expr, "condition"), bindings);
             if (condition.is_boolean()) {
-                collect_calls(argument(*expr, condition.get<bool>() ? "then" : "else"), bindings, calls);
+                collect_calls(argument(*expr, condition.get<bool>() ? "then" : "else"), bindings, calls, loras);
                 return;
             }
         }
         for (const auto& item : expr->arguments)
-            collect_calls(item.second, bindings, calls);
-        for (const auto& statement : expr->body)
-            collect_calls(statement.value, bindings, calls);
-        // Keep singular and plural applications together, with nested inputs applied first.
-        if (expr->form == dgl::Expr::Form::Call)
-            calls[expr->name == "apply_loras" ? "apply_lora" : expr->name].push_back(expr);
+            collect_calls(item.second, bindings, calls, loras);
+        if (expr->form == dgl::Expr::Form::Block) {
+            auto scope = bindings;
+            for (const auto& statement : expr->body) {
+                collect_calls(statement.value, scope, calls, loras);
+                if (statement.form == dgl::Statement::Form::Binding)
+                    scope.emplace(statement.name, statement.value);
+            }
+        }
+        if (expr->form != dgl::Expr::Form::Call)
+            return;
+        // Resolve applications after their inputs, while block-local bindings are still in scope.
+        if (expr->name == "apply_lora" || expr->name == "apply_loras")
+            loras.collect(*expr, bindings);
+        else
+            calls[expr->name].push_back(expr);
     }
 
     static std::string filename(const std::string& path) {
@@ -82,11 +120,12 @@ namespace sd::api {
         try {
             const auto syntax = dgl::parse_syntax(source, true);
             Bindings bindings;
+            LoRAMetadata loras;
             std::map<std::string, std::vector<Expression>> calls;
             for (const auto& statement : syntax.entry.body) {
+                collect_calls(statement.value, bindings, calls, loras);
                 if (!statement.name.empty())
                     bindings.emplace(statement.name, statement.value);
-                collect_calls(statement.value, bindings, calls);
             }
             if (calls["sample"].empty() && calls["sefi::sample"].empty())
                 return JSON::object();
@@ -132,30 +171,7 @@ namespace sd::api {
                 for (const auto* key : {"steps", "method", "eta", "scheduler", "strength"})
                     info.erase(key);
             }
-            auto loras = JSON::array();
-            std::set<std::pair<std::string, double>> patches;
-            const auto add_lora = [&](const JSON& path, const JSON& weight) {
-                if (path.is_string() && weight.is_number() && patches.emplace(path.get<std::string>(), weight.get<double>()).second)
-                    loras.push_back({{"path", path}, {"weight", weight}});
-            };
-            for (const auto& call : calls["apply_lora"]) {
-                const bool plural = call->name == "apply_loras";
-                const auto patch  = resolve_expression(argument(*call, plural ? "loras" : "lora", 1), bindings);
-                if (!patch || patch->form != dgl::Expr::Form::Call || patch->name != (plural ? "load_loras" : "load_lora"))
-                    continue;
-                if (!plural) {
-                    const auto weight = argument(*call, "weight", 2);
-                    add_lora(constant(argument(*patch, "path", 0), bindings), weight ? constant(weight, bindings) : JSON(1.0));
-                    continue;
-                }
-                const auto paths   = resolve_expression(argument(*patch, "paths", 0), bindings);
-                const auto weights = resolve_expression(argument(*call, "weights", 2), bindings);
-                if (!paths || paths->form != dgl::Expr::Form::List || !weights || weights->form != dgl::Expr::Form::List || paths->arguments.size() != weights->arguments.size())
-                    continue;
-                for (size_t i = 0; i < paths->arguments.size(); ++i)
-                    add_lora(constant(paths->arguments[i].second, bindings), constant(weights->arguments[i].second, bindings));
-            }
-            info["loras"]        = std::move(loras);
+            info["loras"]        = std::move(loras.items);
             std::string infotext = info.value("prompt", "");
             for (const auto& lora : info.value("loras", JSON::array())) {
                 auto name            = filename(lora.at("path"));
