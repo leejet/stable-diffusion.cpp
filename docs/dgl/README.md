@@ -61,7 +61,7 @@ and [NumPy tensor files](../dgl.md#tensor-files).
 | [Ideogram 4 and 4.6](../models/ideogram4.md) | [4 text to image](../../dgl-templates/ideogram4/ideogram4-txt2img.dgl), [4.6 text to image](../../dgl-templates/ideogram4/ideogram4-6-txt2img.dgl), [4.6 reference editing](../../dgl-templates/ideogram4/ideogram4-6-edit.dgl) |
 | [Iris-3B](../models/iris.md) | [Text to image](../../dgl-templates/iris/iris-3b-txt2img.dgl) |
 | [FLUX.1 Kontext](../models/kontext.md) | [Edit with FLUX.1 Kontext dev](../../dgl-templates/flux/flux1-kontext-dev-edit.dgl) |
-| [Krea2](../models/krea2.md) | [Raw text to image](../../dgl-templates/krea2/krea2-raw-txt2img.dgl) · [Turbo text to image](../../dgl-templates/krea2/krea2-turbo-txt2img.dgl) |
+| [Krea2](../models/krea2.md) | [Raw text to image](../../dgl-templates/krea2/krea2-raw-txt2img.dgl) · [Turbo text to image](../../dgl-templates/krea2/krea2-turbo-txt2img.dgl) · [Turbo Style Reference](../../dgl-templates/krea2/krea2-turbo-style-reference.dgl) · [Turbo Identity Edit](../../dgl-templates/krea2/krea2-turbo-identity-edit.dgl) |
 | [Lens](../models/lens.md) | [Lens](../../dgl-templates/lens/lens-txt2img.dgl) · [Lens Turbo](../../dgl-templates/lens/lens-turbo-txt2img.dgl) |
 | [LLaDA-Image](../models/llada_image.md) | [Text to image](../../dgl-templates/llada_image/llada-image-turbo-txt2img.dgl) · [Image editing](../../dgl-templates/llada_image/llada-image-turbo-edit.dgl) |
 | [LongCat Image](../models/longcat_image.md) | [Text to image](../../dgl-templates/longcat_image/longcat-image-txt2img.dgl) |
