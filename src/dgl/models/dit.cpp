@@ -348,6 +348,15 @@ namespace sd::dgl::models {
         if (parameterization.prediction() == SEFI_FLOW_PRED && !has_semantic_time)
             throw std::runtime_error("SeFi predictions require both noise times; use sefi::sample");
         auto base_times = has_semantic_time ? std::vector<float>{sigma * TIMESTEPS} : std::vector<float>{parameterization.timestep(sigma)};
+        // RD Flow's runner already returns the clean prediction, so the flow
+        // denoiser's velocity scalings must not be applied on top: skipping the
+        // input and passing the output through makes an Euler step end exactly on
+        // the prediction. Set the clean-prediction defaults before the transform
+        // runs so a transform can still override them.
+        if (sd_version_is_rd_flow(version()) && (options.rd_flow == nullptr || !options.rd_flow->pointer_head)) {
+            scaling[0] = 0.f;
+            scaling[1] = 1.f;
+        }
         if (options.transform) {
             const auto transformed = options.transform({sigma, base_times.front(), scaling[2], scaling[0], scaling[1]});
             base_times.front()     = transformed.timestep;
@@ -466,12 +475,6 @@ namespace sd::dgl::models {
                                     "RD Flow text mask must hold one entry per prompt token");
                     }
                 }
-                // The runner already returns the clean prediction, so the flow
-                // denoiser's velocity scalings must not be applied on top: skipping
-                // the input and passing the output through makes an Euler step end
-                // exactly on the prediction.
-                scaling[0] = 0.f;
-                scaling[1] = 1.f;
             }
             params.extra = extra;
         } else if (sd_version_is_sensenova_u1(version())) {
