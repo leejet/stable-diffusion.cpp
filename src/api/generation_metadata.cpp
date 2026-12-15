@@ -54,13 +54,20 @@ namespace sd::api {
         return {};
     }
 
-    static void collect_calls(const Expression& expr, std::map<std::string, std::vector<Expression>>& calls) {
+    static void collect_calls(const Expression& expr, const Bindings& bindings, std::map<std::string, std::vector<Expression>>& calls) {
         if (!expr)
             return;
+        if (expr->form == dgl::Expr::Form::Conditional) {
+            const auto condition = constant(argument(*expr, "condition"), bindings);
+            if (condition.is_boolean()) {
+                collect_calls(argument(*expr, condition.get<bool>() ? "then" : "else"), bindings, calls);
+                return;
+            }
+        }
         for (const auto& item : expr->arguments)
-            collect_calls(item.second, calls);
+            collect_calls(item.second, bindings, calls);
         for (const auto& statement : expr->body)
-            collect_calls(statement.value, calls);
+            collect_calls(statement.value, bindings, calls);
         // Keep singular and plural applications together, with nested inputs applied first.
         if (expr->form == dgl::Expr::Form::Call)
             calls[expr->name == "apply_loras" ? "apply_lora" : expr->name].push_back(expr);
@@ -79,7 +86,7 @@ namespace sd::api {
             for (const auto& statement : syntax.entry.body) {
                 if (!statement.name.empty())
                     bindings.emplace(statement.name, statement.value);
-                collect_calls(statement.value, calls);
+                collect_calls(statement.value, bindings, calls);
             }
             if (calls["sample"].empty() && calls["sefi::sample"].empty())
                 return JSON::object();
