@@ -12,10 +12,12 @@ axis second to last) or `[4, n, n, 1]`. Write the noise as `[4, width, height, 1
 noise = tensor::randn_like(tensor::zeros([4, width, height, 1]), rng = sampler_rng)
 ```
 
-ggml fills the fastest axis first, so that order gives a fixed seed the same
-noise the reference's `randn((64, 64, 4))` does. A `[width, height, 4, 1]` pixel
-tensor holds the same draws with the channels apart, and `rd_flow::sample`
-accepts either; only which pixel gets which draw changes.
+ggml fills the fastest axis first, so a fixed seed in that order matches the
+reference's `randn((64, 64, 4))` noise only together with the CPU RNG stream
+(`--rng cpu` on the CLI, `make_rng("cpu", ...)` in DGL); the layout alone does
+not guarantee matching noise. A `[width, height, 4, 1]` pixel tensor holds the
+same draws with the channels apart, and `rd_flow::sample` accepts either; only
+which pixel gets which draw changes.
 
 ## Kernel selection and reproducibility
 
