@@ -466,6 +466,12 @@ namespace sd::dgl::models {
                                     "RD Flow text mask must hold one entry per prompt token");
                     }
                 }
+                // The runner already returns the clean prediction, so the flow
+                // denoiser's velocity scalings must not be applied on top: skipping
+                // the input and passing the output through makes an Euler step end
+                // exactly on the prediction.
+                scaling[0] = 0.f;
+                scaling[1] = 1.f;
             }
             params.extra = extra;
         } else if (sd_version_is_sensenova_u1(version())) {
