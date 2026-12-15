@@ -46,18 +46,22 @@ fn load_reference(path) {
     return image::to_f32(image::load(path), channels = 3)
 }
 
+fn positive_extent(value) {
+    return -math::min(-1, -math::round(value))
+}
+
 fn prepare_vision(image, longest_side) {
     shape = tensor::shape(image)
     long_edge = shape[0] + shape[1] - math::min(shape[0], shape[1])
     scale = math::min(longest_side, long_edge) / long_edge
-    size = [math::round(shape[0] * scale), math::round(shape[1] * scale)]
+    size = [positive_extent(shape[0] * scale), positive_extent(shape[1] * scale)]
     return tensor::interpolate(image, size = size, mode = "bilinear", antialias = true)
 }
 
 fn encode_reference(image, vae, rng, width, height) {
     shape = tensor::shape(image)
-    crop_width = math::min(shape[0], math::round(shape[1] * width / height))
-    crop_height = math::min(shape[1], math::round(shape[0] * height / width))
+    crop_width = math::min(shape[0], positive_extent(shape[1] * width / height))
+    crop_height = math::min(shape[1], positive_extent(shape[0] * height / width))
     x = math::floor((shape[0] - crop_width) / 2)
     y = math::floor((shape[1] - crop_height) / 2)
     cropped = tensor::crop(image, axes = [0, 1], start = [x, y], size = [crop_width, crop_height])
