@@ -108,6 +108,9 @@ namespace sd::dgl {
         params.merge         = (float)get_number(args, "merge");
         params.bg_mode       = get_string(args, "background") == "opaque" ? 1 : 2;
         params.source        = (int)get_int(args, "source");
+        // An inverted guidance window would silently apply no guidance at all.
+        if (params.interval_lo > params.interval_hi)
+            throw Error(SD_STATUS_INVALID_ARGUMENT, "rd_flow::sample interval_lo must not exceed interval_hi");
         // Optional locked palette: every pixel is drawn from these colours instead
         // of a palette the model extracts. A bad colour is an error rather than a
         // silently smaller palette, and a non-empty option must yield at least one
