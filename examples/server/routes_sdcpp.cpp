@@ -149,7 +149,7 @@ static json make_vid_gen_defaults_json(const SDGenerationParams& defaults, const
     return result;
 }
 
-static json make_img_gen_features_json(bool webp_output) {
+static json make_img_gen_features_json() {
     return {
         {"init_image", true},
         {"mask_image", true},
@@ -163,7 +163,6 @@ static json make_img_gen_features_json(bool webp_output) {
         {"cancel_queued", true},
         {"cancel_generating", true},
         {"preview", true},
-        {"lossless_webp", webp_output},
     };
 }
 
@@ -317,8 +316,7 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     json features_by_mode       = json::object();
     if (supports_img) {
         defaults_by_mode["img_gen"] = make_img_gen_defaults_json(defaults, default_img_output_format);
-        const bool webp_output      = std::find(image_output_formats.begin(), image_output_formats.end(), "webp") != image_output_formats.end();
-        features_by_mode["img_gen"] = recipe_features(make_img_gen_features_json(webp_output), false);
+        features_by_mode["img_gen"] = recipe_features(make_img_gen_features_json(), false);
     }
     if (supports_vid) {
         const bool high_noise       = generation_features.at("high_noise").get<bool>();
@@ -387,6 +385,15 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     result["loras"]                  = available_loras;
     result["upscalers"]              = available_upscalers;
     result["preview_modes"]          = make_preview_modes_json();
+
+    // PNG is lossless, and WebP is at output_compression 100; video output is always lossy.
+    json lossless_image_formats = json::array();
+    for (const auto& format : image_output_formats) {
+        if (format == "png" || format == "webp") {
+            lossless_image_formats.push_back(format);
+        }
+    }
+    result["lossless_output_formats_by_mode"] = {{"img_gen", lossless_image_formats}, {"vid_gen", json::array()}};
     return result;
 }
 

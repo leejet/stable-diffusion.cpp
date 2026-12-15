@@ -864,6 +864,7 @@ Top-level fields:
 | `features` | `object` | Deprecated compatibility mirror of `features_by_mode[current_mode]` |
 | `defaults_by_mode` | `object` | Explicit defaults for each supported mode |
 | `output_formats_by_mode` | `object` | Explicit output formats for each supported mode |
+| `lossless_output_formats_by_mode` | `object` | Output formats each mode can encode without loss: `png`, and `webp` at `output_compression` 100 |
 | `features_by_mode` | `object` | Explicit feature flags for each supported mode |
 | `samplers` | `array<string>` | Available sampling methods |
 | `schedulers` | `array<string>` | Available schedulers |
@@ -896,6 +897,8 @@ Mode-aware objects:
 | `defaults_by_mode.vid_gen` | `object` |
 | `output_formats_by_mode.img_gen` | `array<string>` |
 | `output_formats_by_mode.vid_gen` | `array<string>` |
+| `lossless_output_formats_by_mode.img_gen` | `array<string>` |
+| `lossless_output_formats_by_mode.vid_gen` | `array<string>` |
 | `features_by_mode.img_gen` | `object` |
 | `features_by_mode.vid_gen` | `object` |
 
@@ -1023,7 +1026,6 @@ Fields returned in `features_by_mode.img_gen`:
 - `cancel_queued`
 - `cancel_generating`
 - `preview`
-- `lossless_webp`
 
 Fields returned in `features_by_mode.vid_gen`:
 
