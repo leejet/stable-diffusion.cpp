@@ -449,9 +449,13 @@ namespace sd::dgl::models {
                 // in graph construction; reject it here instead.
                 if (const auto* runner = dynamic_cast<const RDFlow::RDFlowRunner*>(diffusion_model.get())) {
                     const auto& text = condition.c_crossattn;
-                    if ((text.dim() != 2 && text.dim() != 3) || text.shape()[0] != runner->config.text_dim) {
+                    // A rank-three embedding carries a batch axis that must agree with
+                    // the single-image input; anything else mismatches the graph's
+                    // concat axes.
+                    if ((text.dim() != 2 && text.dim() != 3) || text.shape()[0] != runner->config.text_dim ||
+                        (text.dim() == 3 && text.shape()[2] != 1)) {
                         throw Error(SD_STATUS_INVALID_ARGUMENT,
-                                    "RD Flow prompt embeddings must be [text_dim, tokens] with the model's text width");
+                                    "RD Flow prompt embeddings must be [text_dim, tokens] (or [text_dim, tokens, 1]) with the model's text width");
                     }
                     // The graph pairs the mask rows with the prompt token rows one to
                     // one (after the fallback assignment above this covers both the
