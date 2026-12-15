@@ -222,7 +222,7 @@ a scene edge to edge rather than an object with a margin.
   --llm ..\models\rd-flow-64\text_encoder_model.safetensors `
   --tokenizer ..\models\rd-flow-64\text_encoder\tokenizer.json `
   --prompt "A landscape scene centers on a winding dirt path running through an autumn forest. The path begins at the bottom center of the frame, a strip of packed brown earth scattered with small grey pebbles and fallen orange leaves, and curves upward and to the right before disappearing behind a stand of trees. Tall deciduous trees line both sides of the path, their trunks dark brown and grey, rising from the lower edge to the top of the frame. The canopy fills the upper half with dense clusters of orange, red, and golden yellow leaves, with a few bare branches showing through. On the left side of the path, a large maple tree leans slightly inward, its trunk thick and gnarled, its leaves the deepest red in the scene. On the right, thinner birch trees with pale white bark stand in a loose row, their yellow leaves catching the light. Fallen leaves carpet the ground on both sides of the path in overlapping patches of orange, brown, and dull red. In the distance, the path narrows between the trunks toward a soft, hazy gap of pale blue sky and distant grey-green hills. The view is a wide scene with the path centered and the trees framing both edges. The rendering uses black outlines, flat color fills with simple two-tone shading, and a warm autumn palette of orange, red, yellow, brown, and pale blue." `
-  --seed 2 --steps 16 --rng cpu --rd-flow-background opaque -o path.png
+  --seed 2 --steps 16 --cfg-scale 4 --rng cpu --rd-flow-background opaque -o path.png
 ```
 
 **Linux/macOS**
@@ -233,7 +233,7 @@ a scene edge to edge rather than an object with a margin.
   --llm ../models/rd-flow-64/text_encoder_model.safetensors \
   --tokenizer ../models/rd-flow-64/text_encoder/tokenizer.json \
   --prompt "A landscape scene centers on a winding dirt path running through an autumn forest. The path begins at the bottom center of the frame, a strip of packed brown earth scattered with small grey pebbles and fallen orange leaves, and curves upward and to the right before disappearing behind a stand of trees. Tall deciduous trees line both sides of the path, their trunks dark brown and grey, rising from the lower edge to the top of the frame. The canopy fills the upper half with dense clusters of orange, red, and golden yellow leaves, with a few bare branches showing through. On the left side of the path, a large maple tree leans slightly inward, its trunk thick and gnarled, its leaves the deepest red in the scene. On the right, thinner birch trees with pale white bark stand in a loose row, their yellow leaves catching the light. Fallen leaves carpet the ground on both sides of the path in overlapping patches of orange, brown, and dull red. In the distance, the path narrows between the trunks toward a soft, hazy gap of pale blue sky and distant grey-green hills. The view is a wide scene with the path centered and the trees framing both edges. The rendering uses black outlines, flat color fills with simple two-tone shading, and a warm autumn palette of orange, red, yellow, brown, and pale blue." \
-  --seed 2 --steps 16 --rng cpu --rd-flow-background opaque -o path.png
+  --seed 2 --steps 16 --cfg-scale 4 --rng cpu --rd-flow-background opaque -o path.png
 ```
 
 <img width="256" alt="RD Flow 64 opaque output: an autumn forest path" src="../../assets/rd_flow_64/opaque.png" />
