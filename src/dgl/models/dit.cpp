@@ -318,7 +318,7 @@ namespace sd::dgl::models {
         const bool packed       = sd_version_is_ltxav(version()) || sd_version_is_minimax_h3(version());
         const bool unet_batch   = shape.size() == 4 && sd_version_is_unet(version());
         // RD Flow draws pixels and batches them itself, so the latent contract below does not apply.
-        const bool rd_flow      = sd_version_is_rd_flow(version());
+        const bool rd_flow = sd_version_is_rd_flow(version());
         if (!rd_flow && ((shape.size() != 4 && shape.size() != 5) ||
                          (packed ? shape[channel_axis] < get_latent_channel()
                                  : shape[channel_axis] != get_latent_channel()) ||
