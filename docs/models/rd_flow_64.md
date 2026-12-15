@@ -322,5 +322,6 @@ values; set them in a [DGL](#dgl) program if you need them.
   The samples above are all CPU runs, so the commands reproduce them.
 - `--prompt-file` passes the file through as written, trailing newline included,
   and that one extra token changes the drawing (199 of 4096 pixels on the flask
-  caption above). An inline `--prompt` and the same text without the newline are
-  not the same caption.
+  caption above). Identical text without the trailing newline is the same caption
+  as the inline `--prompt`, while a file with a trailing newline is a different
+  one.
