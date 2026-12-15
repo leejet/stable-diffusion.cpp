@@ -85,9 +85,14 @@ namespace sd::dgl {
         // The sampler owns guidance and drives the model itself, so a composite
         // predictor (cfg/apg/slg/switch) would be silently reduced to its primary
         // branch instead of having its switching behaviour evaluated.
-        if (!std::holds_alternative<ops::ModelPredictor>(predictor->node))
+        const auto* plain = std::get_if<ops::ModelPredictor>(&predictor->node);
+        if (plain == nullptr)
             throw Error(SD_STATUS_UNSUPPORTED,
                         "rd_flow::sample takes a plain predictor(...); composite predictors are not supported");
+        // The dedicated sampler drives the model itself and never consults the
+        // predictor's per-step transform, so it must not be silently dropped.
+        if (plain->options.transform)
+            throw Error(SD_STATUS_UNSUPPORTED, "rd_flow::sample does not apply predictor transforms");
 
         ops::RDFlowSampleArgs params;
         params.steps         = (int)get_int(args, "steps");
