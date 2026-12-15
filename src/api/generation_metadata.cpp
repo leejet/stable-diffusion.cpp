@@ -63,22 +63,31 @@ namespace sd::api {
                 items.push_back({{"path", path}, {"weight", weight}});
         }
 
+        static JSON adapter_path(const Expression& adapter, const Bindings& bindings) {
+            const auto patch = resolve_expression(adapter, bindings);
+            if (!patch || patch->form != dgl::Expr::Form::Call || patch->name != "load_lora")
+                return {};
+            return constant(argument(*patch, "path", 0), bindings);
+        }
+
         void collect(const dgl::Expr& call, const Bindings& bindings) {
-            const bool plural = call.name == "apply_loras";
-            const auto patch  = resolve_expression(argument(call, plural ? "loras" : "lora", 1), bindings);
-            if (!patch || patch->form != dgl::Expr::Form::Call || patch->name != (plural ? "load_loras" : "load_lora"))
-                return;
-            if (!plural) {
+            if (call.name == "apply_lora") {
                 const auto weight = argument(call, "weight", 2);
-                add(constant(argument(*patch, "path", 0), bindings), weight ? constant(weight, bindings) : JSON(1.0));
+                add(adapter_path(argument(call, "lora", 1), bindings), weight ? constant(weight, bindings) : JSON(1.0));
                 return;
             }
-            const auto paths   = resolve_expression(argument(*patch, "paths", 0), bindings);
-            const auto weights = resolve_expression(argument(call, "weights", 2), bindings);
-            if (!paths || paths->form != dgl::Expr::Form::List || !weights || weights->form != dgl::Expr::Form::List || paths->arguments.size() != weights->arguments.size())
+            const auto adapters = resolve_expression(argument(call, "loras", 1), bindings);
+            const auto weights  = resolve_expression(argument(call, "weights", 2), bindings);
+            if (!adapters || !weights || weights->form != dgl::Expr::Form::List)
                 return;
-            for (size_t i = 0; i < paths->arguments.size(); ++i)
-                add(constant(paths->arguments[i].second, bindings), constant(weights->arguments[i].second, bindings));
+            const bool from_paths = adapters->form == dgl::Expr::Form::Call && adapters->name == "load_loras";
+            const auto entries    = from_paths ? resolve_expression(argument(*adapters, "paths", 0), bindings) : adapters;
+            if (!entries || entries->form != dgl::Expr::Form::List || entries->arguments.size() != weights->arguments.size())
+                return;
+            for (size_t i = 0; i < entries->arguments.size(); ++i) {
+                const auto& entry = entries->arguments[i].second;
+                add(from_paths ? constant(entry, bindings) : adapter_path(entry, bindings), constant(weights->arguments[i].second, bindings));
+            }
         }
     };
 
