@@ -13,6 +13,7 @@ struct ModelRoot {
     std::filesystem::path path;
     std::string id;
     std::string label;
+    std::string script_path;
     bool primary = false;
 };
 
@@ -40,7 +41,7 @@ struct ServerModels {
     std::shared_mutex model_mutex;
     std::mutex catalog_mutex;
     ServerFileAccess file_access;
-    ServerFileAccess workspace_file_access;
+    std::optional<DGLModelSources> dgl_model_sources;
     SDCtxPtr context;
     SDContextParams base_context;
     SDGenerationParams base_defaults;

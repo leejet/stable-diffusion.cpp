@@ -69,9 +69,13 @@ Current endpoints include:
 ## Model management
 
 All three API families share the server's execution context and its component
-cache. The command-line model supplies the initial configuration. Native image
-and video jobs can select a recipe and component files in the request. Video
-requests with an explicit recipe require that recipe to declare
+cache. The command-line model supplies the initial configuration. When `--model`
+or `--diffusion-model` is set, the server probes the model family before
+listening and exits with an error if the probe fails. Model components are
+loaded on demand.
+
+Native image and video jobs can select a recipe and component files in the
+request. Video requests with an explicit recipe require that recipe to declare
 `defaults.video_frames`. The worker probes the selected model family and checks
 that it supports the requested mode before applying the selection. A probe or
 mode check failure is reported on the job and preserves the current model.
@@ -92,7 +96,7 @@ model and its defaults when the job starts.
 | Method | Endpoint | Response / behavior |
 | --- | --- | --- |
 | GET | `/sdcpp/v1/recipes` | `{recipes: [...], errors: [...]}` |
-| GET | `/sdcpp/v1/model-files` | `{files: [{id, name, category, root, relative_path}], errors: [...]}` |
+| GET | `/sdcpp/v1/model-files` | `{files: [{id, name, category, root, relative_path, path}], errors: [...]}` |
 | POST | `/sdcpp/v1/models/refresh` | Rescan recipes and files; return `{errors: [...]}` |
 | GET | `/sdcpp/v1/models/status` | Current model configuration (`configured` or `empty`), recipe, components and revision |
 
@@ -125,7 +129,9 @@ The display `name` omits the physical category directory (including aliases such
 as `Stable-diffusion`). Duplicate display paths use the full absolute file path,
 with the source directories before the filename and no hash suffix.
 `root` is an opaque source identifier, and
-`relative_path` is the file path beneath that root. Duplicate canonical files
+`relative_path` is the file path beneath that root. `path` joins the
+`--model-dir` value as configured with `relative_path`, so DGL scripts can load
+the file with it. Duplicate canonical files
 appear only once, using the first root that discovers them. Categories depend
 on directories, never on filename suffixes such as `.vae.safetensors`.
 
@@ -180,14 +186,14 @@ Default-enabled features are `img2img`, `mask_image`, `lora`, `vae_tiling`,
 | `clip_skip` | CLIP Skip |
 | `img2img`, `mask_image` | Image initialization/strength and masks |
 | `ref_images` | Reference image inputs |
-| `ref_videos` | Reference videos as frame arrays |
+| `ref_videos` | Reference videos as frame arrays or video files |
 | `ref_audios` | Standalone reference audio; runtime requires an Audio VAE or Audio Encoder |
 | `ref_video_audios` | Soundtracks paired with reference videos; runtime requires an Audio VAE |
 | `controlnet` | Control image and ControlNet strength |
 | `control_image` | Control image without a separate ControlNet (FLUX Canny/Depth) |
 | `ip_adapter` | IP-Adapter image and strength |
 | `init_image`, `end_image` | Video start/end frames |
-| `control_frames`, `vace` | Video control frames and VACE strength |
+| `control_frames`, `vace` | Video control frames or `control_video`, and VACE strength |
 | `high_noise` | High-noise pass, MoE boundary and high-noise LoRAs |
 | `lora`, `vae_tiling` | LoRA overrides and VAE tiling |
 | `cache`, `cache_unet`, `cache_dit` | Cache panel and architecture-specific algorithms |
@@ -489,6 +495,11 @@ Native extension fields:
 Uploaded images are decoded at their original dimensions. The first decoded
 image establishes the generation dimensions if `size` is omitted. Input
 geometry follows the selected model's default input rules.
+
+Uploads are reference images by default. With a multipart `mask` or a
+`mask_image` in `sd_cpp_extra_args`, the first successfully decoded upload
+also serves as the `init_image` for inpainting. An explicit `init_image`
+takes precedence. Overriding `ref_images` changes only the references.
 
 Reference encoding follows the model defaults. Custom resizing, cropping and
 reference conditioning require a DGL program.
@@ -1432,7 +1443,7 @@ Compared with `img_gen`, the `vid_gen` request body:
 - `vid_gen` is a single video sequence job, so `batch_count` is not part of the request schema
 - `mask_image`, `control_image`, `control_strength`, `ip_adapter_image`, `ip_adapter_strength`, and `embed_image_metadata` are not part of the request schema
 - `ref_images` is accepted for MiniMax-H3 Ref2VA conditioning; other video model families currently ignore it
-- `vid_gen` adds `end_image`, `control_frames`, `high_noise_sample_params`, `video_frames`, `fps`, `moe_boundary`, and `vace_strength`
+- `vid_gen` adds `end_image`, `control_frames`, `control_video`, `high_noise_sample_params`, `video_frames`, `fps`, `moe_boundary`, and `vace_strength`
 
 Example:
 
@@ -1535,6 +1546,26 @@ Frame ordering rules:
 - `control_frames[]` order is the conditioning frame order
 - `control_frames[]` is preserved in request order
 
+### Video File Inputs
+
+`control_video` and each item of `ref_videos` can be a video file instead of
+frames: a raw base64 string or a data URL such as `data:video/webm;base64,...`.
+The server reads the same formats as `video::load`: AVI with RGB or MJPEG
+frames, animated WebP, and WebM whose VP8 frames are all keyframes, plus formats
+such as H.264 MP4 through the
+[FFmpeg fallback](../../docs/dgl.md#ffmpeg-fallback) when it is available.
+
+- `control_video` is sampled at `fps` (default 16) and keeps at most the
+  frame count the model generates for `video_frames` (default 6) after its
+  alignment; Wan, for example, aligns 6 to 9. It replaces `control_frames`,
+  which is then not read.
+- A `ref_videos` file is sampled at 24 fps. Its soundtrack is used when
+  `ref_video_audios` has no entry at the same index. A soundtrack the built-in
+  readers do not support, such as MP3 in an AVI, needs FFmpeg and otherwise
+  fails the request. A WAV in `ref_video_audios` at that index is used instead,
+  and the file's soundtrack is not decoded.
+- A file that cannot be decoded fails the request.
+
 If omitted or null:
 
 - single-image fields clear the corresponding image tensor
@@ -1568,6 +1599,8 @@ Image and frame fields:
 | `end_image` | `string \| null` |
 | `ref_images` | `array<string>` |
 | `control_frames` | `array<string>` |
+| `control_video` | `string \| null` |
+| `ref_videos` | `array<array<string> \| string>` |
 
 LoRA fields:
 
@@ -1642,13 +1675,15 @@ Allowed `output_format` values:
 - `webm`
 - `webp`
 - `avi`
+- `mp4` with FFmpeg
 
 Output format behavior:
 
-- `output_format` defaults to `webm`
+- `output_format` defaults to the first available video format
 - `webp` means animated WebP
 - `avi` means MJPG AVI
-- `webm` requires the server to be built with WebM support; otherwise the request returns `400`
+- `webm` uses built-in WebM support when available and otherwise requires FFmpeg
+- `mp4` uses FFmpeg and returns fragmented H.264/AAC MP4
 
 ### Result Payload
 
@@ -1669,6 +1704,7 @@ Expected MIME types:
 | `webm` | `video/webm` |
 | `webp` | `image/webp` |
 | `avi` | `video/x-msvideo` |
+| `mp4` | `video/mp4` |
 
 ### Optional Field Handling
 
@@ -1796,32 +1832,96 @@ over the configured listener. `root` selects `input` or `assets` in the
 server's working directory, or `output` for the directory selected by
 `--output-dir` (`output/` in the working directory by default). `path` is a
 slash-separated relative path within the selected directory. Supported formats
-are PNG, JPEG, GIF, WebP, WebM, MP4, and AVI. The endpoint supports HTTP byte
+are PNG, JPEG, GIF, WebP, WebM, MP4, AVI, WAV, MP3, FLAC, and Ogg. The endpoint supports HTTP byte
 ranges and sends `Cache-Control: no-store`.
 
 The server returns `403` when access is denied or the server was started with
 `--no-media-view`. Unavailable paths, links, and unsupported files return
 `404`.
 
+`GET /sdcpp/v1/media-files` lists media files under `input/` and `assets/` in
+the server's working directory, up to 10,000 files. Links are skipped. Each
+entry in `files` has `root` (`input` or `assets`), a slash-separated `path`, and
+`kind` (`image`, `video`, or `audio`). The endpoint returns `403` when media
+view is disabled.
+
+### Read a DGL source from media
+
+`POST /sdcpp/v1/media/metadata` accepts a raw image or video with
+`Content-Type: application/octet-stream`.
+`GET /sdcpp/v1/media/metadata?root=output&path=result.png` applies the same
+inspection to a file accessible through media view. Both are limited to
+256 MiB.
+
+Both requests read the embedded script without parsing or running it. A
+detected script returns `{ "status": "found", "source": "..." }`. The other
+statuses are `missing`, `unsupported`, and `invalid`. Malformed media
+containers return HTTP 422.
+
 ## DGL editor API
 
 These endpoints follow the server's access rules and `--listen-ip`. The server
-uses `./dgl` in the working directory unless `--dgl-dir` is set.
+stores personal scripts in `./dgl` in the working directory unless `--dgl-dir`
+is set. Built-in templates are embedded in the server and available through the
+read endpoints below.
 
 | Method and path | Request or response |
 | --- | --- |
-| GET /sdcpp/v1/dgl/scripts | Returns directory and a list of scripts |
-| GET /sdcpp/v1/dgl/script?name=example.dgl | Returns the script as source |
-| POST /sdcpp/v1/dgl/script | Saves UTF-8 source with the given name. Pass previous_source to update an existing script. A conflict returns HTTP 409. |
-| POST /sdcpp/v1/dgl/jobs | Queues the source string and returns a job ID and `poll_url` with HTTP 202 |
+| GET /sdcpp/v1/dgl/scripts | Returns `directory` and `scripts`, an array of relative paths to scripts in the workspace and its subdirectories. |
+| GET /sdcpp/v1/dgl/script?name=wan%2Fexample.dgl | Returns the script as `source`. |
+| POST /sdcpp/v1/dgl/script | Saves UTF-8 `source` at the relative path `name`, creating missing directories. Pass `previous_source` to update an existing script. A conflict returns HTTP 409. |
+| GET /sdcpp/v1/dgl/templates | Returns `templates`, an array of IDs such as `sd/sd1-5-txt2img.dgl`. |
+| GET /sdcpp/v1/dgl/template?id=sd%2Fsd1-5-txt2img.dgl | Returns the template as `source`. An unknown ID returns HTTP 404. |
+| POST /sdcpp/v1/dgl/jobs | Queues the source and optional named inputs. Returns a job ID and `poll_url` with HTTP 202. |
 | GET /sdcpp/v1/jobs/{id} | Returns job status and progress, plus any error or result with tensor descriptions and inline encoded media |
 | POST /sdcpp/v1/jobs/{id}/cancel | Cancels a queued job or requests cancellation of a running job |
+
+Script paths use `/` between folders and end in `.dgl`. The server lists and
+opens files within `--dgl-dir` and skips symbolic links and junctions inside it.
+
+To queue a job, send an `application/json` body with the `source` string and an
+optional `inputs` object. Supply one entry for each parameter in `fn main(...)`
+and use the parameter name as the key. Each entry is an object with `type` and `value`.
+For a script without parameters, omit `inputs` or pass an empty object.
+
+- For `"type": "string"`, `value` is a JSON string. It can be empty and
+  must not contain NUL.
+- For `"type": "bytes"`, `value` is a standard Base64 string with padding
+  where required. The script can decode uploaded media with `image::decode`,
+  `audio::decode`, or `video::decode`.
+
+This request decodes an uploaded PNG and uses a string input to select the
+output format.
+
+```json
+{
+  "source": "fn main(ref, format) { return image::encode(image::decode(ref), format = format) }",
+  "inputs": {
+    "ref": {
+      "type": "bytes",
+      "value": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    },
+    "format": {"type": "string", "value": "png"}
+  }
+}
+```
+
+Invalid source, missing or unknown input names, invalid input objects,
+incompatible input types, and malformed Base64 return HTTP 400 before the job
+is queued. Errors while running the script, such as invalid image data inside
+a valid Base64 input, appear in the job status.
 
 Failed jobs report `error.code` and `error.message`. When execution reports
 `out_of_memory`, the message includes the memory failure details available
 from the runtime.
 
 Scripts share the component cache and execution settings used for generation.
+With `--autodl on`, API-key-authenticated DGL jobs and loopback jobs with a
+same-origin `Origin` header can download missing declared models. The job reports
+`progress.stage = "downloading"` with aggregate download progress, including
+bytes reused from checkpoints, and a total once the sizes of all pending files
+are known. Its detail shows the file name for a single download or the number
+of verified files for multiple downloads.
 Model reads are restricted to the configured model directories. Script writes
 are restricted to `--output-dir`, which defaults to `output/` in the server's
 working directory.
@@ -1837,7 +1937,9 @@ finish first. A terminal job returns its current status.
 The existing job result has `type`, `outputs` and `media`. `outputs` retains
 the flat tensor descriptions. `media` recognizes a root `{data, mime_type}`
 dict or such dicts in the root's named fields. `data` must be DGL `bytes`, and
-the supported MIME types are `image/png`, `video/webm` and `video/x-msvideo`.
+the supported MIME types are `image/png`, `image/jpeg`, `image/webp`,
+`video/webm`, `video/x-msvideo`, `video/mp4`, `audio/wav`, `audio/flac`,
+`audio/mpeg` and `audio/mp4`.
 Bare bytes, U8 tensors and more deeply nested dicts are not inferred as media.
 The name of a root media dict is `result`.
 
@@ -1855,14 +1957,16 @@ The name of a root media dict is `result`.
 The script encodes media once. After execution releases the generation lock,
 the server converts returned bytes to Base64 once, before publishing
 `completed`. Polling returns the stored metadata and inline Base64 media.
+An image or video with embedded DGL source also includes
+`dgl: { source }` on its media item.
 
 Inline media share a 64 MiB raw-byte budget per job. An item that exceeds the
 remaining budget has no `b64_json`; it instead contains
 `error: {code: "inline_too_large", message: "..."}`. Other media and tensor
 outputs remain available, and any file already written by `media::save`
 remains intact. Encoder failures fail the script through the ordinary DGL
-execution error path. WebM encoding rejects nonempty audio instead of silently
-removing it. Use AVI encoding for a PCM16 soundtrack.
+execution error path. AVI supports PCM16 audio. FFmpeg supports H.264/AAC
+MP4 and VP9/Opus WebM. See [DGL media input and output](../../docs/dgl.md#media-input-and-output).
 
 ## Actual generation parameters
 

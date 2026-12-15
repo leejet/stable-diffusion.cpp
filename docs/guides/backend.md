@@ -98,7 +98,7 @@ directly to its own device. A params assignment such as `te=cpu` or
 described in [weight residency](#weight-residency).
 
 Layer split uses the fixed graph-cut plan to assign blocks across devices, but
-single-device segmented execution and next-segment prefetch are disabled for
+single-device segmented execution and weight prefetch are disabled for
 the split module. `--max-vram` can still provide the per-device limits used by
 layer split and auto-fit.
 
@@ -136,10 +136,8 @@ GGML does not expose exact shard allocation sizes, the managed budget currently
 counts a split buffer's full size on each participating device. This is a
 conservative bound and can reject otherwise feasible layouts.
 
-Direct ("immediately") LoRA application cannot patch row-split tensors; with
-`--split-mode row` the automatic LoRA mode selects runtime application, and an
-explicit `--lora-apply-mode immediately` skips the split tensors with a
-warning.
+LoRA mode `merge` cannot patch row-split tensors. With `--split-mode row`,
+`--lora-apply-mode auto` selects `forward`.
 
 ## Automatic placement (`--auto-fit on|off`)
 
@@ -171,15 +169,20 @@ GiB", and with no budget set each device's free memory minus a 512 MiB margin
 is used. These resolved GPU budgets, including the safety margin, also drive
 the runner's graph-cut capacity checks.
 
-Runtime capacity checks also leave 512 MiB of currently free device memory for
-backend scratch buffers and pipelines, including with explicit backend assignments.
+Runtime capacity estimates reserve 512 MiB of free device memory for backend
+scratch buffers and pipelines, or 1 GiB on Windows with CUDA.
 They cap free-memory reports by the device's total memory minus tracked
-resident allocations. Vulkan reports exceeding total memory are rejected on
-discrete GPUs because its heap-budget subtraction can underflow. On integrated
+resident allocations. A Vulkan report exceeding total memory yields a zero
+estimate on discrete GPUs because its heap-budget subtraction can underflow. On integrated
 GPUs, a wrapped report triggers reclamation before the tracked estimate can be
 accepted, subject to the byte checks and configured budgets. Other backends use
-the cap instead of treating such reports as zero free memory. Failed checks log
-the reported free and total memory alongside tracked weight and runtime allocations.
+the cap instead of treating such reports as zero free memory. These estimates
+can trigger segmentation, buffer reclamation, or a switch to synchronous loading.
+Multi-GPU layer splitting can plan using the devices' total capacities when
+their current free memory does not leave room for the layout. Required
+allocations within the configured VRAM limit are attempted if the
+estimate still falls short. The warning includes the estimated budget and the
+tracked weight and runtime allocations.
 With `--mmap`, device-backed mappings count toward these budgets at their full
 mapped-file size, once per device buffer even when multiple parameter blocks
 share it. Mappings retained in the loader cache continue to count.
@@ -194,7 +197,7 @@ other than `diffusion` move to another GPU, starting from the lowest priority in
 budget holds all of its weights and compute reserve, and it then runs there and
 keeps its weights there. Components with an explicit `--backend` assignment are
 not moved. A GPU exposed by several backends, such as CUDA and Vulkan, counts
-once.
+once. Auto-fit prefers CUDA when both CUDA and Vulkan expose the same GPU.
 
 Hires model upscaling shares the runtime budget and can reclaim idle weight
 copies from other components. Weights used by active computation or pending
@@ -210,10 +213,9 @@ components to another GPU even when a split layout would fit; use
 For example, a diffusion model whose full weights exceed the main GPU's budget
 keeps the weights that fit on the GPU and stores the rest in RAM. Automatic graph
 segmentation then loads the required weights for each segment.
-`--disable-segmented-compute` still disables segmentation. Compute reserves are
-estimates. Actual segment weights, compute buffers and caches must still fit the
-runner's capacity checks, so not every resolution or frame count is guaranteed to
-fit, and auto-fit does not change a component to CPU computation solely because
+`--disable-segmented-compute` still disables segmentation. Actual segment weights,
+compute buffers and caches must fit in device memory and within any configured
+VRAM limit. Auto-fit does not change a component to CPU computation solely because
 its full weights exceed VRAM.
 If a VAE decode fails, decoding retries with spatial tiling even when `--auto-fit`
 is off; supported video decoders try temporal tiling first and can then add
@@ -223,7 +225,7 @@ spatial tiling. Spatial retries use half-size tiles along each latent dimension.
 
 `--conv-direct` defaults to `auto` and accepts module assignments for
 `diffusion`, `vae` (including preview VAE), and `controlnet`, using the same
-aliases and precedence rules as `--flash-attn`:
+aliases and precedence rules as `--attn-type`:
 
 ```shell
 sd-cli -m model.safetensors -p "a cat" --conv-direct auto,vae=off
@@ -267,48 +269,102 @@ Library callers can set the `conv_direct_mode` context-option key with
 `sd_opt_set_string()` to the same string; unset or empty selects `auto` while honoring legacy true
 flags. The context copies the string.
 
-## Flash attention (`--flash-attn on|off|auto`)
+## Attention type (`--attn-type`)
 
-`--flash-attn` defaults to `auto`. Selection happens while creating the model
-context, before inference, and is cached once per compute backend in that context.
-Parameter-storage backends are not benchmarked.
+`--attn-type` selects the attention implementation for each module and defaults
+to `auto`:
 
-The option also accepts module assignments, using the same module aliases as
+| Value | Meaning |
+| --- | --- |
+| `auto` | Flash attention when the backend supports it (see probing below), otherwise ordinary attention. Never selects quantized attention. |
+| `flash` | Request flash attention. Unsupported attention operations still fall back to ordinary attention. |
+| `sage` | CUDA [SageAttention](sage_attention.md) in the diffusion model. |
+| `int8` (alias `i8`) | CUDA [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
+| `sol` | CUDA Sol-Attn for compatible diffusion attention layers, with flash attention fallback. |
+| `spark` | CUDA [Spark-Attn](performance.md#spark-attn) for long video sequences. |
+| `off` | Ordinary attention. |
+
+The option accepts module assignments with the same module aliases as
 `--backend`:
 
 ```shell
-sd-cli -m model.safetensors -p "a cat" --flash-attn auto,te=off,vae=on
-sd-cli -m model.safetensors -p "a cat" --flash-attn off,diffusion=auto
+sd-cli -m model.safetensors -p "a cat" --attn-type auto,te=off,vae=flash
+sd-cli -m model.safetensors -p "a cat" --attn-type int8
+sd-cli -m model.safetensors -p "a cat" --attn-type auto,diffusion=sage,te=off
 ```
-
 
 Supported modules are `diffusion`, `te`, `clip_vision`, `vae`, `controlnet`, and
 `audio_encoder`. Modules without an assignment use the default (`auto` if no
-default is supplied). A bare mode or `all=`, `default=`, or `*=` sets the default;
-module-specific settings take precedence regardless of their position. Within
-one assignment string, the last setting for the same module or default wins.
-Repeating `--flash-attn` replaces the entire previous string.
+default is supplied). A bare value or `all=`, `default=`, or `*=` sets the default;
+module-specific settings take precedence regardless of their position, and the
+last setting for the same module or default wins. `sage`, `int8`, `sol`, and `spark` are
+diffusion-only settings. A bare default applies to the diffusion model,
+including the high-noise model, and other modules use `auto`. Assignments such
+as `te=sol` are rejected. Layers that `sage` or `int8` cannot handle use flash
+attention; both kernels need CUDA devices on which `auto`
+selects flash attention anyway. The local window attention of the RelayVSR
+diffusion model keeps its dedicated CUDA window kernel under `sage` and `int8`,
+because it is faster than quantized attention over gathered, masked tiles. Context creation does not load models, so it
+succeeds even if the selected quantized attention is unavailable on the device
+or build; loading the diffusion model, normally in the first generation call,
+then fails.
 
-Only modules set to `auto` need backend probing. An explicit `on` or `off` for
-one module does not change another module's decision, even when they share a
-backend. Modules without configurable attention are rejected instead of silently
-ignoring their settings.
+`sol` is selected per layer. It uses BF16 block summaries for routing and
+approximation, and the same QK and PV quantization as `int8` for the selected
+blocks. The current kernel requires unmasked, noncausal
+attention with F32 Q/K/V, equal sequence lengths and head counts, and head
+dimension 128. This includes video self-attention in Wan 2.1 and LTX 2.3,
+joint attention in FLUX.1, and the main MiniMax H3 transformer. It runs on
+NVIDIA SM80 or newer with CUDA 12 or newer and a matching compiled target.
+Other layers and devices use flash attention where available. For
+[MiniMax H3](../models/minimax_h3.md#sol-attn), sd.cpp can retry
+with tiled flash attention if the full Sol-Attn graph exceeds the device memory
+budget.
 
-- `on` requests flash attention for all models. Unsupported attention operations
-  still fall back to ordinary attention.
-- `off` disables flash attention, including the flash-attention fallback from
-  SageAttention. SageAttention itself remains controlled by `--sage-attn`.
-- `auto` enables CPU and supported CUDA MMA configurations without timing a
-  benchmark. CUDA uses both the device's capability and the compiled GGML
-  architectures. HIP also skips timing on known CDNA MFMA architectures
-  (`gfx908`, `gfx90a`, `gfx940`/`gfx941`/`gfx942`, `gfx950`) and RDNA 3/3.5/4
-  WMMA architectures (`gfx11xx`/`gfx12xx`). The CDNA shortcut requires
-  `GGML_HIP_MMQ_MFMA` to be enabled at build time. All shortcuts still check
-  support for the FA probe graph. Vulkan devices whose description identifies
-  NVIDIA RTX hardware (GeForce RTX, TITAN RTX, Quadro RTX and professional RTX)
-  also skip timing. This is a device-name heuristic and needs no CUDA runtime.
-  Unsupported graphs are disabled; other configurations, including older or
-  unknown HIP architectures and other Vulkan devices, are benchmarked.
+Repeated `--attn-type` options and the aliases below are merged in command-line
+order: each one is appended to the previous assignments, so later defaults and
+later module assignments override earlier ones, while a module assignment is not
+reset by a later bare default.
+
+| Alias | Equivalent |
+| --- | --- |
+| `--flash-attn X` | `--attn-type X` with `on` mapped to `flash`, including module assignments (`--flash-attn auto,te=off,vae=on` becomes `auto,te=off,vae=flash`) |
+| `--sage-attn` | `--attn-type diffusion=sage` |
+| `--fa` (deprecated, warns) | `--attn-type flash` |
+| `--diffusion-fa` (deprecated, warns) | `--attn-type off,diffusion=flash` |
+
+Two behaviors differ from the former independent flags. Repeating
+`--flash-attn` used to replace the whole previous string and now merges with it.
+`--sage-attn` and `--flash-attn` used to be independent; now the later option
+wins for the diffusion model when both set it. For example,
+`--sage-attn --flash-attn off` keeps SageAttention for the diffusion model
+(the bare `off` does not reset the `diffusion=sage` assignment) and uses flash
+attention for unsupported layers, while
+`--sage-attn --flash-attn off,diffusion=off` disables both.
+
+Selection happens when a module is loaded, before its first inference, and is
+cached once per compute backend in that context. Parameter-storage backends are
+not benchmarked. Only modules that resolve to `auto`, `sage`, or `int8` need
+backend probing. An explicit `flash` or `off` for one module does not change
+another module's decision, even when they share a backend. Modules without
+configurable attention are rejected instead of silently ignoring their settings.
+
+`auto` enables CPU and supported CUDA MMA configurations without timing a
+benchmark. CUDA uses both the device's capability and the compiled GGML
+architectures. HIP also skips timing on known CDNA MFMA architectures
+(`gfx908`, `gfx90a`, `gfx940`/`gfx941`/`gfx942`, `gfx950`) and RDNA 3/3.5/4
+WMMA architectures (`gfx11xx`/`gfx12xx`). The CDNA shortcut requires
+`GGML_HIP_MMQ_MFMA` to be enabled at build time. All shortcuts still check
+support for the FA probe graph. Vulkan devices whose description identifies
+NVIDIA RTX hardware (GeForce RTX, TITAN RTX, Quadro RTX and professional RTX)
+also skip timing. This is a device-name heuristic and needs no CUDA runtime.
+Metal devices skip timing as well: only Apple GPUs support the FA probe graph
+there, and on them the two timed graphs are too small to separate the paths
+reliably, while at image sizes flash attention is faster and uses less memory.
+Like the other shortcuts, this skips the benchmark's output check too; the
+checks described below apply only to benchmarked configurations.
+Unsupported graphs are disabled; other configurations, including older or
+unknown HIP architectures and other Vulkan devices, are benchmarked.
 
 The probe compares ordinary and flash attention through the same attention
 builder used by models, including layout conversion and F16 conversion. It uses
@@ -322,26 +378,17 @@ starting new measurement pairs after one second of measured computation;
 backend initialization, warmup and an in-flight pair can take longer.
 
 Different modules can select different results. A multi-device model enables
-flash attention only if all of its compute devices select `on`, preserving the
+flash attention only if all of its compute devices select it, preserving the
 model's existing single boolean setting. This conservative rule also covers
 row-split configurations, which can fall back to layer split during initialization.
 
-`--fa` and `--diffusion-fa` are deprecated and emit a warning when used.
-Use `--flash-attn on` and `--flash-attn off,diffusion=on`, respectively.
-Both aliases write the same mode string as `--flash-attn`; the last occurrence
-of any of these options wins. Library callers
-can set the `flash_attn_mode` context-option key with `sd_opt_set_string()`
-to the same string, including
-`"on"`, `"off"`, `"auto"`, or `"auto,te=off,vae=on"`.
-An unset or empty string uses automatic selection unless a
-legacy `flash_attn` or `diffusion_flash_attn` boolean is set. The context copies
-the string; no new enum is required.
-
-```shell
-sd-cli -m model.safetensors -p "a cat" --flash-attn auto
-sd-cli -m model.safetensors -p "a cat" --flash-attn off
-```
-
+Library callers set the `attn_type` context-option key with `sd_opt_set_string()`
+to the same string, for example `"int8"` or `"auto,diffusion=sage,te=off"`; the
+context copies the string. The former keys remain supported when `attn_type` is
+unset or empty: `flash_attn_mode` (`on|off|auto` with module assignments),
+the legacy `flash_attn` and `diffusion_flash_attn` booleans, and `sage_attn`
+(diffusion SageAttention). When `attn_type` is set, those keys are ignored and
+context creation logs a warning.
 
 ## Modules
 
@@ -442,14 +489,14 @@ weight takes the highest location on its chain with free capacity, leaving a
 2 GiB compute reserve on GPUs, without releasing resident weights. Weights that
 do not fit load on first use.
 
-Weights with an immediately applied LoRA follow the same chain. Releasing a
+Weights with a merged LoRA follow the same chain. Releasing a
 merged weight to disk discards the merge, and the next use merges again. When
-immediate LoRA application stages a separate compute copy of shared weights,
+LoRA merging stages a separate compute copy of shared weights,
 the unmerged originals also follow the chain; if no location can hold them,
 compute copies load from the model file. Later LoRA variants reuse cached
 originals when available. When merged copies are released from the GPU,
 available RAM can cache them for later use unless the weights prefer disk.
-During a batched immediate merge, disk-resident weights can use temporary RAM
+During a batched LoRA merge, disk-resident weights can use temporary RAM
 to retain their merged values until the graph's weights are ready.
 
 Per-module assignments can be mixed:

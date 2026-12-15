@@ -64,9 +64,9 @@ endif()
 
 add_executable(${TARGET}
     ../common/common.cpp
+    ../common/dgl_model_sources.cpp
     ../common/log.cpp
     ../common/media_io.cpp
-    ../common/media_metadata.cpp
     main.cpp
     server_access.cpp
     runtime.cpp
@@ -103,18 +103,24 @@ foreach(RECIPE_FILE IN LISTS BUILTIN_RECIPE_FILES)
     string(APPEND SD_BUILTIN_RECIPES "R\"recipes(${RECIPE_JSON})recipes\",\n")
 endforeach()
 configure_file(recipes_builtin.h.in "${CMAKE_CURRENT_BINARY_DIR}/recipes_builtin.h" @ONLY)
+
+set(DGL_TEMPLATES_DIR "${PROJECT_SOURCE_DIR}/dgl-templates")
+file(GLOB_RECURSE BUILTIN_DGL_TEMPLATE_FILES RELATIVE "${DGL_TEMPLATES_DIR}"
+    CONFIGURE_DEPENDS "${DGL_TEMPLATES_DIR}/*.dgl")
+list(LENGTH BUILTIN_DGL_TEMPLATE_FILES SD_BUILTIN_DGL_TEMPLATE_COUNT)
+set(SD_BUILTIN_DGL_TEMPLATES "")
+foreach(TEMPLATE_ID IN LISTS BUILTIN_DGL_TEMPLATE_FILES)
+    set(TEMPLATE_FILE "${DGL_TEMPLATES_DIR}/${TEMPLATE_ID}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${TEMPLATE_FILE}")
+    file(READ "${TEMPLATE_FILE}" TEMPLATE_SOURCE)
+    string(APPEND SD_BUILTIN_DGL_TEMPLATES "        {\"${TEMPLATE_ID}\"sv, R\"SD_DGL_TEMPLATE(${TEMPLATE_SOURCE})SD_DGL_TEMPLATE\"sv},\n")
+endforeach()
+configure_file(dgl_templates_builtin.h.in "${CMAKE_CURRENT_BINARY_DIR}/dgl_templates_builtin.h" @ONLY)
 target_include_directories(${TARGET} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 install(TARGETS ${TARGET} RUNTIME)
 target_link_libraries(${TARGET} PRIVATE stable-diffusion ${CMAKE_THREAD_LIBS_INIT})
-if(SD_WEBP)
-    target_compile_definitions(${TARGET} PRIVATE SD_USE_WEBP)
-    target_link_libraries(${TARGET} PRIVATE webp libwebpmux)
-endif()
-if(SD_WEBM)
-    target_compile_definitions(${TARGET} PRIVATE SD_USE_WEBM)
-    target_link_libraries(${TARGET} PRIVATE webm)
-endif()
+sd_add_download(${TARGET})
 
 # due to httplib; it contains a pragma for MSVC, but other things need explicit flags
 if(WIN32 AND NOT MSVC)

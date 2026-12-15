@@ -473,6 +473,56 @@ namespace SD_CUDA_NAMESPACE {
             }
         }
 
+        static bool run_i8_dot(CUDAStream stream, const void* weight, const int8_t* input, int32_t* output, int64_t k, int64_t n, int64_t rows) {
+            const dim3 grid(unsigned(std::min<int64_t>((n + 31) / 32, 65535)), unsigned(std::min<int64_t>((rows + 31) / 32, 65535)));
+            mul_mat_i8_dot<<<grid, dim3(16, 16), 0, stream>>>(static_cast<const int*>(weight),
+                                                              reinterpret_cast<const int*>(input), output, k / 4, n, rows);
+            return cuda_last_error() == cuda_success;
+        }
+
+#if !defined(SD_CUDA_VENDOR_MUSA)
+        static void* i8_blas_handle(ggml_backend_t backend) {
+            auto reg   = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            auto query = reinterpret_cast<ggml_ext_gpu_blas_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_gpu_blas_v1"));
+            return query ? query(backend) : nullptr;
+        }
+
+        static bool run_i8_blas(const ggml_ext_gpu_context& context, void* handle, const void* weight, const int8_t* input, int32_t* output, int64_t k, int64_t n, int64_t rows, int64_t padded) {
+            if (!handle)
+                return false;
+            auto stream = static_cast<CUDAStream>(context.stream);
+#if defined(SD_CUDA_VENDOR_HIP)
+            const HipI8Gemm gemm{int(n), int(padded), int(k), weight, input, output, static_cast<hipblasHandle_t>(handle), stream};
+#ifdef SD_HIP_I8_LT
+            const auto lt_status = hip_i8_gemm_lt(context.device, gemm);
+            if (!hip_i8_gemm_unsupported(lt_status))
+                return lt_status == HIPBLAS_STATUS_SUCCESS && cuda_last_error() == cuda_success;
+            const auto lt_error = cuda_last_error();
+            if (lt_error != cuda_success && lt_error != hipErrorNotSupported)
+                return false;
+#endif
+            const auto status                  = gemm.run_hipblas();
+            const bool success                 = status == HIPBLAS_STATUS_SUCCESS;
+            const bool unsupported             = hip_i8_gemm_unsupported(status);
+            constexpr auto runtime_unsupported = hipErrorNotSupported;
+#else
+            const int32_t alpha = 1, beta = 0;
+            const auto status                  = cublasGemmEx(static_cast<cublasHandle_t>(handle), CUBLAS_OP_T, CUBLAS_OP_N,
+                                                              int(n), int(padded), int(k), &alpha,
+                                                              weight, CUDA_R_8I, int(k), input, CUDA_R_8I, int(k),
+                                                              &beta, output, CUDA_R_32I, int(n), CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            const bool success                 = status == CUBLAS_STATUS_SUCCESS;
+            const bool unsupported             = status == CUBLAS_STATUS_NOT_SUPPORTED || status == CUBLAS_STATUS_ARCH_MISMATCH;
+            constexpr auto runtime_unsupported = cudaErrorNotSupported;
+#endif
+            const auto error = cuda_last_error();
+            if (success)
+                return error == cuda_success;
+            return unsupported && (error == cuda_success || error == runtime_unsupported) &&
+                   run_i8_dot(stream, weight, input, output, k, n, rows);
+        }
+#endif
+
         static __global__ void decode_w4a8(const uint8_t* packed, const float* codebook, const uint8_t* scales, int8_t* decoded, int64_t groups) {
             const int64_t stride = int64_t(blockDim.x) * gridDim.x;
             for (int64_t g = int64_t(blockDim.x) * blockIdx.x + threadIdx.x; g < groups; g += stride) {
@@ -502,6 +552,28 @@ namespace SD_CUDA_NAMESPACE {
                 static_cast<const uint8_t*>(op.weight->data) + first * (op.k() / 2),
                 static_cast<const float*>(op.codebook->data),
                 static_cast<const uint8_t*>(op.relative_scale->data) + first * groups_per_col, decoded, groups);
+            return cuda_last_error();
+        }
+
+        // Signed-nibble W4A4 weights decode exactly like the int8 model's
+        // weight bytes; the column scale stays separate, as for W4A8.
+        static __global__ void decode_w4a4(const uint32_t* __restrict__ packed, uint64_t* __restrict__ decoded, int64_t quads) {
+            const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= quads) {
+                return;
+            }
+            auto pair = [](uint32_t byte) {
+                const uint32_t lo = byte & 15, hi = (byte >> 4) & 15;
+                return uint64_t(uint8_t(int((lo ^ 8) - 8))) | (uint64_t(uint8_t(int((hi ^ 8) - 8))) << 8);
+            };
+            const uint32_t b = packed[i];
+            decoded[i]       = pair(b) | (pair(b >> 8) << 16) | (pair(b >> 16) << 32) | (pair(b >> 24) << 48);
+        }
+
+        static CUDAError decode_w4a4_weights(const SDI8Operation& op, int8_t* decoded, CUDAStream stream) {
+            const int64_t quads = op.k() * op.weight->ne[1] / 8;
+            decode_w4a4<<<unsigned((quads + 255) / 256), 256, 0, stream>>>(
+                reinterpret_cast<const uint32_t*>(op.weight->data), reinterpret_cast<uint64_t*>(decoded), quads);
             return cuda_last_error();
         }
 
@@ -743,24 +815,26 @@ namespace SD_CUDA_NAMESPACE {
             total += (bytes + 255) / 256 * 256;
             return offset;
         }
-        static ggml_status prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void*) {
-            const auto* dst = nodes[count - 1];
-            SDI8Operation op;
-            const bool mat = sd_ggml_i8_describe(nodes[0], &op);
-            auto* p        = new Plan{};
-            *state         = p;
-            auto device    = ggml_backend_get_device(backend);
-            p->device      = cuda_device_info(device);
-            p->kind        = !mat ? QUANTIZE : count == 3              ? (dst->op == GGML_OP_ADD ? GATED_RESIDUAL : SWIGLU_QUANTIZE)
-                                           : count == 1                ? MAT
-                                           : dst->op == GGML_OP_CONCAT ? CONCAT
-                                                                       : GATED;
-            p->k           = mat ? op.k() : dst->ne[0];
-            p->n           = mat ? nodes[0]->ne[0] : 0;
-            p->rows        = mat ? ggml_nrows(nodes[0]) : ggml_nrows(dst->src[0]);
-            p->padded      = (p->rows + 3) / 4 * 4;
-            p->group       = mat ? op.group_size : 0;
-            p->situ        = (p->kind == GATED || p->kind == SWIGLU_QUANTIZE) && ggml_get_glu_op(nodes[1]) == GGML_GLU_OP_SITU;
+        static ggml_status prepare_impl(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void*, const SDI8Operation* w4op) {
+            const auto* dst  = nodes[count - 1];
+            SDI8Operation op = {};
+            const bool mat   = w4op ? true : sd_ggml_i8_describe(nodes[0], &op);
+            if (w4op)
+                op = *w4op;
+            auto* p     = new Plan{};
+            *state      = p;
+            auto device = ggml_backend_get_device(backend);
+            p->device   = cuda_device_info(device);
+            p->kind     = !mat ? QUANTIZE : count == 3              ? (dst->op == GGML_OP_ADD ? GATED_RESIDUAL : SWIGLU_QUANTIZE)
+                                        : count == 1                ? MAT
+                                        : dst->op == GGML_OP_CONCAT ? CONCAT
+                                                                    : GATED;
+            p->k        = mat ? op.k() : dst->ne[0];
+            p->n        = mat ? nodes[0]->ne[0] : 0;
+            p->rows     = mat ? ggml_nrows(nodes[0]) : ggml_nrows(dst->src[0]);
+            p->padded   = (p->rows + 3) / 4 * 4;
+            p->group    = mat ? op.group_size : 0;
+            p->situ     = (p->kind == GATED || p->kind == SWIGLU_QUANTIZE) && ggml_get_glu_op(nodes[1]) == GGML_GLU_OP_SITU;
             if (!mat)
                 sd_ggml_convrot_describe(dst, &p->group);
             size_t total = 0;
@@ -1031,17 +1105,19 @@ namespace SD_CUDA_NAMESPACE {
                 up, stride, stride, xs, ws, nullptr, 0.f, 1.f, 0.f, nullptr, nullptr);
             return cuda_last_error();
         }
-        static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*) {
+        static ggml_status execute_impl(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*, const SDI8Operation* w4op) {
             const auto& p = *static_cast<const Plan*>(state);
             ggml_ext_gpu_context context;
             if (!cuda_context(execution->backend, &context) || context.device != p.device.device)
                 return GGML_STATUS_FAILED;
-            auto stream     = static_cast<CUDAStream>(context.stream);
-            auto* scratch   = execution->workspace ? static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace)) : nullptr;
-            auto scratch_at = [scratch](size_t offset) { return scratch ? scratch + offset : nullptr; };
-            auto* dst       = nodes[count - 1];
-            SDI8Operation op;
-            const bool mat       = sd_ggml_i8_describe(nodes[0], &op);
+            auto stream      = static_cast<CUDAStream>(context.stream);
+            auto* scratch    = execution->workspace ? static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace)) : nullptr;
+            auto scratch_at  = [scratch](size_t offset) { return scratch ? scratch + offset : nullptr; };
+            auto* dst        = nodes[count - 1];
+            SDI8Operation op = {};
+            const bool mat   = w4op ? true : sd_ggml_i8_describe(nodes[0], &op);
+            if (w4op)
+                op = *w4op;
             const auto* residual = p.kind == GATED_RESIDUAL ? residual_input(nodes[1], dst) : nullptr;
             bool alias           = false;
             for (int i = 0; i < count; ++i)
@@ -1091,7 +1167,12 @@ namespace SD_CUDA_NAMESPACE {
                 if (error != cuda_success || cuda_last_error() != cuda_success)
                     return GGML_STATUS_FAILED;
                 const auto* weight = static_cast<const int8_t*>(op.weight->data);
-                if (op.codebook && !p.chunk_cols) {
+                if (op.w4a4 && !p.chunk_cols) {
+                    auto* decoded = reinterpret_cast<int8_t*>(scratch_at(p.decoded_weight));
+                    if (decode_w4a4_weights(op, decoded, stream) != cuda_success)
+                        return GGML_STATUS_FAILED;
+                    weight = decoded;
+                } else if (op.codebook && !p.chunk_cols) {
                     auto* decoded = reinterpret_cast<int8_t*>(scratch_at(p.decoded_weight));
                     if (decode_w4a8_weights(op, decoded, 0, p.n, stream) != cuda_success)
                         return GGML_STATUS_FAILED;
@@ -1124,39 +1205,15 @@ namespace SD_CUDA_NAMESPACE {
                         return status;
                 } else
 #endif
-                    if (!p.use_blas) {
-                    const dim3 grid(unsigned(std::min<int64_t>((p.n + 31) / 32, 65535)), unsigned(std::min<int64_t>((p.rows + 31) / 32, 65535)));
-                    mul_mat_i8_dot<<<grid, dim3(16, 16), 0, stream>>>(reinterpret_cast<const int*>(weight),
-                                                                      reinterpret_cast<const int*>(quant), accum, p.k / 4, p.n, p.rows);
-                    if (cuda_last_error() != cuda_success)
-                        return GGML_STATUS_FAILED;
-                }
 #if !defined(SD_CUDA_VENDOR_MUSA)
-                else {
-                    auto reg        = ggml_backend_dev_backend_reg(ggml_backend_get_device(execution->backend));
-                    auto blas_query = reinterpret_cast<ggml_ext_gpu_blas_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_gpu_blas_v1"));
-                    auto handle     = blas_query ? blas_query(execution->backend) : nullptr;
-                    if (!handle)
+                    if (p.use_blas) {
+                    if (!run_i8_blas(context, i8_blas_handle(execution->backend), weight, quant, accum, p.k, p.n, p.rows, p.padded))
                         return GGML_STATUS_FAILED;
-#if defined(SD_CUDA_VENDOR_HIP)
-                    const HipI8Gemm gemm{int(p.n), int(p.padded), int(p.k), weight, quant, accum,
-                                         static_cast<hipblasHandle_t>(handle), stream};
-#ifdef SD_HIP_I8_LT
-                    if (!hip_i8_gemm_lt(context.device, gemm) && gemm.run_hipblas() != HIPBLAS_STATUS_SUCCESS)
-#else
-                    if (gemm.run_hipblas() != HIPBLAS_STATUS_SUCCESS)
+                } else
 #endif
-#else
-                    const int32_t alpha = 1, beta = 0;
-                    const auto status = cublasGemmEx(static_cast<cublasHandle_t>(handle), CUBLAS_OP_T, CUBLAS_OP_N,
-                                                     int(p.n), int(p.padded), int(p.k), &alpha,
-                                                     weight, CUDA_R_8I, int(p.k), quant, CUDA_R_8I, int(p.k),
-                                                     &beta, accum, CUDA_R_32I, int(p.n), CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                    if (status != CUBLAS_STATUS_SUCCESS)
-#endif
-                        return GGML_STATUS_FAILED;
+                    if (!run_i8_dot(stream, weight, quant, accum, p.k, p.n, p.rows)) {
+                    return GGML_STATUS_FAILED;
                 }
-#endif
                 const auto* values = reinterpret_cast<const float*>(accum);
                 if (p.kind == SWIGLU_QUANTIZE) {
                     if (p.fused_activation)
@@ -1201,6 +1258,52 @@ namespace SD_CUDA_NAMESPACE {
                 error = cuda_copy_async(dst->data, output, ggml_nbytes(dst), stream);
             return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
+
+        static ggml_status prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void* user_data) {
+            return prepare_impl(backend, nodes, count, state, workspace, user_data, nullptr);
+        }
+        static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void* user_data) {
+            return execute_impl(execution, nodes, count, state, user_data, nullptr);
+        }
+#if defined(SD_CUDA_VENDOR_HIP)
+        static bool w4a4_forced() {
+            static const bool forced = [] { const char* v = std::getenv("GGML_CUDA_W4_FORCE_DP4A"); return v && std::atoi(v); }();
+            return forced;
+        }
+        static bool describe_w4a4(const ggml_tensor* node, SDI8Operation* op) {
+            SDW4Operation w4;
+            if (!sd_ggml_w4_describe(node, &w4) || w4.input->type != GGML_TYPE_I8)
+                return false;
+            *op = {w4.weight, w4.input, nullptr, w4.weight_scale, w4.bias, 0, true, nullptr, nullptr, true};
+            return true;
+        }
+        static bool w4a4_supports(ggml_backend_dev_t device, const ggml_tensor* node, void*) {
+            SDI8Operation op;
+            if (w4a4_forced() || !describe_w4a4(node, &op) || !aligned(node) || !aligned(op.weight, 8) || !aligned(op.input, 8))
+                return false;
+            const int64_t k = op.k(), n = node->ne[0], rows = ggml_nrows(node);
+            const auto info = cuda_device_info(device);
+            // Without BLAS the whole matrix would be expanded only to feed the
+            // generic INT8 dot kernel; the packed DP4A kernel is faster there.
+            // Bound the decode buffer so large shapes stay on that path too.
+            constexpr size_t max_decode_bytes = 96 * 1024 * 1024;
+            return k % 64 == 0 && k <= INT_MAX && n <= INT_MAX && rows <= INT_MAX - 3 &&
+                   size_t(k) * size_t(n) <= max_decode_bytes && info.device >= 0 &&
+                   blas_supported(device, info, n);
+        }
+        static ggml_status w4a4_prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void* user_data) {
+            SDI8Operation op;
+            if (!describe_w4a4(nodes[0], &op))
+                return GGML_STATUS_FAILED;
+            return prepare_impl(backend, nodes, count, state, workspace, user_data, &op);
+        }
+        static ggml_status w4a4_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void* user_data) {
+            SDI8Operation op;
+            if (!describe_w4a4(nodes[0], &op))
+                return GGML_STATUS_FAILED;
+            return execute_impl(execution, nodes, count, state, user_data, &op);
+        }
+#endif
 
 #if defined(SD_CUDA_VENDOR_HIP)
         struct SplitConvrotPlan {
@@ -1251,9 +1354,7 @@ namespace SD_CUDA_NAMESPACE {
             ggml_ext_gpu_context context;
             if (!cuda_context(execution->backend, &context))
                 return GGML_STATUS_FAILED;
-            auto reg        = ggml_backend_dev_backend_reg(ggml_backend_get_device(execution->backend));
-            auto blas_query = reinterpret_cast<ggml_ext_gpu_blas_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_gpu_blas_v1"));
-            auto handle     = blas_query ? static_cast<hipblasHandle_t>(blas_query(execution->backend)) : nullptr;
+            auto handle = i8_blas_handle(execution->backend);
             if (!handle)
                 return GGML_STATUS_FAILED;
 
@@ -1262,15 +1363,8 @@ namespace SD_CUDA_NAMESPACE {
             auto* gate_accum  = reinterpret_cast<int32_t*>(scratch);
             auto* up_accum    = gate_accum + p.n * p.padded;
             const auto* input = static_cast<const int8_t*>(gate.input->data);
-            auto gemm         = [&](const SDI8Operation& op, int32_t* output) {
-                const HipI8Gemm g{int(p.n), int(p.padded), int(p.k), op.weight->data, input, output, handle, stream};
-#ifdef SD_HIP_I8_LT
-                if (hip_i8_gemm_lt(context.device, g))
-                    return true;
-#endif
-                return g.run_hipblas() == HIPBLAS_STATUS_SUCCESS;
-            };
-            if (!gemm(gate, gate_accum) || !gemm(up, up_accum))
+            if (!run_i8_blas(context, handle, gate.weight->data, input, gate_accum, p.k, p.n, p.rows, p.padded) ||
+                !run_i8_blas(context, handle, up.weight->data, input, up_accum, p.k, p.n, p.rows, p.padded))
                 return GGML_STATUS_FAILED;
 
             bool alias = false;
@@ -1355,6 +1449,19 @@ namespace SD_CUDA_NAMESPACE {
         desc.prepare   = sd_i8_cuda::split_convrot_prepare;
         desc.execute   = sd_i8_cuda::split_convrot_execute;
         desc.destroy   = sd_i8_cuda::split_convrot_destroy;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#endif
+#if defined(SD_CUDA_VENDOR_HIP)
+        desc.name      = "sd.linear_w4a4." SD_CUDA_NAME ".v1";
+        desc.custom_op = sd_ggml_w4_op();
+        desc.priority  = 200;
+        desc.supports  = sd_i8_cuda::w4a4_supports;
+        desc.preferred = nullptr;
+        desc.match     = nullptr;
+        desc.optimize  = nullptr;
+        desc.prepare   = sd_i8_cuda::w4a4_prepare;
+        desc.execute   = sd_i8_cuda::w4a4_execute;
+        desc.destroy   = sd_i8_cuda::destroy;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 #endif
     }

@@ -6,6 +6,10 @@
 #include <cstdint>
 
 namespace sd_hip {
+    inline bool hip_i8_gemm_unsupported(hipblasStatus_t status) {
+        return status == HIPBLAS_STATUS_NOT_SUPPORTED || status == HIPBLAS_STATUS_ARCH_MISMATCH;
+    }
+
     struct HipI8Gemm {
         int n, rows, k;
         const void* weight;
@@ -28,7 +32,7 @@ namespace sd_hip {
     };
 
 #ifdef SD_HIP_I8_LT
-    bool hip_i8_gemm_lt(int device, const HipI8Gemm& gemm);
+    hipblasStatus_t hip_i8_gemm_lt(int device, const HipI8Gemm& gemm);
 #endif
 }
 

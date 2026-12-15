@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <variant>
 #include <vector>
 
 
@@ -42,6 +43,13 @@ struct AsyncJobProgress {
     std::chrono::steady_clock::time_point finished{};
 };
 
+struct DglJobInput {
+    std::string name;
+    std::variant<std::string, std::vector<uint8_t>> value;
+};
+
+std::vector<sd_dgl_input_t> dgl_input_bindings(const std::vector<DglJobInput>& inputs);
+
 struct AsyncGenerationJob {
     std::string id;
     AsyncJobKind kind     = AsyncJobKind::ImgGen;
@@ -56,6 +64,8 @@ struct AsyncGenerationJob {
     ImgGenJobRequest img_gen;
     VidGenJobRequest vid_gen;
     std::string dgl_source;
+    std::vector<DglJobInput> dgl_inputs;
+    bool dgl_allow_download = false;
     json dgl_result_info;
     std::vector<std::string> result_images_b64;
     json result_generation_info;
@@ -98,6 +108,10 @@ std::string make_async_job_id(AsyncJobManager& manager);
 bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job);
 json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job);
 bool parse_native_job_request(const json& body, ServerRuntime& runtime, AsyncGenerationJob& job, std::string& error_message);
+bool decode_native_job_control_video(ServerRuntime& runtime,
+                                     AsyncGenerationJob& job,
+                                     std::string& error_message,
+                                     const sd_ctx_opt_t* model_options = nullptr);
 bool execute_img_gen_job(ServerRuntime& runtime,
                          AsyncGenerationJob& job,
                          std::vector<std::string>& output_images,

@@ -32,12 +32,13 @@ upscaling use explicit DGL workflows. Their former native CLI options and the
 `--ref-video` accepts a frame directory or a video file. Directories retain
 filename order and 24 fps; files are decoded through DGL `video::load` at
 24 fps. Supported embedded audio is retained unless a matching
-`--ref-video-audio` WAV overrides it. `--control-video` accepts the same inputs;
-files are sampled at the generation `--fps` (default 16), without audio, and
-`--video-frames` limits decoding after resampling. Existing VACE frame padding
-is unchanged. File formats are AVI, static/animated WebP, and this project's
-independent-frame VP8 WebM. VP9 and Opus are unsupported; see
-[DGL media I/O](../../docs/dgl.md) for codec and build requirements.
+`--ref-video-audio` file overrides it. `--control-video` accepts the same inputs.
+Files are sampled at the generation `--fps` (default 16), without audio.
+`--video-frames` limits decoding after resampling. The built-in codecs read
+AVI, static or animated WebP, and independent-frame VP8 WebM. With FFmpeg,
+the CLI can also read H.264 MP4 and VP9/Opus WebM, and write MP4.
+See [DGL media input and output](../../docs/dgl.md#media-input-and-output)
+for codec and build requirements and the `SD_FFMPEG_PATH` override.
 
 Logging defaults to `info`. Use `--log-level <level>` to select `debug`, `verbose`,
 `info`, `warn`, or `error` (from most to least detailed). Each level includes
@@ -48,6 +49,44 @@ before execution at debug level (`--log-level debug`).
 
 Run a [DGL program](../../docs/dgl.md) with `sd-cli -M dgl --script program.dgl`.
 DGL mode accepts the same logging options and sends logs to stderr.
+
+DGL previews are off by default. Use `--preview on` (or `true`, `yes`, or
+`1`) to enable them, and `--preview off` (or `none`, `false`, `no`, or `0`)
+to disable them. Use `--preview-path`, `--preview-interval`, and
+`--preview-noisy` to configure the output.
+
+The script selects the preview method. Sampling uses projection by default,
+and `preview(decoder = ...)` uses the supplied decoder. Passing `proj`, `tae`,
+or `vae` to `--preview` enables previews and prints a warning that the script
+selects the method.
+
+See [Automatic DGL model downloads](#automatic-dgl-model-downloads) to fetch
+missing model files.
+
+Use `--dgl-arg NAME=VALUE` to override a variable declared in the script's
+`var` block for one invocation. Repeat the option for different variables.
+
+```sh
+sd-cli -M dgl --script workflow.dgl --dgl-arg seed=123 --dgl-arg 'prompt=a mountain lake' --dgl-arg 'size=[768,1024]'
+```
+
+Strings use the text passed by the shell, so `--dgl-arg prompt=` sets an empty
+string. Other values use DGL literal syntax and must match the default's type.
+For example, use `7.0` for a floating-point value and `'{width=768, height=1024}'`
+for a dictionary. Lists and dictionaries are replaced in full. Unknown and
+duplicate variable names are errors. `--check` validates the script with the
+same overrides used for execution.
+
+Scripts can also declare parameters in `fn main(...)`, such as Web UI form
+scripts with file uploads. Pass each parameter once with `--dgl-input`. Use
+`NAME=TEXT` for a string and `NAME=@PATH` for a file's bytes. Write `NAME=@@TEXT`
+to pass a string that starts with `@`. Missing, unknown, and duplicate inputs
+are errors. `--check` validates the script with the same inputs.
+
+```sh
+sd-cli -M dgl --script dgl/edit-upload.dgl --dgl-input reference=@input/photo.png --dgl-arg 'prompt=make it a watercolor painting'
+```
+
 Weight loading displays a progress bar with transfer speed; sampling displays
 its step progress. Context progress callbacks remain active during loading.
 `--run-once on|off` controls model release after last use and defaults to `on`.
@@ -55,11 +94,16 @@ Image and video generation release each model after its last use as well,
 except for image batches (`-b` greater than 1), which keep models loaded across
 the batch.
 
-`--flash-attn on|off|auto` defaults to `auto`, selecting flash attention for each
-compute backend during context creation. See [Backend selection](../../docs/guides/backend.md#flash-attention---flash-attn-onoffauto)
-for probing behavior.
-Use module assignments such as `--flash-attn auto,te=off,vae=on` to override
-individual modules.
+`--attn-type auto|flash|sage|int8|sol|spark|off` defaults to `auto`, selecting flash
+attention for each compute backend during context creation. `sage` and `int8`
+(alias `i8`) use quantized attention in the diffusion model. `sol` enables
+Sol-Attn on compatible diffusion layers. See the
+[performance guide](../../docs/guides/performance.md#quantized-and-sparse-attention)
+for `spark`, `sage` and `int8` requirements and
+[Backend selection](../../docs/guides/backend.md#attention-type---attn-type) for
+probing behavior and the aliases `--flash-attn`, `--sage-attn`, `--fa`, and
+`--diffusion-fa`. Use module assignments such as `--attn-type auto,te=off,vae=flash`
+to override individual modules.
 
 `--conv-direct on|off|auto` also defaults to `auto`, enabling direct convolution
 on backends with implicit GEMM implementations. Use `--conv-direct auto,vae=off`
@@ -130,3 +174,40 @@ For completely black or white images or videos, NaNs, and the `--linear-scale` /
 Generation outputs embed the core [generation record](../../docs/guides/generation_metadata.md).
 Images retain the native JSON and an additional WebUI-compatible infotext.
 `--disable-image-metadata` omits both from files.
+
+## Automatic DGL model downloads
+
+Pass `--autodl on` to fetch missing files declared with a SHA-256 digest in
+[`# model-source:` comments](../../docs/dgl.md#model-sources) before execution.
+Existing regular files are reused, and `--check` stays offline. HTTPS downloads
+require [OpenSSL support](../../docs/build.md#openssl-support).
+
+Run the SD 1.5 example from the repository root. It downloads to
+`models/checkpoints/` and saves the result under `output/`.
+
+```powershell
+New-Item -ItemType Directory -Force output | Out-Null
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd\sd1-5-txt2img.dgl --autodl on
+```
+
+```sh
+mkdir -p output
+./build/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --autodl on
+```
+
+Downloads can write under the working directory by default. Repeat
+`--allow-download-dir` to authorize additional directories, including the
+target of a linked model directory outside the working directory. Hugging Face
+download hosts are allowed by default. Repeat `--allow-download-host` to
+authorize exact hostnames for trusted mirrors and their redirects.
+
+For private or gated Hugging Face models, set `HF_TOKEN` in the CLI process
+environment to a [Hugging Face access token](https://huggingface.co/docs/hub/en/security-tokens)
+with read access to the repository. Use a `https://huggingface.co/` download URL.
+The token is sent to that HTTPS origin only.
+
+Set `--download-threads N` to control concurrency. Rerun the command to resume
+an interrupted download when the remote server supports byte ranges. Set
+`HTTPS_PROXY` to an HTTP proxy URL such as `http://localhost:8080`, and use
+`NO_PROXY` for direct connections. Both variables accept lowercase spellings.
+Use `SSL_CERT_FILE` to specify a custom CA bundle.

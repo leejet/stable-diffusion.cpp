@@ -99,31 +99,28 @@ The packed runtime activation tensor contains the I8 activation rows and their f
 - CPU provides the portable regular Hadamard, activation quantization, INT8 matrix multiplication, and scale restoration implementations.
 - Metal supports INT8 tensorwise and convrot on Apple silicon (Apple GPU family 7 or newer). It keeps weights in INT8 and rotates and quantizes activations on the GPU. On macOS/iOS 26 or newer, it probes Metal TensorOps `matmul2d` with INT8 inputs and INT32 cooperative results. It combines 1024-product partial sums using wrapping integer addition to preserve exact accumulation on older GPUs, then applies scales and bias in registers. Older systems or unavailable TensorOps pipelines use SIMD-group matrix multiplication: INT8 tiles are converted to FP16, and FP32 partial sums cover at most 256 products before being combined as integers, preserving the I32 accumulation contract. Convrot groups 1, 4, 16, 64, and 256 are supported. These kernels require the patched GGML Metal extension services and are enabled by `SD_METAL=ON`.
 - CUDA uses CUTLASS for eligible shapes when enabled, and cuBLAS for other eligible shapes on Turing and newer. HIP uses hipBLAS or hipBLASLt on supported targets, including RDNA2, RDNA3, RDNA3.5, RDNA4 (`gfx120x`), and CDNA.
-- CUDA, HIP, and MUSA share a tiled INT8 dot-product fallback. It handles devices without INT8 BLAS and projections whose output width is not divisible by four. It uses packed byte-dot instructions where available.
+- CUDA, HIP, and MUSA share a tiled INT8 dot-product fallback. It handles devices without INT8 BLAS, projections whose output width is not divisible by four, and INT8 GEMMs that cuBLAS or hipBLAS explicitly reports as unsupported. It uses packed byte-dot instructions where available.
 - Vulkan supports unrotated rowwise, H64, and H256 activation quantization and packed-activation INT8 matrix multiplication with input widths divisible by 64. It requires integer dot product support and uses cooperative matrices when available. Unsupported configurations use the scheduler's CPU fallback.
 
-`--lora-apply-mode auto` selects immediate merging for INT8 tensorwise models
-on the compute backend without row splitting. Use `--lora-apply-mode at_runtime`
+`--lora-apply-mode auto` selects `merge` for INT8 tensorwise models on the
+compute backend or in CPU RAM (`--offload-to-cpu`) when row splitting is
+inactive. Use `--lora-apply-mode forward`
 to compute each adapter's correction from the original activation and add it to
 the INT8 linear output.
 
-Immediate mode merges an adapter into INT8 tensorwise weights on first use.
+`merge` combines an adapter with INT8 tensorwise weights on first use.
 For convrot weights, sd.cpp rotates the adapter update before adding it to the
 dequantized weights. It then recalculates the weight
 scales and requantizes the result to INT8. The merge runs on the selected
 backend when it supports the operation, with ggml's usual CPU fallback.
 
-Requantizing can drop an adapter's effect entirely. Each row of an INT8 weight
-can only change in steps of its scale, the row's largest magnitude divided by
-127. The original values lie exactly on those steps, so while the row's scale
-stays the same, an update smaller than half a step rounds back to the original
-INT8 value. The scale changes only when the update changes the row's largest
-magnitude; the new scale then moves every value in the row, so small updates
-can shift the result even though each one alone would round away.
-Many adapters, such as distillation LoRAs with small updates, fall below that
-threshold for nearly every weight; immediate mode then produces almost the same
-output as running without the adapter. Larger updates survive only partly. Use
-`--lora-apply-mode at_runtime` when the adapter must match its intended effect.
+The merge uses seeded stochastic rounding. Each merged value rounds to one of
+its two neighboring INT8 values, with probabilities based on its distance to
+those values. This preserves the effect of small updates, such as those in
+distillation LoRAs, on average across the weights. The seed depends on the
+weight name and adapter order, so retries and batch sizes use the same rounding
+sequence. For higher precision, `--lora-apply-mode forward` applies the adapter
+without requantizing the model weights.
 
 The shared CUDA/HIP/MUSA convrot activation paths support H64 and H256.
 
@@ -163,13 +160,15 @@ with a 128 MiB storage-buffer range. The packed weights, activations, scales,
 and FP32 output must still fit their respective bindings. Projections that
 exceed those limits fall back to CPU.
 
-W4A4 uses packed-weight kernels. Eligible CUDA SM80+ shapes can use CUTLASS mixed
-S8 x S4 GEMM. Vulkan uses cooperative matrices where supported and requires a
-logical input width divisible by 64. Use `GGML_CUDA_W4_FORCE_DP4A=1` or
+Eligible W4A4 projections on HIP decode weights into up to 96 MiB of workspace
+for the shared INT8 GEMM path. Larger projections use the packed-weight kernel.
+Eligible CUDA SM80+ shapes can use CUTLASS mixed S8 x S4 GEMM. Vulkan uses
+cooperative matrices where supported and requires a logical input width divisible
+by 64. Use `GGML_CUDA_W4_FORCE_DP4A=1` or
 `GGML_VK_W4_FORCE_DP4A=1` to select packed byte dots for W4A4 on the corresponding
 backend.
 
-LoRA application remains at runtime, using the original unrotated activations
+LoRA uses the `forward` mode with the original unrotated activations
 and logical weight dimensions. Packed weights and their codebook/scale tensors
 are excluded from weight type conversion. `SD_USE_UPSTREAM_GGML` builds reject
 these formats because they require the application extension API.

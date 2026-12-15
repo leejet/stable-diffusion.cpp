@@ -79,7 +79,17 @@ namespace SD_CUDA_NAMESPACE {
         }
     }
 
-    static __global__ void quantize_lora_weights(const int8_t* weight, const float* old_scales, const float* merged, const SDI8LoRARowStats* stats, const uint32_t* flags, float* scales, int8_t* output, int64_t k, int64_t rows, bool scalar) {
+    static __device__ float stochastic_round_lora(float value, uint32_t seed, uint64_t index) {
+        uint32_t bits = seed + uint32_t(index) + uint32_t(index >> 32);
+        bits          = (bits ^ (bits >> 16)) * 0x7feb352du;
+        bits          = (bits ^ (bits >> 15)) * 0x846ca68bu;
+        bits ^= bits >> 16;
+        const float random = float(bits >> 8) * (1.f / 16777216.f);
+        const float lower  = floorf(value);
+        return lower + float(random < value - lower);
+    }
+
+    static __global__ void quantize_lora_weights(const int8_t* weight, const float* old_scales, const float* merged, const SDI8LoRARowStats* stats, const uint32_t* flags, float* scales, int8_t* output, int64_t k, int64_t rows, bool scalar, uint32_t rounding_seed) {
         const bool apply = *flags == SD_I8_LORA_CHANGED;
         for (int64_t row = blockIdx.x; row < rows; row += gridDim.x) {
             const bool changed = apply && (scalar || stats[row].changed);
@@ -89,8 +99,8 @@ namespace SD_CUDA_NAMESPACE {
             for (int64_t col = threadIdx.x; col < k; col += blockDim.x) {
                 const int64_t i = row * k + col;
                 if (changed) {
-                    const int value = scale == 0.f ? 0 : __float2int_rn(merged[i] / scale);
-                    output[i]       = static_cast<int8_t>(max(-127, min(127, value)));
+                    const float value = scale == 0.f ? 0.f : stochastic_round_lora(merged[i] / scale, rounding_seed, i);
+                    output[i]         = static_cast<int8_t>(fmaxf(-127.f, fminf(127.f, value)));
                 } else {
                     output[i] = weight[i];
                 }
@@ -101,7 +111,7 @@ namespace SD_CUDA_NAMESPACE {
     void register_i8_lora_merge(ggml_backend_dev_t device) {
         ggml_ext_kernel_desc desc = {};
         desc.abi_version          = GGML_EXT_ABI_VERSION;
-        desc.name                 = "sd.i8_lora_merge." SD_CUDA_NAME ".v1";
+        desc.name                 = "sd.i8_lora_merge." SD_CUDA_NAME ".v2";
         desc.op                   = GGML_OP_CUSTOM;
         desc.custom_op            = sd_ggml_i8_lora_merge_op();
         desc.priority             = 100;
@@ -138,10 +148,10 @@ namespace SD_CUDA_NAMESPACE {
             const auto scalar         = op.scalar_scale();
             const unsigned row_blocks = unsigned(std::min<int64_t>(rows, 65535));
             const unsigned blocks     = unsigned(std::min<int64_t>((count + lora_threads - 1) / lora_threads, 65535));
-            combine_lora_weights<<<blocks, lora_threads, 0, stream>>>(base, old, diff, merged, k, count, op.group, scalar);
+            combine_lora_weights<<<blocks, lora_threads, 0, stream>>>(base, old, diff, merged, k, count, op.attributes.group, scalar);
             lora_row_stats<<<row_blocks, lora_threads, 0, stream>>>(merged, diff, stats, k, rows);
             lora_merge_summary<<<1, lora_threads, 0, stream>>>(stats, flags, scales, rows, scalar);
-            quantize_lora_weights<<<row_blocks, lora_threads, 0, stream>>>(base, old, merged, stats, flags, scales, output, k, rows, scalar);
+            quantize_lora_weights<<<row_blocks, lora_threads, 0, stream>>>(base, old, merged, stats, flags, scales, output, k, rows, scalar, op.attributes.rounding_seed);
             return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         };
         desc.destroy = [](void*, void*) {};

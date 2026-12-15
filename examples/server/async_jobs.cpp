@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 #include "common/log.h"
@@ -54,19 +55,12 @@ public:
     }
 };
 
-static void preview_callback(int step, int frame_count, const sd_tensor_t* const* tensors, bool is_noisy, void* data) {
-    std::vector<SDImage> views;
-    for (int i = 0; i < frame_count; ++i)
-        views.push_back(tensor_image_view(tensors[i]));
-    SDImage* frames = views.data();
-    (void)is_noisy;
-    if (frame_count <= 0 || frames == nullptr || frames[0].data == nullptr) {
+static void update_job_preview(AsyncGenerationJob& job, const sd_generation_progress_t& progress, const sd_sampling_progress_t& sampling) {
+    if (sampling.denoised.frame_count == 0)
         return;
-    }
-
-    AsyncGenerationJob* job      = static_cast<AsyncGenerationJob*>(data);
-    const SDImage& frame         = frames[0];
-    const sd_preview_info_t info = sd_get_preview_info();
+    const auto frame = tensor_image_view(sampling.denoised.frames[0]);
+    if (!frame.data)
+        return;
 
     auto image_bytes = encode_image_to_vector(EncodedImageFormat::PNG,
                                               frame.data,
@@ -80,28 +74,11 @@ static void preview_callback(int step, int frame_count, const sd_tensor_t* const
     }
 
     std::string b64 = base64_encode(image_bytes);
-    std::lock_guard<std::mutex> lock(job->preview_mutex);
-    job->preview_b64         = std::move(b64);
-    job->preview_step        = step < 0 ? -step : step;
-    job->preview_pass        = info.sample_pass;
-    job->preview_total_steps = info.total_steps;
-}
-
-static void clear_preview_callback() {
-    sd_set_preview_callback(nullptr, "none", 1, false, false, nullptr);
-}
-
-static void set_preview_callback(AsyncGenerationJob& job) {
-    const auto& mode = job.kind == AsyncJobKind::ImgGen ? job.img_gen.preview_mode : job.vid_gen.preview_mode;
-    if (mode == "none")
-        return;
-    int interval = job.kind == AsyncJobKind::ImgGen
-                       ? job.img_gen.preview_interval
-                       : job.vid_gen.preview_interval;
-    if (interval <= 0) {
-        interval = 1;
-    }
-    sd_set_preview_callback(preview_callback, mode.c_str(), interval, true, false, &job);
+    std::lock_guard<std::mutex> lock(job.preview_mutex);
+    job.preview_b64         = std::move(b64);
+    job.preview_step        = int(progress.completed);
+    job.preview_pass        = sampling.sample_pass;
+    job.preview_total_steps = int(progress.total);
 }
 
 static void update_job_progress(AsyncGenerationJob& job, const char* stage, const char* detail = "", int sample_pass = -1, int64_t completed = 0, int64_t total = 0, const char* unit = "") {
@@ -128,50 +105,44 @@ static void finish_job_progress(AsyncGenerationJob& job) {
 
 static void job_progress_callback(const sd_generation_progress_t* progress, void* data) noexcept {
     try {
-        auto& job = *static_cast<AsyncGenerationJob*>(data);
+        auto& job            = *static_cast<AsyncGenerationJob*>(data);
+        const auto* sampling = std::string_view(progress->stage) == "sampling"
+                                   ? static_cast<const sd_sampling_progress_t*>(progress->stage_data)
+                                   : nullptr;
         update_job_progress(job, progress->stage, progress->detail,
-                            progress->sample_pass, progress->completed, progress->total, progress->unit);
+                            sampling ? sampling->sample_pass : -1, progress->completed, progress->total, progress->unit);
+        if (sampling)
+            update_job_preview(job, *progress, *sampling);
     } catch (...) {
         // Progress callbacks must not unwind into the generation context.
     }
 }
 
-class JobCallbacksGuard {
+class JobProgressGuard {
     sd_ctx_t* ctx_;
+    sd_status_t status_;
 
 public:
-    JobCallbacksGuard(sd_ctx_t* ctx, AsyncGenerationJob& job)
+    JobProgressGuard(sd_ctx_t* ctx, AsyncGenerationJob& job)
         : ctx_(ctx) {
-        clear_preview_callback();
-        set_preview_callback(job);
-        sd_set_generation_progress_callback(ctx_, job_progress_callback, &job);
+        sd_progress_options_t options{};
+        options.console_progress = true;
+        if (job.kind == AsyncJobKind::ImgGen)
+            options.preview = {job.img_gen.preview_mode.c_str(), std::max(1, job.img_gen.preview_interval), true, false};
+        else if (job.kind == AsyncJobKind::VidGen)
+            options.preview = {job.vid_gen.preview_mode.c_str(), std::max(1, job.vid_gen.preview_interval), true, false};
+        status_ = sd_ctx_set_progress_callback(ctx_, job_progress_callback, &job, &options);
     }
 
-    ~JobCallbacksGuard() {
-        sd_set_generation_progress_callback(ctx_, nullptr, nullptr);
-        clear_preview_callback();
+    ~JobProgressGuard() {
+        if (status_ == SD_STATUS_OK && sd_ctx_set_progress_callback(ctx_, nullptr, nullptr, nullptr) != SD_STATUS_OK)
+            LOG_WARN("could not clear job progress callback: %s", sd_get_last_error());
     }
 
-    JobCallbacksGuard(const JobCallbacksGuard&)            = delete;
-    JobCallbacksGuard& operator=(const JobCallbacksGuard&) = delete;
-};
+    sd_status_t status() const { return status_; }
 
-class DglJobProgressGuard {
-    sd_dgl_ctx_t* ctx_;
-
-public:
-    DglJobProgressGuard(sd_dgl_ctx_t* ctx, AsyncGenerationJob& job) : ctx_(ctx) {
-        if (sd_dgl_ctx_set_progress_callback(ctx_, job_progress_callback, &job) != SD_STATUS_OK)
-            throw std::runtime_error(sd_dgl_error());
-    }
-
-    ~DglJobProgressGuard() {
-        if (sd_dgl_ctx_set_progress_callback(ctx_, nullptr, nullptr) != SD_STATUS_OK)
-            LOG_WARN("could not clear DGL job progress callback: %s", sd_dgl_error());
-    }
-
-    DglJobProgressGuard(const DglJobProgressGuard&)            = delete;
-    DglJobProgressGuard& operator=(const DglJobProgressGuard&) = delete;
+    JobProgressGuard(const JobProgressGuard&)            = delete;
+    JobProgressGuard& operator=(const JobProgressGuard&) = delete;
 };
 
 const char* async_job_kind_name(AsyncJobKind kind) {
@@ -262,6 +233,7 @@ bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
     job.model.reset();
     job.request_body = nullptr;
     job.dgl_source.clear();
+    job.dgl_inputs.clear();
     job.cancel_requested.store(true);
     job.status       = AsyncJobStatus::Cancelled;
     job.completed_at = unix_timestamp_now_ms();
@@ -298,7 +270,7 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
             {"stage", progress.stage},
             {"detail", progress.detail},
             {"pass", progress.sample_pass},
-            {"completed", progress.total > 0 ? json(progress.completed) : json(nullptr)},
+            {"completed", progress.total > 0 || progress.unit == "bytes" ? json(progress.completed) : json(nullptr)},
             {"total", progress.total > 0 ? json(progress.total) : json(nullptr)},
             {"unit", progress.unit.empty() ? json(nullptr) : json(progress.unit)},
             {"stage_elapsed_ms", std::chrono::duration_cast<std::chrono::milliseconds>(end - progress.stage_started).count()},
@@ -376,7 +348,9 @@ static bool prepare_native_job(ServerRuntime& runtime, AsyncGenerationJob& job, 
     const SDMode mode = job.kind == AsyncJobKind::VidGen ? VID_GEN : IMG_GEN;
     if (job.model) {
         auto model = std::move(job.model);
-        return set_current_model(runtime, std::move(*model), mode, error_message);
+        // Decode against the selected model first, so a clip that fails leaves the current model in place.
+        return decode_native_job_control_video(runtime, job, error_message, model->options.get()) &&
+               set_current_model(runtime, std::move(*model), mode, error_message);
     }
     auto body = std::move(job.request_body);
     if (job.model_revision == runtime.models->revision)
@@ -407,8 +381,12 @@ bool execute_img_gen_job(ServerRuntime& runtime,
         if (!prepare_native_job(runtime, job, error_message)) {
             return false;
         }
+        JobProgressGuard progress(runtime.sd_ctx, job);
+        if (progress.status() != SD_STATUS_OK) {
+            error_message = sd_get_last_error();
+            return false;
+        }
         JobCancellationMonitor cancellation(runtime.sd_ctx, job);
-        JobCallbacksGuard callbacks(runtime.sd_ctx, job);
         if (!generate_server_images(runtime.sd_ctx, job.img_gen, results, error_message) || job.cancel_requested.load()) {
             return false;
         }
@@ -479,9 +457,13 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
             return false;
         }
         auto params = job.vid_gen.to_video_opt();
-        JobCancellationMonitor cancellation(runtime.sd_ctx, job);
-        JobCallbacksGuard callbacks(runtime.sd_ctx, job);
+        JobProgressGuard progress(runtime.sd_ctx, job);
+        if (progress.status() != SD_STATUS_OK) {
+            error_message = sd_get_last_error();
+            return false;
+        }
         PromptImageCallbackGuard prompt_images(runtime.sd_ctx, job.vid_gen.gen_params);
+        JobCancellationMonitor cancellation(runtime.sd_ctx, job);
         sd_result_t* generated = nullptr;
         if (generate_sd_video(runtime.sd_ctx, params, &generated)) {
             output_fps      = sd_result_get_fps(generated);
@@ -511,16 +493,18 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
                                                                              output_fps,
                                                                              job.vid_gen.output_compression,
                                                                              generated_audio,
-                                                                             str_params);
+                                                                             str_params,
+                                                                             &output_media_mime_type,
+                                                                             results.video_frames());
     free_sd_audio(generated_audio);
     if (video_bytes.empty()) {
-        error_message = "failed to encode generated video container";
+        const auto* detail = sd_dgl_error();
+        error_message      = detail && *detail ? detail : "failed to encode generated video container";
         return false;
     }
 
-    output_media_b64       = base64_encode(video_bytes);
-    output_media_mime_type = video_mime_type(job.vid_gen.output_format);
-    output_frame_count     = num_results;
+    output_media_b64   = base64_encode(video_bytes);
+    output_frame_count = num_results;
     return true;
 }
 
@@ -557,7 +541,9 @@ static json describe_dgl_media(const sd_dgl_result_t* result) {
             sd_dgl_value_get_bytes(data, &bytes, &size) != SD_STATUS_OK)
             throw std::runtime_error(sd_get_last_error());
         const std::string mime_type(mime_text, mime_size);
-        if (mime_type != "image/png" && mime_type != "video/webm" && mime_type != "video/x-msvideo")
+        if (mime_type != "image/png" && mime_type != "image/jpeg" && mime_type != "image/webp" &&
+            mime_type != "video/webm" && mime_type != "video/x-msvideo" && mime_type != "video/mp4" &&
+            mime_type != "audio/wav" && mime_type != "audio/flac" && mime_type != "audio/mpeg" && mime_type != "audio/mp4")
             return;
         json item = {{"name", name}, {"mime_type", mime_type}};
         if (size > remaining) {
@@ -565,6 +551,15 @@ static json describe_dgl_media(const sd_dgl_result_t* result) {
         } else {
             item["b64_json"] = base64_encode(bytes, size);
             remaining -= size;
+            if (mime_type.compare(0, 6, "audio/") != 0) {
+                if (const char* report = sd_read_media_metadata(bytes, size, false)) {
+                    auto dgl = json::parse(report).at("dgl");
+                    if (dgl.at("status") == "found")
+                        item["dgl"] = {{"source", dgl.at("source")}};
+                } else {
+                    LOG_DEBUG("cannot inspect DGL result media: %s", sd_get_last_error());
+                }
+            }
         }
         media.push_back(std::move(item));
     };
@@ -583,7 +578,20 @@ static json describe_dgl_media(const sd_dgl_result_t* result) {
 
 static json describe_dgl_result(const sd_dgl_result_t* result) {
     const std::string type = sd_dgl_result_type(result);
-    json outputs           = json::array();
+    const auto* root       = sd_dgl_result_root(result);
+    std::unordered_set<std::string_view> strings;
+    if (type == "string") {
+        strings.emplace("result");
+    } else if (type == "dict") {
+        for (size_t i = 0; i < sd_dgl_value_count(root); ++i) {
+            const auto* field = sd_dgl_value_at(root, i);
+            if (sd_dgl_value_kind(field) == SD_DGL_VALUE_STRING) {
+                if (const auto* name = sd_dgl_value_name(field))
+                    strings.emplace(name);
+            }
+        }
+    }
+    json outputs = json::array();
     for (size_t i = 0; i < sd_dgl_result_count(result); ++i) {
         const auto* name   = sd_dgl_result_name(result, i);
         const auto* tensor = sd_dgl_result_tensor(result, name);
@@ -594,7 +602,7 @@ static json describe_dgl_result(const sd_dgl_result_t* result) {
             shape.push_back(sd_tensor_dim(tensor, axis));
         json output      = {{"name", name}, {"dtype", dtype}, {"shape", shape}, {"bytes", bytes}, {"frames", dgl_image_frame_count(tensor)}};
         const auto* data = sd_tensor_data(tensor);
-        if (type == "string" && std::string_view(name) == "result") {
+        if (strings.count(name)) {
             output["value"] = bytes ? std::string(static_cast<const char*>(data), bytes) : "";
         } else if (shape.empty() && bytes != 0) {
             switch (dtype) {
@@ -725,14 +733,34 @@ void configure_server_file_access(ServerModels& models, const SDSvrParams& param
     for (const auto& entry : config.embedding_map)
         policy.configured_files.insert(model_path_key(fs::weakly_canonical(fs::absolute(fs::u8path(entry.second)))));
     add_startup_model_sources(policy, config);
-    // The DGL context gets a copy of the policy: take the snapshot after the
-    // enrichment, or graphs cannot read from --lora-model-dir / --hires-upscalers-dir.
-    models.workspace_file_access = policy;
+    if (params.download.autodl.value_or(false)) {
+        std::vector<fs::path> roots;
+        for (const auto& root : policy.models)
+            roots.push_back(root.path);
+        models.dgl_model_sources.emplace(params.download, std::move(roots));
+    }
 
     if (sd_ctx_set_file_access_callback(models.context.get(), allowed_dgl_path, &policy) != SD_STATUS_OK)
         throw std::runtime_error(sd_get_last_error());
-    if (!sd_dgl_ctx_set_file_access_callback(sd_ctx_get_dgl_ctx(models.context.get()), allowed_dgl_path, &models.workspace_file_access))
-        throw std::runtime_error(sd_get_last_error());
+}
+
+std::vector<sd_dgl_input_t> dgl_input_bindings(const std::vector<DglJobInput>& inputs) {
+    std::vector<sd_dgl_input_t> bindings;
+    bindings.reserve(inputs.size());
+    for (const auto& input : inputs) {
+        sd_dgl_input_t binding{};
+        binding.name = input.name.c_str();
+        if (const auto* text = std::get_if<std::string>(&input.value)) {
+            binding.kind         = SD_DGL_INPUT_STRING;
+            binding.value.string = text->c_str();
+        } else {
+            const auto& bytes   = std::get<std::vector<uint8_t>>(input.value);
+            binding.kind        = SD_DGL_INPUT_BYTES;
+            binding.value.bytes = {bytes.data(), bytes.size()};
+        }
+        bindings.push_back(binding);
+    }
+    return bindings;
 }
 
 static sd_status_t execute_dgl_job(ServerRuntime& runtime,
@@ -741,24 +769,43 @@ static sd_status_t execute_dgl_job(ServerRuntime& runtime,
                                    std::string& error_message) {
     try {
         auto source                 = std::move(job.dgl_source);
+        auto inputs                 = std::move(job.dgl_inputs);
         sd_dgl_result_t* raw_result = nullptr;
+        if (job.cancel_requested.load())
+            return SD_STATUS_CANCELLED;
+        if (job.dgl_allow_download && runtime.models->dgl_model_sources) {
+            sd::download::Events events;
+            events.cancelled = [&job] { return job.cancel_requested.load(); };
+            events.log       = [](const std::string& message) { LOG_INFO("%s", message.c_str()); };
+            events.progress  = [&job](const sd::download::Progress& progress) {
+                update_job_progress(job, "downloading", progress.detail.c_str(), 0, progress.completed, progress.total, "bytes");
+            };
+            if (!runtime.models->dgl_model_sources->prepare(source, events))
+                return SD_STATUS_CANCELLED;
+        }
+        const auto bindings = dgl_input_bindings(inputs);
         {
             std::lock_guard<std::mutex> lock(*runtime.sd_ctx_mutex);
             if (job.cancel_requested.load())
                 return SD_STATUS_CANCELLED;
             auto* ctx = sd_ctx_get_dgl_ctx(runtime.sd_ctx);
-            DglJobProgressGuard progress(ctx, job);
+            JobProgressGuard progress(runtime.sd_ctx, job);
+            if (progress.status() != SD_STATUS_OK) {
+                error_message = sd_get_last_error();
+                return progress.status();
+            }
             JobCancellationMonitor cancellation(job, [ctx]() {
                 sd_dgl_ctx_cancel(ctx);
             });
             update_job_progress(job, "executing", "dgl");
-            const auto status = sd_dgl_run(ctx, source.c_str(), nullptr, 0, &raw_result);
+            const auto status = sd_dgl_run(ctx, source.c_str(), bindings.data(), bindings.size(), &raw_result);
             if (status != SD_STATUS_OK) {
                 error_message = sd_dgl_error();
                 return status;
             }
         }
         std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_free)> result(raw_result, sd_dgl_result_free);
+        inputs.clear();
         result_info = describe_dgl_result(result.get());
         return SD_STATUS_OK;
     } catch (const std::exception& error) {

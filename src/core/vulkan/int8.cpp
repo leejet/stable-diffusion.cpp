@@ -1063,7 +1063,7 @@ namespace sd_vulkan_i8 {
     }
 
     struct LoRAMergeParams {
-        uint32_t k, rows, count, group, scalar;
+        uint32_t k, rows, count, group, scalar, rounding_seed;
     };
     static bool lora_supports(ggml_backend_dev_t dev, const ggml_tensor* dst, void*) {
         Device d;
@@ -1086,7 +1086,7 @@ namespace sd_vulkan_i8 {
         if (!sd_ggml_i8_lora_merge_describe(nodes[0], &op) || !device_info(ggml_backend_get_device(e->backend), device))
             return GGML_STATUS_FAILED;
         const LoRAMergeParams pc                 = {uint32_t(op.weight->ne[0]), uint32_t(op.weight->ne[1]), uint32_t(ggml_nelements(op.weight)),
-                                                    uint32_t(op.group), op.scalar_scale()};
+                                                    uint32_t(op.attributes.group), op.scalar_scale(), op.attributes.rounding_seed};
         const ggml_ext_vulkan_binding bindings[] = {{op.weight}, {op.scale}, {op.diff}, {nodes[0]}, {nullptr, e->workspace, 0, op.workspace_size()}};
         auto pipeline                            = SD_VK_PIPELINE(i8_lora_merge, 5, LoRAMergeParams);
         const uint32_t workgroups[]              = {(pc.count + 255) / 256, pc.rows, 1, (pc.count / 4 + 255) / 256};
@@ -1112,7 +1112,7 @@ void sd_ggml_register_vulkan_i8(ggml_backend_dev_t device) {
     d.abi_version          = GGML_EXT_ABI_VERSION;
     d.priority             = 100;
     d.op                   = GGML_OP_CUSTOM;
-    d.name                 = "sd.i8_lora_merge.vulkan.v1";
+    d.name                 = "sd.i8_lora_merge.vulkan.v2";
     d.custom_op            = sd_ggml_i8_lora_merge_op();
     d.supports             = lora_supports;
     d.prepare              = lora_prepare;

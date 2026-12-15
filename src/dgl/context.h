@@ -34,6 +34,7 @@ namespace sd::dgl {
         std::mutex mutex;
         RunEvents* active_run = nullptr;
         bool generating       = false;
+        bool probing_model    = false;
         RunCallbacks callbacks;
         FileAccessPolicy file_access;
         std::shared_ptr<SDBackendPool> backends = std::make_shared<SDBackendPool>();
@@ -41,8 +42,9 @@ namespace sd::dgl {
         std::map<ResourceKey, Resource> resources;
         uint64_t resource_epoch = 0;
         const bool keep_resources;
-        bool batched_cfg    = true;
-        bool embed_metadata = true;
+        bool batched_cfg        = true;
+        bool embed_metadata     = true;
+        bool log_execution_time = true;
 
         explicit Context(bool keep_resources = true);
         void set(const std::string& key, const std::string& value);

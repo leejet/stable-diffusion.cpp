@@ -8,11 +8,11 @@ previews. Choose the file matching the base model.
 | Component | Weights and downloads | CLI option | Requirement |
 | --- | --- | --- | --- |
 | TAESD | [Safetensors weights](https://huggingface.co/madebyollin/taesd/blob/main/diffusion_pytorch_model.safetensors) | `--taesd` / `--tae` | For compatible SD 1.x models |
-| TAEHV for Wan 2.1 | [taew2_1.safetensors](https://github.com/madebyollin/taehv/blob/main/safetensors/taew2_1.safetensors) | `--taesd` / `--tae` | Qwen Image, Wan 2.1, and Wan 2.2 A14B |
+| TAEHV for Wan 2.1 | [taew2_1.safetensors](https://github.com/madebyollin/taehv/blob/main/safetensors/taew2_1.safetensors) | `--taesd` / `--tae` | Qwen Image, Anima, Wan 2.1, and Wan 2.2 A14B |
 | TAEHV for Wan 2.2 5B | [taew2_2.safetensors](https://github.com/madebyollin/taehv/blob/main/safetensors/taew2_2.safetensors) | `--taesd` / `--tae` | Wan 2.2 TI2V 5B only |
 | TAEQI2.1 | [taeqi2_1.safetensors](https://huggingface.co/madebyollin/taeqi2_1/blob/main/taeqi2_1.safetensors) | `--taesd` / `--tae` | Qwen Image 2.1, including RGBA |
 
-### Qwen-Image and wan (TAEHV)
+### TAEHV (Qwen Image, Anima, and Wan)
 
 [TAEHV](https://github.com/madebyollin/taehv) provides tiny autoencoders for the
 model families in the table. Replace `--vae PATH` with `--taesd PATH` using the
@@ -100,32 +100,34 @@ tiny autoencoder matching that model. See [Web UI guide](../../examples/server/R
 
 ### DGL
 
-The [SD 1.5 example](../dgl/taesd/sd1-5-taesd-preview.dgl) uses TAESD to
-decode the final image and passes the same decoder to `preview(decoder = vae)`.
-Running it with `sd-cli -M dgl` writes the final PNG. To receive intermediate
-images, run it in a host that registers a DGL preview callback in `"tae"` mode.
+Load the tiny autoencoder with `load_tae` in place of `load_vae`. To show
+intermediate images while sampling, pass it to `preview` as the `observer` of
+`sample`. For example, in
+[SD 1.5 text to image](../../dgl-templates/sd/sd1-5-txt2img.dgl):
+
+```dgl
+vae = load_tae("models/vae/diffusion_pytorch_model.safetensors", family = "sd1")
+latent = sample(start, sigmas, predict = guided, method = method, rng = rng, observer = preview(decoder = vae))
+```
+
+Running the script with `sd-cli -M dgl` writes the final PNG. Add
+`--preview on` for intermediate images. Applications can receive them by
+registering a DGL progress callback with preview mode `"tae"`.
 See [progress and previews](../dgl.md#progress-preview-and-cancellation).
 
-#### Run a script
-
-Edit paths, prompts and settings in the script's `var` block, then run from
-the build directory. Paths inside the script resolve from the working directory.
+After editing the script, run it from the repository root:
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\taesd\sd1-5-taesd-preview.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\sd\sd1-5-txt2img.dgl --preview on
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/taesd/sd1-5-taesd-preview.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/sd/sd1-5-txt2img.dgl --preview on
 ```
-
-Add `--check` to validate syntax and types without loading weights. See the
-[shared run instructions](../dgl/README.md#run-an-example) for build paths
-and the server's file-access rules.
 
 ### Legacy CLI
 

@@ -8,6 +8,7 @@ layout(push_constant) uniform Params {
     uint count;
     uint group_size;
     uint scalar;
+    uint rounding_seed;
 }
 p;
 layout(binding = 0, std430) readonly buffer Weight {
@@ -113,6 +114,16 @@ void summarize() {
     }
 }
 
+float stochastic_round_lora(float value, uint index) {
+    uint bits = p.rounding_seed + index;
+    bits      = (bits ^ (bits >> 16)) * 0x7feb352du;
+    bits      = (bits ^ (bits >> 15)) * 0x846ca68bu;
+    bits ^= bits >> 16;
+    const float random = float(bits >> 8) * (1.0 / 16777216.0);
+    const float lower  = floor(value);
+    return lower + float(random < value - lower);
+}
+
 void quantize_weights() {
     const bool apply       = packed[0] == CHANGED;
     const uint scale_count = p.scalar != 0 ? 1 : p.rows;
@@ -126,7 +137,13 @@ void quantize_weights() {
                                          : old_scales[p.scalar != 0 ? 0 : row];
             if (p.scalar != 0 ? (!apply && i == 0) : i % p.k == 0)
                 packed[1 + (p.scalar != 0 ? 0 : row)] = floatBitsToUint(scale);
-            const int q = changed ? (scale == 0.0 ? 0 : int(clamp(roundEven(uintBitsToFloat(scratch[i]) / scale), -127.0, 127.0))) : weight_at(i);
+            int q;
+            if (changed) {
+                const float value = scale == 0.0 ? 0.0 : stochastic_round_lora(uintBitsToFloat(scratch[i]) / scale, i);
+                q                 = int(clamp(value, -127.0, 127.0));
+            } else {
+                q = weight_at(i);
+            }
             result |= (uint(q) & 255u) << (8 * lane);
         }
         packed[1 + scale_count + word] = result;

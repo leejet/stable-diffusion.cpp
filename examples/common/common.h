@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "log.h"
@@ -115,6 +116,7 @@ struct ArgOptions {
 
 void add_log_options(ArgOptions& options, sd_log_level_t& level);
 bool parse_options(int argc, const char** argv, const std::vector<ArgOptions>& options_list);
+bool decode_base64_bytes_strict(std::string_view encoded, std::vector<uint8_t>& bytes);
 bool decode_base64_image(const std::string& encoded_input,
                          int target_channels,
                          int expected_width,
@@ -160,6 +162,7 @@ struct SDContextParams {
     std::optional<std::string> sampler_rng_type;
     bool offload_params_to_cpu = false;
     std::optional<std::string> max_vram;
+    std::optional<std::string> max_ram;
     std::optional<bool> disable_prefetch;
     std::optional<bool> disable_segmented_compute;
     std::optional<bool> eager_load;
@@ -178,9 +181,10 @@ struct SDContextParams {
     bool control_net_cpu = false;
     bool clip_on_cpu     = false;
     bool vae_on_cpu      = false;
-    std::optional<std::string> flash_attn_mode;
+    // --attn-type and its aliases append to this spec in command-line order; later defaults
+    // and module assignments override earlier ones.
+    std::optional<std::string> attn_type;
     std::optional<std::string> conv_direct_mode;
-    std::optional<bool> sage_attn;
     std::optional<std::string> linear_type;
     std::optional<bool> diffusion_conv_direct;
     std::optional<bool> vae_conv_direct;
@@ -204,6 +208,7 @@ struct SDContextParams {
     SDOptPtr to_context_opt();
     bool configure_dgl(sd_dgl_ctx_t* ctx) const;
     bool register_rpc_devices() const;
+    bool append_attn_type(const char* option, const std::string& spec);
 };
 
 struct SDGenerationParams {
@@ -241,6 +246,7 @@ struct SDGenerationParams {
     std::vector<std::string> ref_video_audio_paths;
     std::vector<std::string> ref_audio_paths;
     std::string control_video_path;
+    std::string control_video;
 
     SDSampleParams sample_params;
     SDSampleParams high_noise_sample_params;
@@ -297,6 +303,7 @@ struct SDGenerationParams {
     std::map<std::string, SDImageOwner> prompt_images;
     std::vector<std::vector<SDImageOwner>> ref_videos;
     std::vector<SDAudioOwner> ref_video_audios;
+    std::vector<SDAudioOwner> ref_video_file_audios;
     std::vector<SDAudioOwner> ref_audios;
     SDImageOwner mask_image;
     SDImageOwner control_image;
@@ -319,6 +326,7 @@ struct SDGenerationParams {
     bool from_json_str(const std::string& json_str,
                        const std::function<std::string(const std::string&)>& lora_path_resolver = {});
     bool parse_prompt_images_json(const std::string& json_str);
+    bool decode_control_video(sd_ctx_t* ctx, const sd_ctx_opt_t* model_options = nullptr);
     bool initialize_cache_params();
     bool extract_and_remove_lora(const std::string& lora_model_dir);
     bool width_and_height_are_set() const;

@@ -1,7 +1,6 @@
 #include "conditioning/llm_conditioner.h"
 
 #include <algorithm>
-#include <cinttypes>
 #include <cmath>
 #include <iomanip>
 #include <iterator>
@@ -86,6 +85,7 @@ struct LLMEmbedder : public Conditioner {
             arch = LLM::LLMArch::GEMMA2_2B;
         } else if (version == VERSION_FIBO2 ||
                    version == VERSION_QWEN_IMAGE_2_1 ||
+                   version == VERSION_NUCLEUS_IMAGE ||
                    sd_version_is_flux3(version) ||
                    sd_version_is_lingbot_video(version) ||
                    sd_version_is_ideogram4(version) ||
@@ -711,8 +711,6 @@ struct LLMEmbedder : public Conditioner {
             return result;
         };
 
-        int64_t t0 = ggml_time_ms();
-
         if (sd_version_is_minimax_h3(version)) {
             prompt                           = system_prefix("");
             prompt_template_encode_start_idx = 0;
@@ -1221,6 +1219,9 @@ struct LLMEmbedder : public Conditioner {
         } else if (sd_version_is_ideogram4(version)) {
             prompt_template_encode_start_idx = 0;
             out_layers                       = {1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 36};
+            if (version == VERSION_IDEOGRAM4_6) {
+                max_length = 2048;
+            }
 
             prompt = system_prefix("<|im_start|>user\n");
             prompt += conditioner_params.text;
@@ -1291,6 +1292,17 @@ struct LLMEmbedder : public Conditioner {
             prompt += conditioner_params.text;
             prompt_attn_range.second = static_cast<int>(prompt.size());
             prompt += "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+        } else if (version == VERSION_NUCLEUS_IMAGE) {
+            prompt_template_encode_start_idx = 0;
+            out_layers                       = {static_cast<int>(llm->config.num_layers) - 7};  // -8
+
+            prompt = system_prefix("<|im_start|>system\nYou are an image generation assistant. Follow the user's prompt literally. Pay careful attention to spatial layout: objects described as on the left must appear on the left, on the right on the right. Match exact object counts and assign colors to the correct objects.<|im_end|>\n<|im_start|>user\n");
+
+            prompt_attn_range.first = static_cast<int>(prompt.size());
+            prompt += conditioner_params.text;
+            prompt_attn_range.second = static_cast<int>(prompt.size());
+
+            prompt += "<|im_end|>\n<|im_start|>assistant\n";
         } else if (sd_version_is_flux3(version)) {
             prompt_template_encode_start_idx = 0;
             max_length                       = 4096;
@@ -1338,6 +1350,7 @@ struct LLMEmbedder : public Conditioner {
         } else if (sd_version_is_rd_flow(version)) {
             // Raw caption tokens, no chat template, Qwen3-VL cut at 27 layers through
             // the final norm. Ref: rdflow/text.py.
+            const int64_t t0                  = ggml_time_ms();
             constexpr int rd_flow_max_length = 512;  // TEXT_LEN
             prompt                           = conditioner_params.text;
             prompt_attn_range                = {0, 0};
@@ -1437,9 +1450,6 @@ struct LLMEmbedder : public Conditioner {
                                                hidden_states.shape()[1]);
                 hidden_states = sd::ops::concat(bos, tail, 1);
             }
-
-            int64_t t1 = ggml_time_ms();
-            LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
 
             SDCondition result;
             result.c_crossattn = std::move(hidden_states);
@@ -1562,8 +1572,6 @@ struct LLMEmbedder : public Conditioner {
             extra_hidden_states_vec.push_back(std::move(extra_hidden_states));
         }
 
-        int64_t t1 = ggml_time_ms();
-        LOG_INFO("computing condition graph completed, taking %" PRId64 " ms", t1 - t0);
         SDCondition result;
         result.c_crossattn        = std::move(hidden_states);
         result.extra_c_crossattns = std::move(extra_hidden_states_vec);

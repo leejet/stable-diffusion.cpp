@@ -502,7 +502,7 @@ namespace RDFlow {
                         }
                         return ggml_reshape_3d(g, t, d, w * w, nwin * B);
                     };
-                    auto o = ggml_ext_attention_ext(ctx, flat(q), flat(k), flat(v), n_head, nullptr, false, false);
+                    auto o = ggml_ext_attention_ext(ctx, flat(q), flat(k), flat(v), n_head, nullptr, false, SDAttentionType::DEFAULT);
                     o      = attn->project(ctx, o);  // [d, w*w, nwin*B]
                     o      = ggml_reshape_4d(g, o, d, w * w, nwin, B);
                     o      = ggml_reshape_3d(g, o, d, (int64_t)w * w * nwin, B);
@@ -715,7 +715,7 @@ namespace RDFlow {
                 }
                 return ggml_reshape_3d(g, t, cfg.dc, L, B);
             };
-            auto o = ggml_ext_attention_ext(ctx, flat(q), flat(k), flat(qkv[2]), nh, key_mask, false, false);
+            auto o = ggml_ext_attention_ext(ctx, flat(q), flat(k), flat(qkv[2]), nh, key_mask, false, SDAttentionType::DEFAULT);
             return attn->project(ctx, o);  // [dc, L, B]
         }
 

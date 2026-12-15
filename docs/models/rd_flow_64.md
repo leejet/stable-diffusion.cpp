@@ -52,23 +52,23 @@ available through the DGL editor.
 
 | Example | Description |
 | --- | --- |
-| [Text to image](../dgl/rd_flow_64/rd-flow-64-txt2img.dgl) | Draw a sprite and save its image, palette and per-pixel token map. |
+| [Text to image](../../dgl-templates/rd_flow_64/rd-flow-64-txt2img.dgl) | Draw a sprite and save its image, palette and per-pixel token map. |
 
 #### Run a script
 
 Edit paths, prompts and settings in the script's `var` block, then run from the
-build directory. Paths inside the script resolve from the working directory.
+repository root. Paths inside the script resolve from the working directory.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\rd_flow_64\rd-flow-64-txt2img.dgl
+.\build\bin\Release\sd-cli.exe -M dgl --script `.\dgl-templates\rd_flow_64\rd-flow-64-txt2img.dgl
 ```
 
 **Linux/macOS**
 
 ```sh
-./bin/sd-cli -M dgl --script ../docs/dgl/rd_flow_64/rd-flow-64-txt2img.dgl
+./build/bin/sd-cli -M dgl --script dgl-templates/rd_flow_64/rd-flow-64-txt2img.dgl
 ```
 
 Add `--check` to validate syntax and types without loading weights. See the
@@ -83,7 +83,7 @@ palette partway through the run, then commits pointer-head palette tokens per
 pixel. It returns a dict: `image` (RGBA float pixels in 0..1), `palette` (the
 colours it drew with, three values per slot) and `tokens` (0 for a transparent
 pixel; otherwise a positive token `t` naming palette entry `t - 1`, so tokens are
-not direct palette indices). The [worked program](../dgl/rd_flow_64/rd-flow-64-txt2img.dgl)
+not direct palette indices). The [worked program](../../dgl-templates/rd_flow_64/rd-flow-64-txt2img.dgl)
 saves all three. Beyond `steps` and `guidance` it
 takes the reference defaults: `interval_lo` / `interval_hi` (guidance window),
 `shift`, `palette_at`, `pointer_from`, `commit_from`, `commit_thresh`,
@@ -145,7 +145,7 @@ the palette intent last. Each of those reads through. Long captions with explici
 counts ("three gulls, one tall pine") are followed literally.
 
 A drawing is a palette plus one palette slot per pixel, and both are recoverable.
-[The DGL example](../dgl/rd_flow_64/rd-flow-64-txt2img.dgl) saves them as tensors
+[The DGL example](../../dgl-templates/rd_flow_64/rd-flow-64-txt2img.dgl) saves them as tensors
 for the same prompt and seed, and its sprite is byte-identical to the one above:
 
 | token map (grey = slot index) | the 37 colours it picked |

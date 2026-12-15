@@ -1,22 +1,21 @@
 """
 Precompute a PuLID-Flux identity embedding from a single source portrait.
 
-Writes a gguf file (a single tensor `pulid_id`) consumed by the DGL
-`pulid::load_embedding` function.
+Writes a float32 NumPy array consumed by the DGL `tensor::load` function.
 
 Dependencies (recommended: vendor rather than pip-install due to upstream
 packaging quirks):
   - torch + safetensors
   - The ToTheBeginning/PuLID repository's `pulid/` package and `eva_clip/`.
     Put them on PYTHONPATH or sys.path before running this script.
-  - insightface, facexlib, torchvision, opencv-python, huggingface_hub, gguf
+  - insightface, facexlib, torchvision, opencv-python, huggingface_hub
   - numpy, Pillow
 
 Usage:
   python scripts/pulid_extract_id.py \\
     --portrait /path/to/source-photo.jpg \\
     --pulid-weights /path/to/pulid_flux_v0.9.1.safetensors \\
-    --out /path/to/source.pulidembd
+    --out /path/to/source.npy
 
 The portrait must contain a clearly visible face. insightface's antelopev2
 detector will be auto-downloaded on first run.
@@ -67,40 +66,17 @@ def extract(portrait_path: str, pulid_weights: str) -> "torch.Tensor":
     return id_embedding
 
 
-def write_embd(tensor, out_path: str, dtype_choice: str) -> None:
-    import gguf
+def write_embd(tensor, out_path: str) -> None:
+    import numpy as np
     import torch
 
     if tensor.ndim != 2:
         raise ValueError(f"expected (num_tokens, token_dim); got {tuple(tensor.shape)}")
-    num_tokens, token_dim = tensor.shape
-
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-
-    writer = gguf.GGUFWriter(out_path, arch="pulid")
-    writer.add_uint32("pulid.version", 1)
-
-    if dtype_choice == "fp16":
-        arr = tensor.to(torch.float16).contiguous().cpu().numpy()
-        writer.add_tensor("pulid_id", arr)
-    elif dtype_choice == "fp32":
-        arr = tensor.to(torch.float32).contiguous().cpu().numpy()
-        writer.add_tensor("pulid_id", arr)
-    elif dtype_choice == "bf16":
-        raw = tensor.to(torch.bfloat16).contiguous().view(torch.uint16).cpu().numpy()
-        writer.add_tensor("pulid_id", raw,
-                          raw_shape=(int(num_tokens), int(token_dim)),
-                          raw_dtype=gguf.GGMLQuantizationType.BF16)
-    else:
-        raise ValueError(f"unknown --dtype {dtype_choice}")
-
-    writer.write_header_to_file()
-    writer.write_kv_data_to_file()
-    writer.write_tensors_to_file()
-    writer.close()
-
-    print(f"wrote {out_path}: gguf, tensor pulid_id [{token_dim}, {num_tokens}] {dtype_choice}",
-          flush=True)
+    array = tensor.detach().to(torch.float32).contiguous().cpu().numpy()
+    with open(out_path, "wb") as output:
+        np.save(output, array, allow_pickle=False)
+    print(f"wrote {out_path}: float32 NumPy array {array.shape}", flush=True)
 
 
 def main() -> int:
@@ -112,10 +88,7 @@ def main() -> int:
     ap.add_argument("--pulid-weights", required=True,
                     help="Path to pulid_flux_v0.9.x.safetensors.")
     ap.add_argument("--out", required=True,
-                    help="Output path for the .pulidembd binary.")
-    ap.add_argument("--dtype", default="fp16",
-                    choices=["fp16", "bf16", "fp32"],
-                    help="Storage dtype (default fp16; produces ~131 KB).")
+                    help="Output path for the float32 .npy file.")
     args = ap.parse_args()
 
     if not os.path.exists(args.portrait):
@@ -126,7 +99,7 @@ def main() -> int:
         return 3
 
     embedding = extract(args.portrait, args.pulid_weights)
-    write_embd(embedding, args.out, args.dtype)
+    write_embd(embedding, args.out)
     return 0
 
 

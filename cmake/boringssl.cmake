@@ -1,0 +1,38 @@
+function(sd_build_boringssl)
+    if(CMAKE_VERSION VERSION_LESS 3.22)
+        message(FATAL_ERROR "SD_BUILD_BORINGSSL requires CMake 3.22 or newer")
+    endif()
+
+    include(FetchContent)
+    set(boringssl_version 0.20261105.0)
+    set(boringssl_args
+        GIT_REPOSITORY https://boringssl.googlesource.com/boringssl
+        GIT_TAG ${boringssl_version}
+        GIT_SHALLOW TRUE)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
+        list(APPEND boringssl_args EXCLUDE_FROM_ALL)
+    endif()
+    FetchContent_Declare(boringssl ${boringssl_args})
+
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_TESTING OFF)
+    set(FIPS OFF)
+    set(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT FALSE)
+    # Avoid a separate NASM dependency and single-architecture assembly in macOS universal builds.
+    set(OPENSSL_NO_ASM ON)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
+        FetchContent_MakeAvailable(boringssl)
+    else()
+        FetchContent_GetProperties(boringssl)
+        if(NOT boringssl_POPULATED)
+            FetchContent_Populate(boringssl)
+            add_subdirectory("${boringssl_SOURCE_DIR}" "${boringssl_BINARY_DIR}" EXCLUDE_FROM_ALL)
+        endif()
+    endif()
+    configure_file("${boringssl_SOURCE_DIR}/LICENSE" "${PROJECT_BINARY_DIR}/boringssl.txt" COPYONLY)
+    if(FETCHCONTENT_SOURCE_DIR_BORINGSSL)
+        message(STATUS "Using BoringSSL (static) from ${boringssl_SOURCE_DIR}")
+    else()
+        message(STATUS "Using BoringSSL ${boringssl_version} (static) from ${boringssl_SOURCE_DIR}")
+    endif()
+endfunction()

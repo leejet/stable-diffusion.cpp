@@ -186,7 +186,7 @@ namespace sd_cpu {
             float* values        = e.merged + offset;
             std::memcpy(values, diff + offset, k * sizeof(float));
             const bool changed = std::any_of(values, values + k, [](float value) { return value != 0.f; });
-            sd_ggml_rotate_convrot(values, k, e.op.group);
+            sd_ggml_rotate_convrot(values, k, e.op.attributes.group);
             const float scale = old[e.op.scalar_scale() ? 0 : row];
             float maximum     = 0.f;
             for (int64_t i = 0; i < k; ++i) {
@@ -196,6 +196,16 @@ namespace sd_cpu {
             }
             e.stats[row] = {maximum, changed};
         }
+    }
+    static float stochastic_round_lora(float value, uint32_t seed, uint64_t index) {
+        // Hash the element index so scheduling and batching do not affect the rounding.
+        uint32_t bits = seed + uint32_t(index) + uint32_t(index >> 32);
+        bits          = (bits ^ (bits >> 16)) * 0x7feb352du;
+        bits          = (bits ^ (bits >> 15)) * 0x846ca68bu;
+        bits ^= bits >> 16;
+        const float random = float(bits >> 8) * (1.f / 16777216.f);
+        const float lower  = std::floor(value);
+        return lower + float(random < value - lower);
     }
     static void quantize_lora_rows(ggml_tensor*, int ith, int nth, void* data) {
         auto& e          = *static_cast<LoRAMergeExecution*>(data);
@@ -212,8 +222,10 @@ namespace sd_cpu {
             const float scale = e.op.scalar_scale() ? e.scales[0] : e.stats[row].maximum / 127.f;
             if (!e.op.scalar_scale())
                 e.scales[row] = scale;
-            for (int64_t i = offset; i < offset + k; ++i)
-                e.output[i] = scale == 0.f ? 0 : static_cast<int8_t>(std::clamp(std::nearbyint(e.merged[i] / scale), -127.f, 127.f));
+            for (int64_t i = offset; i < offset + k; ++i) {
+                const float value = scale == 0.f ? 0.f : stochastic_round_lora(e.merged[i] / scale, e.op.attributes.rounding_seed, i);
+                e.output[i]       = static_cast<int8_t>(std::clamp(value, -127.f, 127.f));
+            }
         }
     }
     static ggml_status lora_prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* bytes, void*) {
@@ -277,7 +289,7 @@ namespace sd_cpu {
         d.prepare   = convrot_prepare;
         d.execute   = convrot_execute;
         GGML_ASSERT(ggml_ext_register_kernel(device, &d));
-        d.name      = "sd.i8_lora_merge.cpu.v1";
+        d.name      = "sd.i8_lora_merge.cpu.v2";
         d.custom_op = sd_ggml_i8_lora_merge_op();
         d.supports  = [](ggml_backend_dev_t, const ggml_tensor* node, void*) {
             SDI8LoRAMerge op;
