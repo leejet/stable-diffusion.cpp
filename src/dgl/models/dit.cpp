@@ -13,6 +13,7 @@
 #include "dgl/models/diffusion_prediction.h"
 #include "model/diffusion/animatediff.hpp"
 #include "model/diffusion/minimax_h3.hpp"
+#include "model/diffusion/rd_flow.hpp"
 #include "model/diffusion/z_image.hpp"
 #include "model_definition.h"
 #include "runtime/denoiser.hpp"
@@ -431,6 +432,16 @@ namespace sd::dgl::models {
                 }
                 if (extra.text_mask == nullptr || extra.text_mask->empty()) {
                     throw Error(SD_STATUS_INVALID_ARGUMENT, "RD Flow draws need a text mask; pass the prompt condition's c_vector rows");
+                }
+                // The graph concatenates the prompt rows onto a null-text row of the
+                // model's text width, so an incompatible rank or width would fail deep
+                // in graph construction; reject it here instead.
+                if (const auto* runner = dynamic_cast<const RDFlow::RDFlowRunner*>(diffusion_model.get())) {
+                    const auto& text = condition.c_crossattn;
+                    if ((text.dim() != 2 && text.dim() != 3) || text.shape()[0] != runner->config.text_dim) {
+                        throw Error(SD_STATUS_INVALID_ARGUMENT,
+                                    "RD Flow prompt embeddings must be [text_dim, tokens] with the model's text width");
+                    }
                 }
             }
             params.extra = extra;
