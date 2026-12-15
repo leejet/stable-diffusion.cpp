@@ -207,6 +207,10 @@ namespace sd::api {
         if (inline_prompt_image(request.values.at("prompt").get<std::string>()) ||
             inline_prompt_image(request.values.at("negative_prompt").get<std::string>()))
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 conditions on plain caption tokens; inline prompt images are not supported");
+        // rd_flow::sample owns its shifted schedule, so a custom sigma list has
+        // nothing to attach to and would be computed and then dropped.
+        if (image.sample_params.custom_sigmas_count > 0)
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 owns its shifted schedule; custom sigmas are not supported");
         if (image.hires.enabled && text(image.hires.upscaler) != "none")
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support hires fix; draw at 64 x 64 and scale separately");
         const auto background = text(image.rd_flow_background);
