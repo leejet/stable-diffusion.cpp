@@ -1062,6 +1062,22 @@ namespace RDFlow {
         // runs one image at a time.
         Prediction predict(const Request& request, int n_threads) {
             const int64_t batch = batch_of(*request.x);
+            // Validate the text conditioning once, for both the dedicated sampler
+            // and the shared prediction path, before either builds a graph.
+            if (request.text == nullptr || request.text_mask == nullptr) {
+                throw sd::dgl::Error(SD_STATUS_INVALID_ARGUMENT, "rd-flow-64 needs prompt text and its mask");
+            }
+            const auto& text = *request.text;
+            if ((text.dim() != 2 && text.dim() != 3) || text.shape()[0] != config.text_dim ||
+                (text.dim() == 3 && text.shape()[2] != batch)) {
+                throw sd::dgl::Error(SD_STATUS_INVALID_ARGUMENT,
+                                     "rd-flow-64 text must be [text_dim, tokens] or [text_dim, tokens, batch]");
+            }
+            const int64_t tokens = text.shape()[1];
+            const auto& mask     = *request.text_mask;
+            if (mask.dim() < 1 || mask.shape()[0] != tokens || mask.numel() != tokens * std::max<int64_t>(batch, 1)) {
+                throw sd::dgl::Error(SD_STATUS_INVALID_ARGUMENT, "rd-flow-64 text mask must cover every prompt token");
+            }
             if (batch <= 1) {
                 return predict_one(request, n_threads);
             }
