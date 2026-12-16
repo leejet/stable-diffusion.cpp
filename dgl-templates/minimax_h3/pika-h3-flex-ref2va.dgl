@@ -95,10 +95,6 @@ fn encode_sound(sound, audio_vae) {
     return audio_vae_encode(audio_vae, sound.samples, sample_rate = sound.sample_rate)
 }
 
-fn clip_sound(clip) {
-    return clip.audio
-}
-
 fn load_sound(path) {
     return audio::load(path)
 }
@@ -123,21 +119,24 @@ fn image_block(index) {
     return {kind = "image", video = index}
 }
 
-fn video_block(index, first_video) {
-    return {kind = "video", video = first_video + index}
-}
-
-fn video_audio_block(index, first_video) {
-    return {kind = "video_audio", video = first_video + index, audio = index}
-}
-
 fn audio_block(index, first_audio) {
     return {kind = "audio", audio = first_audio + index}
 }
 
-# Each video's soundtrack is presented just before the video, as in the C API.
-fn add_clip_media(media, index, sounds, videos) {
-    return list::concat(list::concat(media, sounds[index:index + 1]), videos[index:index + 1])
+# Missing and disabled soundtracks have sample rate zero and consume no audio index.
+fn add_clip_media(state, index, clips, videos, first_video) {
+    clip = clips[index]
+    has_audio = math::min(1, clip.audio.sample_rate)
+    video_index = first_video + index
+    block = [{kind = "video", video = video_index},
+        {kind = "video_audio", video = video_index, audio = state.audio_count}][has_audio]
+    media = list::concat(state.media, [audio_media(clip.audio)][:has_audio])
+    return {
+        media = list::concat(media, [videos[index]]),
+        blocks = list::concat(state.blocks, [block]),
+        sounds = list::concat(state.sounds, [clip.audio][:has_audio]),
+        audio_count = state.audio_count + has_audio
+    }
 }
 
 fn main() {
@@ -157,31 +156,23 @@ fn main() {
     images = map(image_paths, process = image_pixels, width = width, height = height)
     clips = map(video_paths, process = load_clip, frames = frames, with_audio = video_audio)
     videos = map(clips, process = clip_pixels)
-    clip_sounds = map(if video_audio { clips } else { clips[:0] }, process = clip_sound)
     sounds = map(audio_paths, process = load_sound)
     image_count = fold(image_paths, 0, process = count_item)
     video_count = fold(video_paths, 0, process = count_item)
     audio_count = fold(audio_paths, 0, process = count_item)
 
     # Pictures come before videos; video soundtracks come before standalone audio.
-    ref_latents = map(list::concat(images, videos), process = encode_visual, vae = vae, rng = rng, seed = seed)
-    ref_audios = map(list::concat(clip_sounds, sounds), process = encode_sound, audio_vae = audio_vae)
-    video_indices = tensor::to_list(tensor::arange(0, video_count))
-    silent_indices = if video_audio { video_indices[:0] } else { video_indices }
-    voiced_indices = if video_audio { video_indices } else { video_indices[:0] }
     image_blocks = map(tensor::to_list(tensor::arange(0, image_count)), process = image_block)
-    video_blocks = list::concat(map(silent_indices, process = video_block, first_video = image_count),
-        map(voiced_indices, process = video_audio_block, first_video = image_count))
-    first_audio = if video_audio { video_count } else { 0 }
-    audio_blocks = map(tensor::to_list(tensor::arange(0, audio_count)), process = audio_block, first_audio = first_audio)
-    reference_blocks = list::concat(list::concat(image_blocks, video_blocks), audio_blocks)
-
-    sound_media = map(clip_sounds, process = audio_media)
     clip_media = map(videos, process = video_media)
-    image_media_items = map(images, process = image_media)
-    media_start = list::concat(image_media_items, list::concat(sound_media[:0], clip_media[:0]))
-    visual_media = fold(video_indices, media_start, process = add_clip_media, sounds = sound_media, videos = clip_media)
-    media = list::concat(visual_media, map(sounds, process = audio_media))
+    media_start = list::concat(map(images, process = image_media), clip_media[:0])
+    initial = {media = media_start, blocks = image_blocks, sounds = sounds[:0], audio_count = 0}
+    refs = fold(tensor::to_list(tensor::arange(0, video_count)), initial, process = add_clip_media,
+        clips = clips, videos = clip_media, first_video = image_count)
+    audio_blocks = map(tensor::to_list(tensor::arange(0, audio_count)), process = audio_block, first_audio = refs.audio_count)
+    reference_blocks = list::concat(refs.blocks, audio_blocks)
+    media = list::concat(refs.media, map(sounds, process = audio_media))
+    ref_latents = map(list::concat(images, videos), process = encode_visual, vae = vae, rng = rng, seed = seed)
+    ref_audios = map(list::concat(refs.sounds, sounds), process = encode_sound, audio_vae = audio_vae)
     condition = encode_prompt(text, prompt, width = width, height = height, media = media)
     predict = predictor(model, condition, audio_length = audio_shape[0], ref_latents = ref_latents, ref_audios = ref_audios, reference_blocks = reference_blocks)
     sigmas = tensor::vector([1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0], dtype = "f32")

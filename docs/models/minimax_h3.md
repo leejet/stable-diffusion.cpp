@@ -186,7 +186,9 @@ Use the Pika adapter on its own without another acceleration LoRA.
   to the output aspect ratio.
 - **Ref2VA** pairs `pika_h3_flex_ref2va_v1_bf16.safetensors` with the Ref2VA
   transformer. Replace the example picture with your references and update
-  the [prompt tags](#reference-to-audio-video) to match.
+  the [prompt tags](#reference-to-audio-video) to match. With `video_audio`
+  enabled, only videos with a soundtrack consume an `<Audio n>` tag.
+  Standalone audio clips follow the soundtracks in the numbering.
 
 #### Reference-to-audio-video
 
