@@ -385,15 +385,6 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     result["loras"]                  = available_loras;
     result["upscalers"]              = available_upscalers;
     result["preview_modes"]          = make_preview_modes_json();
-
-    // PNG is lossless, and WebP is at output_compression 100; video output is always lossy.
-    json lossless_image_formats = json::array();
-    for (const auto& format : image_output_formats) {
-        if (format == "png" || format == "webp") {
-            lossless_image_formats.push_back(format);
-        }
-    }
-    result["lossless_output_formats_by_mode"] = {{"img_gen", lossless_image_formats}, {"vid_gen", json::array()}};
     return result;
 }
 
