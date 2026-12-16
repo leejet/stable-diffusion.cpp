@@ -131,6 +131,8 @@ public:
             options.preview = {job.img_gen.preview_mode.c_str(), std::max(1, job.img_gen.preview_interval), true, false};
         else if (job.kind == AsyncJobKind::VidGen)
             options.preview = {job.vid_gen.preview_mode.c_str(), std::max(1, job.vid_gen.preview_interval), true, false};
+        else if (job.kind == AsyncJobKind::Dgl)
+            options.preview = {job.dgl_preview_mode.c_str(), std::max(1, job.dgl_preview_interval), true, false};
         status_ = sd_ctx_set_progress_callback(ctx_, job_progress_callback, &job, &options);
     }
 

@@ -1872,7 +1872,7 @@ read endpoints below.
 | POST /sdcpp/v1/dgl/script | Saves UTF-8 `source` at the relative path `name`, creating missing directories. Pass `previous_source` to update an existing script. A conflict returns HTTP 409. |
 | GET /sdcpp/v1/dgl/templates | Returns `templates`, an array of IDs such as `sd/sd1-5-txt2img.dgl`. |
 | GET /sdcpp/v1/dgl/template?id=sd%2Fsd1-5-txt2img.dgl | Returns the template as `source`. An unknown ID returns HTTP 404. |
-| POST /sdcpp/v1/dgl/jobs | Queues the source and optional named inputs. Returns a job ID and `poll_url` with HTTP 202. |
+| POST /sdcpp/v1/dgl/jobs | Queues the source with optional named inputs and preview settings. Returns a job ID and `poll_url` with HTTP 202. |
 | GET /sdcpp/v1/jobs/{id} | Returns job status and progress, plus any error or result with tensor descriptions and inline encoded media |
 | POST /sdcpp/v1/jobs/{id}/cancel | Cancels a queued job or requests cancellation of a running job |
 
@@ -1906,10 +1906,18 @@ output format.
 }
 ```
 
+Set the optional `preview` field to `proj`, `tae` or `vae` to receive
+intermediate images in the job's `preview` object while the script samples. The
+default is `none`. `preview_interval` follows the
+[preview interval semantics](#preview-interval-semantics). The `tae` and `vae`
+modes use the decoder that the script supplies with
+[`preview(decoder=...)`](../../docs/dgl.md#sampling-previews), and fall back to
+`proj` without one.
+
 Invalid source, missing or unknown input names, invalid input objects,
-incompatible input types, and malformed Base64 return HTTP 400 before the job
-is queued. Errors while running the script, such as invalid image data inside
-a valid Base64 input, appear in the job status.
+incompatible input types, malformed Base64, and invalid preview settings return
+HTTP 400 before the job is queued. Errors while running the script, such as
+invalid image data inside a valid Base64 input, appear in the job status.
 
 Failed jobs report `error.code` and `error.message`. When execution reports
 `out_of_memory`, the message includes the memory failure details available

@@ -12,6 +12,7 @@
 
 #include "async_jobs.h"
 #include "common/common.h"
+#include "common/options.h"
 #include "dgl_templates_builtin.h"
 
 namespace {
@@ -276,6 +277,8 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
     svr.Post("/sdcpp/v1/dgl/jobs", with_dgl_errors([&runtime](const Request& req, Response& res) {
                  std::string source;
                  std::vector<DglJobInput> inputs;
+                 std::string preview_mode;
+                 int preview_interval = 1;
                  try {
                      auto body = json::parse(req.body);
                      source    = std::move(body.at("source").get_ref<std::string&>());
@@ -285,6 +288,12 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
                      }
                      if (body.contains("inputs"))
                          inputs = parse_dgl_inputs(body.at("inputs"));
+                     preview_mode     = body.value("preview", std::string("none"));
+                     preview_interval = body.value("preview_interval", 1);
+                     if (!example_options::contains(example_options::preview_modes, preview_mode)) {
+                         send_error(res, 400, "preview must be none, proj, tae or vae");
+                         return;
+                     }
                  } catch (const std::invalid_argument& error) {
                      send_error(res, 400, error.what());
                      return;
@@ -299,6 +308,8 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
                  job->kind                    = AsyncJobKind::Dgl;
                  job->dgl_source              = std::move(source);
                  job->dgl_inputs              = std::move(inputs);
+                 job->dgl_preview_mode        = std::move(preview_mode);
+                 job->dgl_preview_interval    = preview_interval;
                  const auto origin            = req.get_header_value("Origin");
                  const bool loopback          = req.remote_addr == "127.0.0.1" || req.remote_addr == "::1" ||
                                                 req.remote_addr == "::ffff:127.0.0.1";
