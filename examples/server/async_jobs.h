@@ -65,7 +65,9 @@ struct AsyncGenerationJob {
     VidGenJobRequest vid_gen;
     std::string dgl_source;
     std::vector<DglJobInput> dgl_inputs;
-    bool dgl_allow_download = false;
+    bool dgl_allow_download      = false;
+    std::string dgl_preview_mode = "none";
+    int dgl_preview_interval     = 1;
     json dgl_result_info;
     std::vector<std::string> result_images_b64;
     json result_generation_info;
