@@ -89,35 +89,44 @@ namespace sd::api {
                 add(from_paths ? constant(entry, bindings) : adapter_path(entry, bindings), constant(weights->arguments[i].second, bindings));
             }
         }
-    };
 
-    static void collect_calls(const Expression& expr, const Bindings& bindings, std::map<std::string, std::vector<Expression>>& calls, LoRAMetadata& loras) {
-        if (!expr)
-            return;
-        if (expr->form == dgl::Expr::Form::Conditional) {
-            const auto condition = constant(argument(*expr, "condition"), bindings);
-            if (condition.is_boolean()) {
-                collect_calls(argument(*expr, condition.get<bool>() ? "then" : "else"), bindings, calls, loras);
-                return;
-            }
-        }
-        for (const auto& item : expr->arguments)
-            collect_calls(item.second, bindings, calls, loras);
-        if (expr->form == dgl::Expr::Form::Block) {
-            auto scope = bindings;
-            for (const auto& statement : expr->body) {
-                collect_calls(statement.value, scope, calls, loras);
+        void visit_body(const std::vector<dgl::Statement>& body, Bindings scope) {
+            for (const auto& statement : body) {
+                visit(statement.value, scope);
                 if (statement.form == dgl::Statement::Form::Binding)
                     scope.emplace(statement.name, statement.value);
             }
         }
-        if (expr->form != dgl::Expr::Form::Call)
+
+        void visit(const Expression& expr, const Bindings& bindings) {
+            if (!expr)
+                return;
+            if (expr->form == dgl::Expr::Form::Conditional) {
+                const auto condition = constant(argument(*expr, "condition"), bindings);
+                if (condition.is_boolean())
+                    visit(argument(*expr, condition.get<bool>() ? "then" : "else"), bindings);
+                return;
+            }
+            if (expr->form == dgl::Expr::Form::Block) {
+                visit_body(expr->body, bindings);
+                return;
+            }
+            for (const auto& item : expr->arguments)
+                visit(item.second, bindings);
+            if (expr->form == dgl::Expr::Form::Call && (expr->name == "apply_lora" || expr->name == "apply_loras"))
+                collect(*expr, bindings);
+        }
+    };
+
+    static void collect_calls(const Expression& expr, std::map<std::string, std::vector<Expression>>& calls) {
+        if (!expr)
             return;
-        // Resolve applications after their inputs, while block-local bindings are still in scope.
-        if (expr->name == "apply_lora" || expr->name == "apply_loras")
-            loras.collect(*expr, bindings);
-        else
+        if (expr->form == dgl::Expr::Form::Call)
             calls[expr->name].push_back(expr);
+        for (const auto& item : expr->arguments)
+            collect_calls(item.second, calls);
+        for (const auto& statement : expr->body)
+            collect_calls(statement.value, calls);
     }
 
     static std::string filename(const std::string& path) {
@@ -129,12 +138,11 @@ namespace sd::api {
         try {
             const auto syntax = dgl::parse_syntax(source, true);
             Bindings bindings;
-            LoRAMetadata loras;
             std::map<std::string, std::vector<Expression>> calls;
             for (const auto& statement : syntax.entry.body) {
-                collect_calls(statement.value, bindings, calls, loras);
                 if (!statement.name.empty())
                     bindings.emplace(statement.name, statement.value);
+                collect_calls(statement.value, calls);
             }
             if (calls["sample"].empty() && calls["sefi::sample"].empty())
                 return JSON::object();
@@ -180,6 +188,9 @@ namespace sd::api {
                 for (const auto* key : {"steps", "method", "eta", "scheduler", "strength"})
                     info.erase(key);
             }
+            LoRAMetadata loras;
+            if (calls.count("apply_lora") || calls.count("apply_loras"))
+                loras.visit_body(syntax.entry.body, {});
             info["loras"]        = std::move(loras.items);
             std::string infotext = info.value("prompt", "");
             for (const auto& lora : info.value("loras", JSON::array())) {
