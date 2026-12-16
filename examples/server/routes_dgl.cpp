@@ -288,12 +288,19 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
                      }
                      if (body.contains("inputs"))
                          inputs = parse_dgl_inputs(body.at("inputs"));
-                     preview_mode     = body.value("preview", std::string("none"));
-                     preview_interval = body.value("preview_interval", 1);
+                     preview_mode = body.value("preview", std::string("none"));
                      if (!example_options::contains(example_options::preview_modes, preview_mode)) {
                          send_error(res, 400, "preview must be none, proj, tae or vae");
                          return;
                      }
+                     const auto interval = body.value("preview_interval", json(1));
+                     if (!interval.is_number_integer()) {
+                         send_error(res, 400, "preview_interval must be an integer");
+                         return;
+                     }
+                     // No range check: the useful maximum is the step count, which is unknown until the
+                     // script runs. Any integer is safe because JobProgressGuard clamps it to at least 1.
+                     preview_interval = interval.get<int>();
                  } catch (const std::invalid_argument& error) {
                      send_error(res, 400, error.what());
                      return;
