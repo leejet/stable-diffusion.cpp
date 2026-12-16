@@ -105,15 +105,48 @@ template <typename Fn>
 inline sd::Tensor<float> process_vae_temporal_tiles(const sd::Tensor<float>& input,
                                                     const VAETemporalTilePlan& plan,
                                                     Fn&& on_processing) {
-    sd::Tensor<float> output;
+    // Collect the tiles and assemble the output once. Concatenating onto the growing output
+    // re-allocated and copied everything decoded so far for every tile (quadratic in video length).
+    std::vector<sd::Tensor<float>> tiles;
+    tiles.reserve(plan.tiles.size());
     for (const auto& tile : plan.tiles) {
         auto input_tile  = sd::ops::slice(input, 2, tile.start, tile.end);
         auto output_tile = on_processing(input_tile, tile);
         if (output_tile.empty()) {
             return {};
         }
-        output = output.empty() ? std::move(output_tile)
-                                : sd::ops::concat(output, output_tile, 2);
+        tiles.push_back(std::move(output_tile));
+    }
+    if (tiles.empty()) {
+        return {};
+    }
+    if (tiles.size() == 1) {
+        return std::move(tiles[0]);
+    }
+    std::vector<int64_t> shape = tiles[0].shape();
+    GGML_ASSERT(shape.size() >= 3);
+    int64_t frames = 0;
+    for (const auto& t : tiles) {
+        GGML_ASSERT(t.dim() == tiles[0].dim());
+        for (size_t i = 0; i < shape.size(); ++i) {
+            GGML_ASSERT(i == 2 || t.shape()[i] == shape[i]);
+        }
+        frames += t.shape()[2];
+    }
+    const int64_t inner = shape[0] * shape[1];
+    int64_t outer       = 1;
+    for (size_t i = 3; i < shape.size(); ++i) {
+        outer *= shape[i];
+    }
+    shape[2] = frames;
+    sd::Tensor<float> output(shape);
+    for (int64_t o = 0; o < outer; ++o) {
+        int64_t offset = o * frames * inner;
+        for (const auto& t : tiles) {
+            const int64_t chunk = t.shape()[2] * inner;
+            std::copy_n(t.data() + o * chunk, chunk, output.data() + offset);
+            offset += chunk;
+        }
     }
     return output;
 }
