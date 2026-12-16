@@ -15,6 +15,7 @@ on:
       [
         ".github/workflows/**",
         ".dockerignore",
+        "dgl-templates/**/*.dgl",
         "docs/dgl-builtins.md",
         "docker/Dockerfile*",
         "scripts/ci-cuda-cache.sh",
@@ -39,6 +40,7 @@ on:
       [
         ".github/workflows/**",
         ".dockerignore",
+        "dgl-templates/**/*.dgl",
         "docs/dgl-builtins.md",
         "docker/Dockerfile*",
         "scripts/ci-cuda-cache.sh",
