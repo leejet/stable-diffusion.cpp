@@ -1,6 +1,7 @@
 #include "download.h"
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -40,12 +41,28 @@ namespace sd::download {
         return true;
     }
 
+    bool available() {
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
+        return true;
+#else
+        return false;
+#endif
+    }
+
     std::string url_host(std::string_view url) {
         if (ascii_lowercase(url.substr(0, 8)) != "https://")
             throw std::runtime_error("expected an HTTPS URL");
         url.remove_prefix(8);
-        auto host = url.substr(0, url.find_first_of("/?#"));
-        host      = host.substr(0, host.find(':'));
+        auto host        = url.substr(0, url.find_first_of("/?#"));
+        const auto colon = host.find(':');
+        if (colon != std::string_view::npos) {
+            const auto text = host.substr(colon + 1);
+            int port        = 0;
+            const auto end  = std::from_chars(text.data(), text.data() + text.size(), port);
+            if (end.ec != std::errc{} || end.ptr != text.data() + text.size() || port <= 0 || port > 65535)
+                throw std::runtime_error("invalid URL port");
+            host = host.substr(0, colon);
+        }
         if (!valid_host(host))
             throw std::runtime_error("invalid URL hostname");
         return ascii_lowercase(host);
@@ -72,6 +89,9 @@ namespace sd::download {
             const auto name      = request.path.filename().u8string();
             progress.detail      = requests.size() == 1 ? name : std::to_string(index + 1) + "/" + std::to_string(requests.size()) + ": " + name;
             uint64_t transferred = 0;
+            // A file that is already present reports no progress, so it must not show the previous file's.
+            progress.completed = 0;
+            progress.total     = 0;
             const FileEvents transfer{cancelled,
                                       [&](const std::string& message) {
                                           std::lock_guard<std::mutex> lock(output_mutex);

@@ -90,8 +90,14 @@ static fs::path canonical_download_root(const fs::path& path) {
     return root;
 }
 
-DGLModelSources::DGLModelSources(const DGLModelSourceOptions& options, std::vector<fs::path> model_roots)
-    : cwd_(fs::canonical(fs::current_path())), model_roots_(std::move(model_roots)), hosts_(options.hosts), threads_(options.threads.value_or(sd::download::default_threads())) {
+DGLModelSources::DGLModelSources(const DGLModelSourceOptions& options,
+                                 std::vector<fs::path> model_roots,
+                                 std::function<bool(const fs::path&)> readable)
+    : cwd_(fs::canonical(fs::current_path())), model_roots_(std::move(model_roots)), readable_(std::move(readable)), hosts_(options.hosts), threads_(options.threads.value_or(sd::download::default_threads())) {
+    // A missing root keeps its trailing separator, which adds an empty component that no child has.
+    for (auto& root : model_roots_)
+        if (!root.has_filename() && root.has_relative_path())
+            root = root.parent_path();
     write_roots_.push_back(cwd_);
     for (const auto& dir : options.dirs)
         write_roots_.push_back(canonical_download_root(cwd_ / fs::u8path(dir)));
@@ -276,8 +282,12 @@ fs::path DGLModelSources::download_target(const DGLModelSourceDeclaration& entry
     const auto target = fs::weakly_canonical(path);
     // The server reports these states to clients, so do not reveal files outside its model directories.
     if (!model_roots_.empty() && std::none_of(model_roots_.begin(), model_roots_.end(),
-                                              [&](const auto& root) { return inside(root, target); }))
+                                              [&](const auto& root) { return inside(root, target); })) {
+        exists = readable_ && fs::is_regular_file(fs::status(target)) && readable_(target);
+        if (exists)
+            return target;
         throw std::runtime_error("download target is outside the server model directories: " + entry.path);
+    }
     exists = fs::is_regular_file(fs::status(path));
     if (exists)
         return target;
@@ -315,10 +325,13 @@ std::vector<DGLModelSourceStatus> DGLModelSources::inspect(std::string_view sour
                     if (previous->second->url != entry.url || previous->second->sha256 != entry.sha256)
                         throw std::runtime_error("conflicting declaration for " + entry.path +
                                                  " on line " + std::to_string(previous->second->line));
-                    continue;
+                    // Another spelling of the same file stays selectable by its declared path.
+                    if (previous->second->path == entry.path)
+                        continue;
+                } else {
+                    check_model_host(sd::download::url_host(entry.url), hosts_);
+                    targets.emplace_back(target, &entry);
                 }
-                check_model_host(sd::download::url_host(entry.url), hosts_);
-                targets.emplace_back(target, &entry);
             }
         } catch (const std::exception& error) {
             status.state  = DGLModelSourceStatus::State::Blocked;

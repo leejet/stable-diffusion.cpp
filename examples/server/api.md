@@ -1969,7 +1969,8 @@ work without `--autodl`, which only controls downloads at the start of a DGL job
 | `blocked` | The file cannot be downloaded: it is outside the server's model directories, or its host or target directory is not allowed. `reason` explains why. Existence is not reported for paths outside the model directories. |
 
 `download_allowed` is `true` for requests authenticated with a server API key
-and for loopback requests that send a same-origin `Origin` header. Otherwise
+and for loopback requests that send a same-origin `Origin` header, on a server
+built with [OpenSSL support](../../docs/build.md#openssl-support). Otherwise
 `download_reason` explains why. A malformed declaration returns HTTP 400.
 
 `POST /sdcpp/v1/dgl/downloads` takes `source` and an optional non-empty `paths`
@@ -1977,7 +1978,8 @@ array of declared paths. Without `paths`, it downloads every `missing` file. The
 downloads only declared files and applies the host, digest and directory checks
 from [DGL model downloads](README.md#dgl-model-downloads). Downloads run on their
 own queue and do not wait for generation jobs. A request that matches a queued or
-running download returns that job instead of queuing another one. Downloads and
+running download returns that job instead of queuing another one, including
+after the job has finished some of its files. Downloads and
 DGL jobs with automatic downloads transfer one file at a time, and each file
 uses up to `--download-threads` connections, so that limit applies to the whole
 server. Queued requests can include several files, which download in order. A
@@ -1992,6 +1994,7 @@ HTTP 409. After a download, the server refreshes the model file catalog.
 | `202 Accepted` | The response is the download job. Poll `poll_url` and cancel it with the job cancellation endpoint. |
 | `400 Bad Request` | The source is invalid, `paths` is empty, or a requested path is undeclared, `no_digest` or `blocked`. |
 | `403 Forbidden` | The request is not allowed to download. |
+| `501 Not Implemented` | The server was built without HTTPS download support. |
 | `409 Conflict` | No selected file is missing, or a pending download expects a different `sha256` for a selected file. |
 | `429 Too Many Requests` | The job queue is full. |
 

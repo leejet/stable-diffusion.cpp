@@ -280,6 +280,12 @@ namespace sd::download {
         if (fd < 0) {
             temporary = temporary_name();
             fd        = openat(temporary_dir(), temporary.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            if (fd < 0 && errno == ENOENT && cache >= 0) {
+                // Another download removed the cache after its last checkpoint; stage beside the target.
+                close(cache);
+                cache = -1;
+                fd    = openat(parent, temporary.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            }
             if (fd < 0)
                 throw file_error("cannot create temporary download file");
             owned = true;

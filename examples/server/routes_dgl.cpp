@@ -123,6 +123,9 @@ namespace {
         return loopback && req.get_header_value("Origin") == "http://" + req.get_header_value("Host");
     }
 
+    constexpr const char* download_auth_reason = "downloads require a server API key or a same-origin request from this machine";
+    constexpr const char* download_tls_reason  = "this server was built without HTTPS download support (SD_OPENSSL)";
+
     std::string parse_source_body(const json& body) {
         const auto& source = body.at("source").get_ref<const std::string&>();
         if (source.empty() || !valid_source(source))
@@ -389,16 +392,21 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
                          item["reason"] = status.reason;
                      models.push_back(std::move(item));
                  }
-                 const bool allowed = request_allows_download(runtime, req);
-                 json response      = {{"download_allowed", allowed}, {"models", std::move(models)}};
+                 const bool available = sd::download::available();
+                 const bool allowed   = available && request_allows_download(runtime, req);
+                 json response        = {{"download_allowed", allowed}, {"models", std::move(models)}};
                  if (!allowed)
-                     response["download_reason"] = "downloads require a server API key or a same-origin request from this machine";
+                     response["download_reason"] = available ? download_auth_reason : download_tls_reason;
                  send_json(res, 200, response);
              }));
 
     svr.Post("/sdcpp/v1/dgl/downloads", with_dgl_errors([&runtime](const Request& req, Response& res) {
                  if (!request_allows_download(runtime, req)) {
-                     send_error(res, 403, "downloads require a server API key or a same-origin request from this machine");
+                     send_error(res, 403, download_auth_reason);
+                     return;
+                 }
+                 if (!sd::download::available()) {
+                     send_error(res, 501, download_tls_reason);
                      return;
                  }
                  std::string source;
@@ -435,9 +443,12 @@ void register_dgl_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
                      const bool requested = std::find(paths.begin(), paths.end(), status.path) != paths.end();
                      if (!paths.empty() && !requested)
                          continue;
+                     // The key covers present files too, so it does not change as the job publishes them.
                      if (status.state == DGLModelSourceStatus::State::Present) {
-                         if (!status.sha256.empty())
+                         if (!status.sha256.empty()) {
                              checked.push_back(status.path);
+                             key += status.path + '\n' + status.url + '\n' + status.sha256 + '\n';
+                         }
                      } else if (status.state == DGLModelSourceStatus::State::Missing) {
                          selected.push_back(status.path);
                          checked.push_back(status.path);

@@ -332,7 +332,7 @@ the declared files that are missing and the script still uses. Choose
 You can start more downloads while one runs. They wait their turn, and the panel
 marks their files as **Queued**. Each download shows its progress and a button to
 cancel it or remove it from the queue. The panel disappears once the files are
-present. Downloads run separately from generation jobs. A declaration
+present. After a page reload, the panel resumes showing running downloads. Downloads run separately from generation jobs. A declaration
 without `sha256` shows a link instead, so that you can download the file yourself.
 In form view, the panel also lists model inputs whose file is neither in the
 server's model list nor declared by `# model-source:`.

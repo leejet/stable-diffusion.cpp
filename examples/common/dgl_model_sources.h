@@ -3,6 +3,7 @@
 
 #include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -71,6 +72,7 @@ class DGLModelSources {
     std::filesystem::path cwd_;
     std::vector<std::filesystem::path> write_roots_;
     std::vector<std::filesystem::path> model_roots_;
+    std::function<bool(const std::filesystem::path&)> readable_;
     std::vector<std::string> hosts_;
     int threads_;
     mutable std::mutex active_mutex_;
@@ -100,8 +102,11 @@ public:
         void release() noexcept;
     };
 
+    // With model roots, declared files must be inside them. `readable` accepts existing files outside
+    // them that the caller already lets scripts read, such as explicitly configured models.
     explicit DGLModelSources(const DGLModelSourceOptions& options,
-                             std::vector<std::filesystem::path> model_roots = {});
+                             std::vector<std::filesystem::path> model_roots             = {},
+                             std::function<bool(const std::filesystem::path&)> readable = {});
     // Reports each declared file without network access. Throws for malformed declarations.
     std::vector<DGLModelSourceStatus> inspect(std::string_view source) const;
     // Reserves the missing declared files, limited to `paths` when it is not empty. Throws

@@ -106,21 +106,28 @@ static std::function<void(const sd::download::Progress&)> download_progress(Asyn
         std::chrono::steady_clock::time_point at{};
         uint64_t transferred = 0;
         double rate          = 0;
+        // Retries and checkpoints report without new bytes; only new bytes keep the rate fresh.
+        std::chrono::steady_clock::time_point received{};
+        uint64_t latest = 0;
     };
     return [&job, sample = Sample{}](const sd::download::Progress& progress) mutable {
         const auto now = std::chrono::steady_clock::now();
         if (sample.at == std::chrono::steady_clock::time_point{} || progress.transferred < sample.transferred) {
-            sample = {now, progress.transferred, 0};
+            sample = {now, progress.transferred, 0, now, progress.transferred};
         } else if (const auto seconds = std::chrono::duration<double>(now - sample.at).count(); seconds >= 0.5) {
             const double current = double(progress.transferred - sample.transferred) / seconds;
             sample.rate          = sample.rate > 0 ? sample.rate * 0.7 + current * 0.3 : current;
             sample.at            = now;
             sample.transferred   = progress.transferred;
         }
+        if (progress.transferred > sample.latest) {
+            sample.latest   = progress.transferred;
+            sample.received = now;
+        }
         update_job_progress(job, "downloading", progress.detail.c_str(), 0, progress.completed, progress.total, "bytes");
         std::lock_guard<std::mutex> lock(job.progress_mutex);
         job.progress.rate         = sample.rate;
-        job.progress.rate_updated = now;
+        job.progress.rate_updated = sample.received;
     };
 }
 
@@ -775,7 +782,13 @@ void configure_server_file_access(ServerModels& models, const SDSvrParams& param
     std::vector<fs::path> roots;
     for (const auto& root : policy.models)
         roots.push_back(root.path);
-    models.dgl_model_sources.emplace(params.download, std::move(roots));
+    // Explicitly configured model files may sit outside the model directories, which is fine when present.
+    models.dgl_model_sources.emplace(params.download, std::move(roots), [&policy](const fs::path& path) {
+        return policy.configured_files.count(model_path_key(path)) > 0 ||
+               std::any_of(policy.model_bundles.begin(), policy.model_bundles.end(), [&](const fs::path& root) {
+                   return model_path_inside(root, path);
+               });
+    });
     models.dgl_auto_download = params.download.autodl.value_or(false);
 
     if (sd_ctx_set_file_access_callback(models.context.get(), allowed_dgl_path, &policy) != SD_STATUS_OK)
