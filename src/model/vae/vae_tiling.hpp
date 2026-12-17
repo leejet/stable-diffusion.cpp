@@ -123,30 +123,28 @@ inline sd::Tensor<float> process_vae_temporal_tiles(const sd::Tensor<float>& inp
     if (tiles.size() == 1) {
         return std::move(tiles[0]);
     }
+    // Allocate the output once and write each tile at its running frame offset.
+    // slice_assign validates rank and shape and throws std::invalid_argument on mismatch.
     std::vector<int64_t> shape = tiles[0].shape();
-    GGML_ASSERT(shape.size() >= 3);
+    if (shape.size() < 3) {
+        sd::tensor_throw_invalid_argument("VAE temporal tiles require rank >= 3: tile_shape=" +
+                                          sd::tensor_shape_to_string(shape));
+    }
     int64_t frames = 0;
     for (const auto& t : tiles) {
-        GGML_ASSERT(t.dim() == tiles[0].dim());
-        for (size_t i = 0; i < shape.size(); ++i) {
-            GGML_ASSERT(i == 2 || t.shape()[i] == shape[i]);
+        if (t.dim() != tiles[0].dim()) {
+            sd::tensor_throw_invalid_argument("VAE temporal tiles require matching rank: first_shape=" +
+                                              sd::tensor_shape_to_string(shape) + ", tile_shape=" +
+                                              sd::tensor_shape_to_string(t.shape()));
         }
         frames += t.shape()[2];
     }
-    const int64_t inner = shape[0] * shape[1];
-    int64_t outer       = 1;
-    for (size_t i = 3; i < shape.size(); ++i) {
-        outer *= shape[i];
-    }
     shape[2] = frames;
     sd::Tensor<float> output(shape);
-    for (int64_t o = 0; o < outer; ++o) {
-        int64_t offset = o * frames * inner;
-        for (const auto& t : tiles) {
-            const int64_t chunk = t.shape()[2] * inner;
-            std::copy_n(t.data() + o * chunk, chunk, output.data() + offset);
-            offset += chunk;
-        }
+    int64_t offset = 0;
+    for (const auto& t : tiles) {
+        sd::ops::slice_assign(&output, 2, offset, offset + t.shape()[2], t);
+        offset += t.shape()[2];
     }
     return output;
 }
