@@ -588,6 +588,19 @@ namespace TURBOVAED {
             throw std::runtime_error("TurboVAED is decode-only; pass an encode-capable VAE to vae_encode");
         }
 
+        sd::Tensor<float> decode(int n_threads,
+                                 const sd::Tensor<float>& x,
+                                 sd::TilingConfig tiling_params,
+                                 bool decode_video = false,
+                                 bool circular_x   = false,
+                                 bool circular_y   = false,
+                                 bool silent       = false) override {
+            if (circular_x || circular_y || circular_x_enabled || circular_y_enabled) {
+                throw std::runtime_error("TurboVAED does not support circular padding");
+            }
+            return VAE::decode(n_threads, x, tiling_params, decode_video, circular_x, circular_y, silent);
+        }
+
         ggml_cgraph* build_graph(const sd::Tensor<float>& z_tensor, bool decode_graph) {
             GGML_ASSERT(decode_graph);
             ggml_cgraph* gf = new_graph_custom(10240 * z_tensor.shape()[2]);
@@ -661,8 +674,17 @@ namespace TURBOVAED {
             auto resolved             = config;
             resolved.tile_frames      = std::min<int>(config.tile_frames, static_cast<int>(T_lat));
             resolved.overlap          = std::min<int>(config.overlap, resolved.tile_frames - 1);
-            const auto plan           = make_vae_temporal_tile_plan(T_lat, resolved);
             const int tscale          = temporal_scale();
+            if (tscale > 1 && T_lat > resolved.tile_frames) {
+                if (resolved.tile_frames < 2) {
+                    throw std::runtime_error("TurboVAED temporal decoding requires temporal_tile_frames >= 2 for multi-frame input");
+                }
+                if (resolved.overlap == 0) {
+                    LOG_WARN("TurboVAED temporal decode requires at least one overlapping latent frame; using overlap=1");
+                    resolved.overlap = 1;
+                }
+            }
+            const auto plan           = make_vae_temporal_tile_plan(T_lat, resolved);
             const int64_t T_out_total = temporal_upscale(static_cast<int>(T_lat));
 
             LOG_INFO("TurboVAED temporal tiling: T_lat=%lld, block=%d, overlap=%d, stride=%d, %lld chunks, T_out=%lld",

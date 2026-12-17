@@ -142,6 +142,9 @@ Pass that full VAE to `vae_encode` and `vae_to_dit_latents`, and TurboVAED to
 `dit_to_vae_latents` and `vae_decode`. The same separate-encoder setup can be
 used with FastWan and TurboVAED.
 
+TurboVAED does not support circular padding; decode and decoder-preview calls
+reject `circular_x=true` or `circular_y=true`.
+
 Edit the paths and prompts in the scripts' `var` blocks, then run from the
 repository root. The examples use 1280x704, 121 frames at 24 fps, and seed 123.
 
@@ -172,6 +175,10 @@ The examples use unquantized weights and automatic segmented compute with an
 at the cost of additional blending. Decode retries can enable temporal and
 spatial tiling after an allocation failure. See the shared
 [backend guide](../guides/backend.md) for backend budgets and tiling options.
+
+Multi-tile TurboVAED decoding requires at least two latent frames per tile.
+A zero temporal overlap is increased to one latent frame to keep all output
+frames covered. Single-frame input remains supported.
 
 Only the TI2V 5B checkpoint and TurboVAED decoder are supported, not the XTX
 autoregressive model or `sr_v3.pth` super-resolution module. Sampling draws
