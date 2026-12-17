@@ -1154,7 +1154,8 @@ supported by stb_image. Builds with `SD_WEBP=ON` also read WebP images.
 Grayscale with alpha is decoded as RGBA. Set `channels` to 1, 3 or 4 to
 request an output layout. `strict_channels=true` rejects a source with fewer
 channels than explicitly requested. `image::save(path, image)` selects PNG,
-JPEG or WebP from the filename extension.
+JPEG or WebP from the filename extension. In `image::save` and `image::encode`,
+`quality` applies to JPEG and WebP; WebP at `quality=100` is encoded losslessly.
 
 #### Numbered output paths
 
