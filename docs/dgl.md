@@ -248,7 +248,8 @@ A `# model-source:` comment in the script header records a model file's local
 double-quoted strings with DGL escapes and separate fields with commas. The
 optional `sha256` field is an unquoted 64-digit hexadecimal SHA-256 digest.
 
-Declarations with a digest can be used for automatic downloads. See the
+Declarations with a digest can be downloaded automatically or from the
+download button in the server's DGL editor. See the
 [SD 1.5 example](../dgl-templates/sd/sd1-5-txt2img.dgl),
 [CLI usage](../examples/cli/README.md#automatic-dgl-model-downloads), and
 [server setup](../examples/server/README.md#dgl-model-downloads).

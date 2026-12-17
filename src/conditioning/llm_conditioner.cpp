@@ -1668,7 +1668,7 @@ struct Fibo2Conditioner : public LLMEmbedder {
             constexpr int64_t max_side = 768;
             const int64_t factor       = llm->config.vision.patch_size * llm->config.vision.spatial_merge_size;
             const auto longest_side    = std::max(image.shape()[0], image.shape()[1]);
-            auto vision_dim = [&](int64_t size) {
+            auto vision_dim            = [&](int64_t size) {
                 if (longest_side <= max_side)
                     return sd::align_image_dimension(size, factor);
                 return std::max(factor, size * max_side / longest_side / factor * factor);
