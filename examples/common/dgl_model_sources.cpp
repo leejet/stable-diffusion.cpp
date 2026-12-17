@@ -273,10 +273,12 @@ fs::path DGLModelSources::download_target(const DGLModelSourceDeclaration& entry
     exists          = false;
     const auto path = model_source_path(cwd_, entry.path);
 #ifdef _WIN32
-    // Checking an untrusted UNC path can contact its SMB server before any HTTPS request.
+    // Checking an untrusted UNC path can contact its SMB server before any HTTPS request. A path that
+    // the caller approves lexically, such as a configured model, is trusted.
     if (path.native().compare(0, 2, L"\\\\") == 0 &&
         std::none_of(write_roots_.begin(), write_roots_.end(),
-                     [&](const auto& root) { return inside(root, path.lexically_normal()); }))
+                     [&](const auto& root) { return inside(root, path.lexically_normal()); }) &&
+        !(readable_ && readable_(path.lexically_normal())))
         throw std::runtime_error("UNC model path requires an explicitly allowed download directory");
 #endif
     const auto target = fs::weakly_canonical(path);

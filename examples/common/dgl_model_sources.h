@@ -103,7 +103,8 @@ public:
     };
 
     // With model roots, declared files must be inside them. `readable` accepts existing files outside
-    // them that the caller already lets scripts read, such as explicitly configured models.
+    // them that the caller already lets scripts read, such as explicitly configured models. It must
+    // decide from the path text alone: it also vets UNC paths before any file system access.
     explicit DGLModelSources(const DGLModelSourceOptions& options,
                              std::vector<std::filesystem::path> model_roots             = {},
                              std::function<bool(const std::filesystem::path&)> readable = {});
