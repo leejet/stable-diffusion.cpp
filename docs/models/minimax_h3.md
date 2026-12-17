@@ -139,6 +139,7 @@ Select optional components when required by your checkpoint or task.
 | [Interpolated latent hires](../../dgl-templates/minimax_h3/minimax-h3-latent-hires.dgl) | Resize the draft latent, then run a second sampling pass. |
 | [Learned latent hires](../../dgl-templates/minimax_h3/minimax-h3-learned-hires.dgl) | Use a learned latent upscaler between sampling passes. |
 | [Audio/video continuation](../../dgl-templates/minimax_h3/minimax-h3-av-continuation.dgl) | Generate and join two clips with shared audio and video context. |
+| [Audio/video continuation](../../dgl-templates/minimax_h3/minimax-h3-av-two-clips-joined-via-guided-conditioning.dgl) | Generate two clips from separate prompts and join them seamlessly using the end of the first clip as a reference guide. |
 
 #### Run a script
 
