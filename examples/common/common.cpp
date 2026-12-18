@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -615,7 +616,8 @@ ArgOptions SDContextParams::get_options() {
             return -1;
         }
         const char* arg = argv[index];
-        wtype           = str_to_sd_type(arg);
+        // ComfyUI's name for the INT8 tensorwise ConvRot checkpoints that -M convert writes.
+        wtype = strcmp(arg, "int8_convrot") == 0 ? SD_TYPE_I8 : str_to_sd_type(arg);
         if (wtype == SD_TYPE_COUNT) {
             LOG_ERROR("error: invalid weight format %s",
                       arg);
@@ -791,7 +793,9 @@ ArgOptions SDContextParams::get_options() {
         {"",
          "--type",
          "weight type (examples: f32, f16, q4_0, q4_1, q5_0, q5_1, q8_0, q2_K, q3_K, q4_K). "
-         "If not specified, the default is the type of the weight file",
+         "If not specified, the default is the type of the weight file. "
+         "i8 and its alias int8_convrot are accepted for --type in every mode, but only -M convert uses them: "
+         "it writes INT8 ConvRot safetensors (docs/guides/int8_convrot.md)",
          on_type_arg},
         {"",
          "--rng",

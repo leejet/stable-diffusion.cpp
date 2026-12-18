@@ -220,6 +220,35 @@ Requantization changes numerical results, and conversion overhead depends on
 matrix shape. Row-split models and unsupported layers use their original
 execution paths.
 
+## Writing INT8 convrot with `-M convert`
+
+`sd-cli -M convert --type i8` (alias `int8_convrot`) writes this format from a
+floating-point checkpoint, for example the bf16 safetensors on Hugging Face:
+
+```sh
+./bin/sd-cli -M convert -m qwen_image_2.1_bf16.safetensors -o qwen_image_2.1_int8_convrot.safetensors --type int8_convrot
+```
+
+- The output must be `.safetensors`; GGUF has no INT8 tensorwise layout.
+- By default the linear weights inside the repeated blocks are quantized
+  (`blocks.<n>.` in the name, e.g. `transformer_blocks.3.attn.to_q.weight`; norms
+  excluded), as ComfyUI's INT8 convrot checkpoints and Comfy-Org's comfy-quants
+  recipes do. Embedders, modulation and the input and output projections keep their
+  source type. `--tensor-type-rules "<regex>=i8"` quantizes further linear weights;
+  a rule with another type keeps a block weight out (the first matching rule wins).
+- Weights whose input width is a multiple of 256 get the H256 rotation; others are
+  written as plain `int8_tensorwise` without the `convrot` keys.
+- Quantization runs in F32: the rotation is sd.cpp's runtime rotation, the row scale
+  is `max(abs(W_rot[o, :])) / 127`, codes are rounded half to even and clamped to
+  `[-127, 127]`. The scale is stored as F32 `[out_features, 1]` and the marker JSON
+  byte for byte as ComfyUI writes it.
+
+Measured with Qwen Image 2.1: converting Comfy-Org's
+`qwen_image_2.1_bf16.safetensors` gives the same tensors as Comfy-Org's
+`qwen_image_2.1_int8_convrot.safetensors` (805 of 6,979,321,856 INT8 codes differ by
+one, scales within 2.4e-7 relative, every other tensor and marker byte-identical);
+the conversion takes about 40 s on an Apple M5.
+
 ## Example
 
 ComfyUI INT8 convrot safetensors can be passed to `--diffusion-model` without conversion:
