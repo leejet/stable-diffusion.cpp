@@ -121,6 +121,8 @@ namespace sd::weights {
         // Loads, stages and merges the weights; on success the caller holds their leases.
         AllocStatus prepare(const std::vector<ggml_tensor*>& tensors, bool prefetch_upload = false);
         void release(const std::vector<ggml_tensor*>& tensors);
+        bool release_after(const std::vector<ggml_tensor*>& tensors, ggml_backend_t backend,
+                           const std::shared_ptr<ggml_backend_event>& event);
         void evict_session_copies(const std::vector<ggml_tensor*>& tensors);
         bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors, ggml_backend_t compute_backend);
         ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const;

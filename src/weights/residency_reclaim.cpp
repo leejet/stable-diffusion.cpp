@@ -165,6 +165,7 @@ namespace sd::weights {
         size_t released = 0;
         for (const auto& action : sd::weights::plan_reclaim(residency_snapshot(request, nullptr, &pins), request)) {
             auto& pin = *pins.at(action.allocation);
+            pin.wait_upload();
             if (!pin.registration->release())
                 continue;
             pin = {};
@@ -503,7 +504,14 @@ namespace sd::weights {
             // The old weights are unpinned. Hand the allocation to the next upload before it can enter the idle pool.
             const bool hand_off = prefetch_buffer != nullptr && !prefetch_buffer->buffer && prefetch_buffer->bytes == block.bytes &&
                                   prefetch_buffer->type == ggml_backend_buffer_get_type(block.buffer);
-            auto* kept          = store_.release_compute(it->get(), hand_off);
+            if (hand_off) {
+                prefetch_buffer->last_use = (*it)->last_use.lock();
+                if (prefetch_buffer->last_use) {
+                    (*it)->last_use.reset();
+                    (*it)->upload.reset();
+                }
+            }
+            auto* kept = store_.release_compute(it->get(), hand_off);
             if (hand_off)
                 prefetch_buffer->buffer.reset(kept);
             return true;
