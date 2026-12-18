@@ -275,7 +275,8 @@ namespace sd::weights {
         bool can_mmap_storage(const TensorState& state) const;
         size_t host_weight_bytes() const;
         // Executes the first RAM reclaim action the planner allows.
-        bool evict_host_weight_block(const std::unordered_set<TensorState*>& protected_states, const PriorityLimit* limit);
+        bool evict_host_weight_block(const Request& request);
+        bool make_room_for_host_weights(size_t bytes, size_t& available);
         using HostPins = std::unordered_map<uintptr_t, HostPin*>;
         // With pins, the planner ranks only these registrations and leaves the RAM copies in place.
         Snapshot residency_snapshot(const Request& plan, ggml_backend_t backend, const HostPins* pins = nullptr) const;
