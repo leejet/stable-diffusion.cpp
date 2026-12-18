@@ -6,6 +6,7 @@
 #include <unordered_set>
 
 #include "weights/memory_budget.h"
+#include "core/ggml_compat.h"
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "weights/accounting.h"
@@ -42,7 +43,18 @@ namespace sd::weights {
         }
         // Weight copies go first: a copy demoted once is cheap to drop later, while compute
         // buffers are reused by every graph.
-        const auto candidates  = plan_reclaim(request, required_params, preferred_eviction_order, protected_params);
+        auto candidates = plan_reclaim(request, required_params, preferred_eviction_order, protected_params);
+        if (prefetch_buffer && !prefetch_buffer->buffer && ggml_backend_supports_ordered_submissions(request.compute_backend)) {
+            // An exact handoff avoids returning smaller blocks to the shared pool,
+            // which would synchronize the entire device during an upload.
+            const auto match = std::find_if(candidates.begin(), candidates.end(), [&](const auto& block) {
+                return block.bytes == prefetch_buffer->bytes && ggml_backend_buffer_get_type(block.buffer) == prefetch_buffer->type &&
+                       std::any_of(store_.compute_blocks().begin(), store_.compute_blocks().end(),
+                                   [&](const auto& copy) { return copy->buffer == block.buffer; });
+            });
+            if (match != candidates.end())
+                std::rotate(candidates.begin(), match, match + 1);
+        }
         auto protected_weights = protected_params;
         protected_weights.insert(protected_weights.end(), required_params.begin(), required_params.end());
         for (const auto& block : candidates) {

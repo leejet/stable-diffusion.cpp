@@ -1446,6 +1446,24 @@ namespace sd::weights {
         }
     }
 
+    bool Residency::release_after(const std::vector<ggml_tensor*>& tensors, ggml_backend_t backend,
+                                  const std::shared_ptr<ggml_backend_event>& event) {
+        std::vector<TensorState*> states;
+        if (!resolve(tensors, states))
+            return false;
+        for (const auto* state : states) {
+            if (!state->staged() || state->compute_copy()->compute_backend != backend ||
+                state->applied_epoch() != UINT64_MAX || state->cached_lora())
+                return false;
+        }
+        // Only the last read on this stream matters. Exact-size handoffs wait
+        // on the upload stream, all other releases wait before freeing storage.
+        for (auto* state : states)
+            state->compute_copy()->last_use = event;
+        finish_compute_backend_usage(states);
+        return true;
+    }
+
     void Residency::release(const std::vector<ggml_tensor*>& tensors) {
         if (tensors.empty()) {
             return;
