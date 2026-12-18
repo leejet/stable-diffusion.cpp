@@ -209,7 +209,11 @@ Device order:
 2. Weights needed later by the current plan.
 3. Actions that reload none of the request's weights.
 4. Drops and releases before moves.
-5. The caller's preferred eviction order, then least recently used.
+5. Staged blocks whose weights all have another resident copy or a reusable
+   merged LoRA cache. A single missing weight can force a file read on reuse.
+6. For an upload that can take over a staging buffer, an exact match in
+   buffer type and size.
+7. The caller's preferred eviction order, then least recently used.
 
 RAM order: merged caches oldest first, then weights needed later, then shared
 compute copies, then least recently used.
