@@ -89,7 +89,7 @@ static sd_cache_mode_t parse_cache(const char* text) {
     for (int i = 0; i < 7; ++i)
         if (strcmp(text, names[i]) == 0)
             return static_cast<sd_cache_mode_t>(i);
-    return static_cast<sd_cache_mode_t>(-1);
+    return SD_CACHE_MODE_COUNT;
 }
 
 static sd_vae_format_t parse_vae_format(const char* text) {
@@ -431,7 +431,7 @@ static void add_cache_specs(std::vector<ParamSpec>& specs) {
     cache.integer("cache.max_cached_steps", &sd::CacheConfig::max_cached_steps, INT32_MIN, INT32_MAX);
     cache.integer("cache.max_continuous_cached_steps", &sd::CacheConfig::max_continuous_cached_steps, INT32_MIN, INT32_MAX);
     cache.integer("cache.max_warmup_steps", &sd::CacheConfig::max_warmup_steps, 0, INT32_MAX);
-    cache.choice("cache.mode", &sd::CacheConfig::mode, parse_cache, static_cast<sd_cache_mode_t>(-1));
+    cache.choice("cache.mode", &sd::CacheConfig::mode, parse_cache, SD_CACHE_MODE_COUNT);
     cache.boolean("cache.reset_error_on_compute", &sd::CacheConfig::reset_error_on_compute);
     cache.number("cache.residual_diff_threshold", &sd::CacheConfig::residual_diff_threshold, 0, std::numeric_limits<float>::max());
     cache.number("cache.reuse_threshold", &sd::CacheConfig::reuse_threshold, 0, std::numeric_limits<float>::max());
