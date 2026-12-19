@@ -126,7 +126,7 @@ namespace sd_vulkan_attention {
             return false;
         float params[3];
         std::memcpy(params, dst->op_params, sizeof(params));
-        if (dst->src[4] || !std::isfinite(params[0]) || params[1] != 0.f || params[2] != 0.f ||
+        if (dst->src[4] || dst->src[5] || !std::isfinite(params[0]) || params[1] != 0.f || params[2] != 0.f ||
             q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
             dst->type != GGML_TYPE_F32 || dst->view_src || !supported_dim(q->ne[0]) || k->ne[0] != q->ne[0] ||
             q->ne[1] < 512 || k->ne[1] < 512 || q->ne[3] != 1 || k->ne[3] != 1 ||

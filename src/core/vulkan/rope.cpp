@@ -154,6 +154,17 @@ namespace sd_vulkan_rope {
             nodes[count++] = t;
             return true;
         }
+
+        int match_rope(ggml_backend_dev_t device, ggml_cgraph* graph, int first) const {
+            const int length = match(device, graph, first, nullptr);
+            if (length < 3)
+                return 0;
+            // Fusion removes the chunk buffers, but the shader still reads the RMS weight.
+            const auto* weight = ggml_graph_node(graph, first + 1)->src[1];
+            while (weight->view_src)
+                weight = weight->view_src;
+            return std::find(nodes, nodes + count, weight) == nodes + count ? length : 0;
+        }
     };
 
     static bool value_cast(const ggml_tensor* scale, const ggml_tensor* permute, const ggml_tensor* out) {
@@ -200,8 +211,8 @@ namespace sd_vulkan_rope {
                 return 0;
         }
         if (post->op == GGML_OP_RMS_NORM) {
-            const int count = match(device, graph, next, nullptr);
-            return count >= 3 ? chunks.count + count : 0;
+            const int count = chunks.match_rope(device, g, next);
+            return count ? chunks.count + count : 0;
         }
         const auto* out = ggml_graph_node(g, next + 2);
         return info.float16 && info.max_group_size[0] >= 128 && info.max_group_invocations >= 128 &&
@@ -239,7 +250,7 @@ namespace sd_vulkan_rope {
                 if (last + 2 >= ggml_graph_n_nodes(graph) ||
                     !value_cast(post, ggml_graph_node(graph, last + 1), ggml_graph_node(graph, last + 2)))
                     continue;
-            } else if (match(device, graph, last, nullptr) < 3) {
+            } else if (!chunks.match_rope(device, graph, last)) {
                 continue;
             }
             chunks.nodes[chunks.count++] = post;
