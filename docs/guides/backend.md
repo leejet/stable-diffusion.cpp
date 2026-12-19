@@ -106,13 +106,18 @@ Use `--list-devices` to see the device names available on the system.
 
 ### Row split (`--split-mode row`)
 
-`--split-mode` selects how a multi-device module distributes its weights:
-`layer` (the default, described above) or `row`. It accepts a single mode or
-per-module assignments:
+Use `--split-mode layer` (the default) for CUDA. Both the bundled GGML and
+current upstream GGML lack CUDA row split support. If you request `row` on
+CUDA with either build, sd.cpp logs a warning and uses layer split, including
+its weight loading and LoRA settings.
+
+Row split requires all devices to belong to the same GGML backend registry
+and the backend to provide a compatible split buffer. For example, with two
+SYCL devices you can choose one mode or assign modes per module.
 
 ```shell
-sd-cli -m model.safetensors -p "a cat" --backend "diffusion=cuda0&cuda1" --split-mode row
-sd-cli -m model.safetensors -p "a cat" --backend "diffusion=cuda0&cuda1,te=cuda0&cuda1" --split-mode diffusion=row,te=layer
+sd-cli -m model.safetensors -p "a cat" --backend "diffusion=sycl0&sycl1" --split-mode row
+sd-cli -m model.safetensors -p "a cat" --backend "diffusion=sycl0&sycl1,te=sycl0&sycl1" --split-mode diffusion=row,te=layer
 ```
 
 
@@ -120,13 +125,9 @@ In row mode the module keeps executing on its main (first listed) device, but
 its transformer-block matmul weights are allocated in the backend's row-split
 buffer type, which slices each weight's rows across the listed devices in
 proportion to free memory and runs those matmuls on all devices in parallel.
-Compared to a layer split this uses all GPUs within every layer (instead of
-sequentially device by device) at the cost of a cross-device reduction per
-matmul - usually the faster option when the devices have fast interconnect.
-
-Row split requires a compatible split-buffer export from the linked GGML
-backend. If it is unavailable (or the listed devices belong to different backend
-registries), the module falls back to a layer split.
+The devices exchange data for each split matmul, so performance depends on
+the interconnect. If the devices are incompatible or no weights are eligible,
+the module falls back to layer split.
 Embeddings, normalization weights, biases and other non-block tensors stay in
 regular buffers on the main device.
 
@@ -136,7 +137,7 @@ GGML does not expose exact shard allocation sizes, the managed budget currently
 counts a split buffer's full size on each participating device. This is a
 conservative bound and can reject otherwise feasible layouts.
 
-LoRA mode `merge` cannot patch row-split tensors. With `--split-mode row`,
+LoRA mode `merge` cannot patch row-split tensors. When row split is active,
 `--lora-apply-mode auto` selects `forward`.
 
 ## Automatic placement (`--auto-fit on|off`)
