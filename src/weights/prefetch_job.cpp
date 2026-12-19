@@ -649,15 +649,16 @@ namespace sd::weights {
         for (const auto& group : uploads_) {
             if (group->source != PrefetchSource::Resident)
                 continue;
-            // Only ordinary host storage survives publication. File batches and
-            // merged copies can lose their source buffers as soon as we return.
+            // The host allocation must retain the upload event until it can be freed.
             const bool ordered = consumer == group->backend && group->transfer.event && ggml_backend_supports_device_event_wait(consumer) &&
                                  std::all_of(group->buffers.begin(), group->buffers.end(), [&](const auto& staging) {
                                      const auto& tensors = staging.block->staged_tensors;
                                      return std::all_of(tensors.begin(), tensors.end(), [&](const auto& item) {
                                          auto* state = item.first;
+                                         if (const auto& merged = entries_.at(state).merged)
+                                             return merged->pin && ggml_backend_buffer_is_host(merged->tensor.buffer);
                                          const auto* storage = state->storage_copy();
-                                         return !entries_.at(state).merged && storage && !storage->shared && storage->buffer &&
+                                         return storage && !storage->shared && storage->buffer &&
                                                 storage->buffer == state->tensor->buffer && ggml_backend_buffer_is_host(storage->buffer);
                                      });
                                  });
@@ -668,7 +669,7 @@ namespace sd::weights {
             ggml_backend_event_wait(group->backend, group->transfer.event.get());
             for (const auto& staging : group->buffers) {
                 for (const auto& pair : staging.block->staged_tensors) {
-                    auto* pin = pair.first->host_pin();
+                    auto* pin = pair.first->host_pin(entries_.at(pair.first).merged.get());
                     if (pin->upload_queue != group->transfer.queue)
                         pin->wait_upload();
                     pin->upload_queue = group->transfer.queue;
