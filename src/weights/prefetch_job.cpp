@@ -547,7 +547,22 @@ namespace sd::weights {
         return copies;
     }
 
+    void PrefetchJob::defer_release(PrefetchReservations& reservations, ggml_backend_t backend, PrefetchBuffer& buffer) {
+        if (!buffer.buffer || !buffer.last_use || !sd_backend_is(backend, "Vulkan"))
+            return;
+        // A rejected handoff still occupies device memory but provides no weight copies.
+        auto pending = std::make_unique<StagedBuffer>();
+        pending->block = std::make_unique<ComputeStagingBlock>();
+        pending->block->compute_backend = backend;
+        pending->block->buffer = buffer.buffer.release();
+        pending->previous_read = std::move(buffer.last_use);
+        pending->memory = reservations.reserve_staging(*pending->block);
+        deferred_release_ = std::move(pending);
+    }
+
     bool PrefetchJob::submit(WeightTransfer& uploader, UploadPhase phase) {
+        if (phase == UploadPhase::AfterCompute)
+            deferred_release_.reset();
         for (const auto& group : uploads_) {
             if (group->source != PrefetchSource::Resident || group->transfer.submitted)
                 continue;

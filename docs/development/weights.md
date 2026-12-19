@@ -409,7 +409,9 @@ Vulkan and Windows CUDA submit the current segment before waiting on the
 host for the last reader of a reused buffer. This keeps Vulkan upload
 events on the transfer queue for both direct and staged uploads and
 avoids serializing CUDA copies under WDDM. The compute queue can still
-wait on the upload event.
+wait on the upload event. If Vulkan prefetch cannot use a buffer after
+reclaim hands it off, the job keeps its memory charged until it releases
+the buffer after submission or during cancellation.
 
 CUDA, ROCm, MUSA and Metal provide both capabilities when events are
 available. Vulkan enables them for asynchronous execution without forced
