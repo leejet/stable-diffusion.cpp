@@ -17,6 +17,35 @@
 #include "runtime/latent-preview.h"
 
 namespace sd::dgl::ops {
+    static Tensor<float> halve_preview_latent(const Tensor<float>& latents) {
+        const auto& shape = latents.shape();
+        if (shape.size() < 2 || shape[0] < 32 || shape[1] < 32 || shape[0] % 2 != 0 || shape[1] % 2 != 0) {
+            return latents;
+        }
+        const int64_t w = shape[0], h = shape[1];
+        int64_t rest = 1;
+        for (size_t i = 2; i < shape.size(); ++i) {
+            rest *= shape[i];
+        }
+        std::vector<int64_t> out_shape = shape;
+        out_shape[0]                   = w / 2;
+        out_shape[1]                   = h / 2;
+        Tensor<float> out(out_shape);
+        const float* src = latents.data();
+        float* dst       = out.data();
+        for (int64_t r = 0; r < rest; ++r) {
+            const float* plane = src + r * w * h;
+            float* oplane      = dst + r * (w / 2) * (h / 2);
+            for (int64_t y = 0; y < h / 2; ++y) {
+                for (int64_t x = 0; x < w / 2; ++x) {
+                    const float* p          = plane + (2 * y) * w + 2 * x;
+                    oplane[y * (w / 2) + x] = 0.25f * (p[0] + p[1] + p[w] + p[w + 1]);
+                }
+            }
+        }
+        return out;
+    }
+
     static void preview_image(int step, const Tensor<float>& latents, SDVersion version, preview_t preview_mode, models::VAE* decoder, RunEvents& events, bool is_noisy) {
         bool is_video           = preview_latent_tensor_is_video(latents);
         uint32_t dim            = is_video ? static_cast<uint32_t>(latents.shape()[3]) : static_cast<uint32_t>(latents.shape()[2]);
@@ -121,8 +150,13 @@ namespace sd::dgl::ops {
 
         if (decoder && (preview_mode == PREVIEW_VAE || preview_mode == PREVIEW_TAE)) {
             auto vae_latents = decoder->dit_to_vae_latents(_latents);
-            auto decoded     = decoder->first_stage_model->decode(decoder->n_threads, vae_latents, decoder->vae_tiling_params, is_video,
-                                                                  decoder->circular_x, decoder->circular_y, true);
+            // The video TAE decodes t_upscale frames at full size to keep one, so a preview through it costs more
+            // than a step of a small model; a 2x2-averaged latent is a quarter of the work and still shows the picture.
+            if (preview_mode == PREVIEW_TAE && decoder->first_stage_model->get_desc() == "taehv") {
+                vae_latents = halve_preview_latent(vae_latents);
+            }
+            auto decoded = decoder->first_stage_model->decode(decoder->n_threads, vae_latents, decoder->vae_tiling_params, is_video,
+                                                              decoder->circular_x, decoder->circular_y, true);
             if (decoded.empty()) {
                 LOG_ERROR("preview decode failed at step %d", step);
                 return;
