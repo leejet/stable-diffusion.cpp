@@ -526,8 +526,15 @@ bool save_results(const SDCliParams& cli_params,
         video_path += ext;
         std::string final_ext_lower = ext.u8string();
         std::transform(final_ext_lower.begin(), final_ext_lower.end(), final_ext_lower.begin(), ::tolower);
-        const bool mux_audio = generated_audio != nullptr && (final_ext_lower == ".avi" || final_ext_lower == ".webm" || final_ext_lower == ".mp4");
-        if (create_video_from_sd_images(video_path.u8string().c_str(), results.data(), num_results, gen_params.fps.value(), cli_params.compression_quality, mux_audio ? generated_audio : nullptr, params, results.video_frames()) == 0) {
+        bool mux_audio = generated_audio != nullptr && (final_ext_lower == ".avi" || final_ext_lower == ".webm" || final_ext_lower == ".mp4");
+        bool saved     = create_video_from_sd_images(video_path.u8string().c_str(), results.data(), num_results, gen_params.fps.value(), cli_params.compression_quality, mux_audio ? generated_audio : nullptr, params, results.video_frames()) == 0;
+        if (!saved && mux_audio) {
+            // WebM audio needs FFmpeg; keep the generated result instead of discarding it.
+            LOG_WARN("cannot mux audio into '%s'; saving the video without audio", video_path.u8string().c_str());
+            mux_audio = false;
+            saved     = create_video_from_sd_images(video_path.u8string().c_str(), results.data(), num_results, gen_params.fps.value(), cli_params.compression_quality, nullptr, params, results.video_frames()) == 0;
+        }
+        if (saved) {
             LOG_INFO("save result video to '%s'", video_path.u8string().c_str());
             if (generated_audio != nullptr && !mux_audio) {
                 fs::path wav_path = video_path;
