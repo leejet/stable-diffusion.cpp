@@ -1,5 +1,6 @@
 #include "core/ggml_extensions.h"
 #include "ggml-ext-vulkan.h"
+#include "qkv_value_cast.h"
 #include "rms_rope_apply.h"
 #include "rms_rope_cast.h"
 #include "rms_rope_head64.h"
@@ -21,8 +22,9 @@ namespace sd_vulkan_rope {
         float eps;
         uint32_t w_offset;
         float output_scale;
+        uint32_t dst_tokens;
     };
-    static_assert(sizeof(Parameters) == 68 && sizeof(FusedParameters) == 80, "RoPE push constant layout mismatch");
+    static_assert(sizeof(Parameters) == 68 && sizeof(FusedParameters) == 84, "RoPE push constant layout mismatch");
     static const ggml_ext_vulkan_api* api(ggml_backend_dev_t device) {
         auto query = reinterpret_cast<ggml_ext_vulkan_api_fn>(ggml_backend_reg_get_proc_address(
             ggml_backend_dev_backend_reg(device), "ggml_ext_vulkan_v1"));
@@ -69,7 +71,8 @@ namespace sd_vulkan_rope {
     static bool fused_supports(ggml_backend_dev_t device, const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* rope) {
         ggml_ext_vulkan_device_info info;
         if (!api(device)->device_info(device, &info) || info.fusion_disabled || !info.subgroup_shuffle || !info.full_subgroups ||
-            info.subgroup_size != 32 || !is_rope(rope) || !supports(device, rope, nullptr) ||
+            (info.subgroup_size != 32 && !(info.subgroup_size_control && info.subgroup_min_size <= 32 && info.subgroup_max_size >= 32)) ||
+            !is_rope(rope) || !supports(device, rope, nullptr) ||
             norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || mul->src[0] != norm || rope->src[0] != mul)
             return false;
         const auto* x      = norm->src[0];
@@ -125,6 +128,124 @@ namespace sd_vulkan_rope {
             return 5;
         return first + 3 < ggml_graph_n_nodes(g) && cast_supports(device, ggml_graph_node(g, first + 2), nullptr, ggml_graph_node(g, first + 3)) ? 4 : 3;
     }
+    // A chunked QKV projection produces a tree of token concatenations over
+    // strided views. Keep the projection storage live and read those views directly.
+    struct Chunks {
+        static constexpr int limit = 8;
+        const ggml_tensor* nodes[2 * limit];
+        int count = 0;
+
+        bool collect(const ggml_tensor* t, int depth = 0) {
+            if (depth >= limit || t->type != GGML_TYPE_F32 || t->ne[0] != 128 || t->ne[3] != 1 || t->view_src)
+                return false;
+            if (t->op == GGML_OP_CONCAT && t->op_params[0] == 2) {
+                if (!collect(t->src[0], depth + 1) || !collect(t->src[1], depth + 1))
+                    return false;
+            } else if (t->op == GGML_OP_CONT) {
+                const auto* x = t->src[0];
+                if (!ggml_are_same_shape(x, t) || x->type != GGML_TYPE_F32 || x->nb[0] != 4 ||
+                    x->nb[1] != 128 * 4 || x->nb[2] != 3 * x->nb[1] * x->ne[1])
+                    return false;
+            } else {
+                return false;
+            }
+            if (count == 2 * limit - 1)
+                return false;
+            nodes[count++] = t;
+            return true;
+        }
+    };
+
+    static bool value_cast(const ggml_tensor* scale, const ggml_tensor* permute, const ggml_tensor* out) {
+        if (scale->op != GGML_OP_SCALE || scale->type != GGML_TYPE_F32 || param(scale, 1) != 0.f ||
+            permute->op != GGML_OP_PERMUTE || permute->src[0] != scale || permute->view_offs != 0 ||
+            out->op != GGML_OP_CPY || out->src[0] != permute || out->type != GGML_TYPE_F16 ||
+            !ggml_is_contiguous(out) || !ggml_are_same_shape(permute, out))
+            return false;
+        for (int i : {0, 1, 2, 3}) {
+            int j = i == 1 ? 2 : i == 2 ? 1
+                                        : i;
+            if (permute->ne[i] != scale->ne[j] || permute->nb[i] != scale->nb[j])
+                return false;
+        }
+        return true;
+    }
+
+    static int match_chunks(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
+        auto* g       = const_cast<ggml_cgraph*>(graph);
+        const int end = ggml_graph_n_nodes(g);
+        int next      = first;
+        while (next < end && next - first < 2 * Chunks::limit - 1) {
+            const auto op = ggml_graph_node(g, next)->op;
+            if (op != GGML_OP_CONT && op != GGML_OP_CONCAT)
+                break;
+            ++next;
+        }
+        if (next - first < 3 || next + 2 >= end)
+            return 0;
+        auto* join = ggml_graph_node(g, next - 1);
+        auto* post = ggml_graph_node(g, next);
+        Chunks chunks;
+        if (post->src[0] != join || !chunks.collect(join) || chunks.count != next - first)
+            return 0;
+        ggml_ext_vulkan_device_info info;
+        if (!api(device)->device_info(device, &info) || info.fusion_disabled ||
+            info.max_push_constants < sizeof(FusedParameters) || !bounded(join, info) ||
+            ggml_nelements(join) > UINT32_MAX)
+            return 0;
+        for (int i = 0; i < chunks.count; ++i) {
+            auto* node = chunks.nodes[i];
+            if (ggml_graph_node(g, first + i) != node ||
+                (node->op == GGML_OP_CONT && !bounded(node->src[0], info)))
+                return 0;
+        }
+        if (post->op == GGML_OP_RMS_NORM) {
+            const int count = match(device, graph, next, nullptr);
+            return count >= 3 ? chunks.count + count : 0;
+        }
+        const auto* out = ggml_graph_node(g, next + 2);
+        return info.float16 && info.max_group_size[0] >= 128 && info.max_group_invocations >= 128 &&
+                       join->ne[1] <= info.max_group_count[0] && aligned(out, 4) &&
+                       value_cast(post, ggml_graph_node(g, next + 1), out)
+                   ? chunks.count + 3
+                   : 0;
+    }
+
+    static void group_nodes(ggml_cgraph* graph, const ggml_tensor* const* nodes, int count, int last, int window) {
+        int indices[2 * Chunks::limit], next = count - 1;
+        for (int i = last; i >= std::max(0, last - window) && next >= 0; --i)
+            if (ggml_graph_node(graph, i) == nodes[next])
+                indices[next--] = i;
+        if (next >= 0)
+            return;
+        int first = indices[0];
+        for (int i = 1; i < count; ++i) {
+            if (!ggml_ext_graph_delay(graph, first, i, indices[i]))
+                break;
+            first = indices[i] - i;
+        }
+    }
+
+    static void optimize_chunks(ggml_backend_dev_t device, ggml_cgraph* graph, void*) {
+        for (int last = 3; last < ggml_graph_n_nodes(graph); ++last) {
+            const auto* post = ggml_graph_node(graph, last);
+            if (post->op != GGML_OP_RMS_NORM && post->op != GGML_OP_SCALE)
+                continue;
+            auto* join = post->src[0];
+            Chunks chunks;
+            if (join->op != GGML_OP_CONCAT || !chunks.collect(join))
+                continue;
+            if (post->op == GGML_OP_SCALE) {
+                if (last + 2 >= ggml_graph_n_nodes(graph) ||
+                    !value_cast(post, ggml_graph_node(graph, last + 1), ggml_graph_node(graph, last + 2)))
+                    continue;
+            } else if (match(device, graph, last, nullptr) < 3) {
+                continue;
+            }
+            chunks.nodes[chunks.count++] = post;
+            group_nodes(graph, chunks.nodes, chunks.count, last, 128);
+        }
+    }
     static void optimize(ggml_backend_dev_t device, ggml_cgraph* graph, void*) {
         for (int last = 1; last < ggml_graph_n_nodes(graph); ++last) {
             const auto* output = ggml_graph_node(graph, last);
@@ -153,49 +274,59 @@ namespace sd_vulkan_rope {
                 nodes[count++] = scale;
             if (output != rope)
                 nodes[count++] = output;
-            int indices[5], next = count - 1;
-            for (int i = last; i >= std::max(0, last - 64) && next >= 0; --i)
-                if (ggml_graph_node(graph, i) == nodes[next])
-                    indices[next--] = i;
-            if (next >= 0)
-                continue;
-            int first = indices[0];
-            for (int i = 1; i < count; ++i) {
-                if (!ggml_ext_graph_delay(graph, first, i, indices[i]))
-                    break;
-                first = indices[i] - i;
-            }
+            group_nodes(graph, nodes, count, last, 64);
         }
     }
     static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* bytes, void*) {
         const auto* output = nodes[count - 1];
-        // The allocator can reuse input storage for a terminal copy, including an owning cast.
-        *bytes = output->op == GGML_OP_CPY || output->data || output->view_src ? ggml_nbytes(output) : 0;
+        // A terminal copy or a chunked write may reuse storage that a later dispatch still reads.
+        const bool may_alias = nodes[0]->op == GGML_OP_CONT || output->op == GGML_OP_CPY || output->data || output->view_src;
+        *bytes               = may_alias ? ggml_nbytes(output) : 0;
         return GGML_STATUS_SUCCESS;
     }
     static void destroy(void*, void*) {}
     static bool overlaps(const ggml_ext_vulkan_buffer_info& a, const ggml_ext_vulkan_buffer_info& b) {
         return a.storage == b.storage && a.offset < b.offset + b.size && b.offset < a.offset + a.size;
     }
-    static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void*, void*) {
+    static ggml_status dispatch(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, const ggml_tensor* chunk, ggml_ext_vulkan_binding target, uint32_t start, uint32_t total) {
         auto device         = ggml_backend_get_device(execution->backend);
         const auto* service = api(device);
         ggml_ext_vulkan_device_info info;
         if (!service || !service->device_info(device, &info))
             return GGML_STATUS_FAILED;
+        const bool chunked = total != 0;
+        if (chunked && nodes[0]->op == GGML_OP_SCALE) {
+            ggml_ext_vulkan_binding io[] = {{chunk}, target};
+            ggml_ext_vulkan_buffer_info src, dst;
+            if (!service->buffer_info(execution->backend, io, &src) ||
+                !service->buffer_info(execution->backend, io + 1, &dst))
+                return GGML_STATUS_FAILED;
+            struct ValueParams {
+                uint32_t tokens, total, stride, x_offset, dst_offset;
+                float scale;
+            };
+            ValueParams pc                          = {uint32_t(chunk->ne[2]), total, uint32_t(chunk->nb[2] / 4),
+                                                       uint32_t(src.shader_offset / 4), uint32_t(dst.shader_offset / 2) + start * 128, param(nodes[0], 0)};
+            const ggml_ext_vulkan_pipeline pipeline = {"sd.qkv_value_cast.vulkan", sd_vulkan_shaders::qkv_value_cast,
+                                                       sizeof(sd_vulkan_shaders::qkv_value_cast), 2, sizeof(pc), nullptr, 0, 0, false};
+            const uint32_t groups[]                 = {uint32_t(chunk->ne[1]), std::min(pc.tokens, info.max_group_count[1]), 1};
+            return service->dispatch(execution->backend, &pipeline, io, &pc, groups);
+        }
         const bool head64                  = count > 1 && is_rope(nodes[1]);
         const auto* rope                   = nodes[count == 1 ? 0 : head64 ? 1
                                                                            : 2];
-        const auto* x                      = count == 1 ? rope->src[0] : nodes[0]->src[0];
+        const auto* x                      = chunked ? chunk : count == 1 ? rope->src[0]
+                                                                          : nodes[0]->src[0];
         const auto* pe                     = rope->src[1];
         const auto* output                 = nodes[count - 1];
-        ggml_ext_vulkan_binding bindings[] = {{x}, {pe}, {output}, {count == 1 || head64 ? nullptr : nodes[1]->src[1]}};
+        ggml_ext_vulkan_binding bindings[] = {{x}, {pe}, target, {count == 1 || head64 ? nullptr : nodes[1]->src[1]}};
         ggml_ext_vulkan_buffer_info buffers[4];
         const int n_buffers = count == 1 || head64 ? 3 : 4;
         for (int i = 0; i < n_buffers; ++i)
             if (!service->buffer_info(execution->backend, bindings + i, buffers + i))
                 return GGML_STATUS_FAILED;
-        bool alias             = overlaps(buffers[2], buffers[0]) || overlaps(buffers[2], buffers[1]) || (n_buffers == 4 && overlaps(buffers[2], buffers[3]));
+        bool alias             = !chunked && (overlaps(buffers[2], buffers[0]) || overlaps(buffers[2], buffers[1]) ||
+                                              (n_buffers == 4 && overlaps(buffers[2], buffers[3])));
         const auto destination = bindings[2];
         if (alias) {
             bindings[2] = {nullptr, execution->workspace, 0, ggml_nbytes(output)};
@@ -213,9 +344,10 @@ namespace sd_vulkan_rope {
             pc.x_stride[i]  = uint32_t(x->nb[i] / 4);
             pc.pe_stride[i] = uint32_t(pe->nb[i] / 4);
         }
-        pc.x_offset   = buffers[0].shader_offset / 4;
-        pc.pe_offset  = buffers[1].shader_offset / 4;
-        pc.dst_offset = buffers[2].shader_offset / uint32_t(ggml_type_size(output->type));
+        pc.x_offset       = buffers[0].shader_offset / 4;
+        pc.pe_offset      = buffers[1].shader_offset / 4 + start * pc.pe_stride[3];
+        pc.dst_offset     = buffers[2].shader_offset / uint32_t(ggml_type_size(output->type)) + start * uint32_t(x->ne[0]);
+        params.dst_tokens = chunked ? total : pc.tokens;
         std::memcpy(&pc.interleaved, ggml_ext_op_attributes(rope), 4);
         uint32_t groups[3]                = {1, 1, 1};
         const uint32_t apply_output_scale = count == 5;
@@ -264,6 +396,52 @@ namespace sd_vulkan_rope {
             status = service->copy(execution->backend, bindings + 2, &destination);
         return status;
     }
+    static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void*, void*) {
+        return dispatch(execution, nodes, count, nullptr, {nodes[count - 1]}, 0, 0);
+    }
+
+    static ggml_status execute_chunks(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
+        int first = 0;
+        while (first < count && (nodes[first]->op == GGML_OP_CONT || nodes[first]->op == GGML_OP_CONCAT))
+            ++first;
+        const auto* service                       = api(ggml_backend_get_device(e->backend));
+        const auto* output                        = nodes[count - 1];
+        const auto* join                          = nodes[first - 1];
+        const bool value                          = nodes[first]->op == GGML_OP_SCALE;
+        const ggml_ext_vulkan_binding destination = {output};
+        ggml_ext_vulkan_buffer_info dst;
+        if (!service->buffer_info(e->backend, &destination, &dst))
+            return GGML_STATUS_FAILED;
+        bool alias = false;
+        auto check = [&](const ggml_tensor* tensor) {
+            ggml_ext_vulkan_binding src = {tensor};
+            ggml_ext_vulkan_buffer_info info;
+            if (!service->buffer_info(e->backend, &src, &info))
+                return false;
+            alias |= overlaps(dst, info);
+            return true;
+        };
+        if (!value && (!check(nodes[first + 1]->src[1]) || !check(nodes[first + 2]->src[1])))
+            return GGML_STATUS_FAILED;
+        for (int i = 0; i < first; ++i)
+            if (nodes[i]->op == GGML_OP_CONT && !check(nodes[i]->src[0]))
+                return GGML_STATUS_FAILED;
+
+        auto target = destination;
+        if (alias)
+            target = {nullptr, e->workspace, 0, ggml_nbytes(output)};
+        uint32_t start = 0;
+        for (int i = 0; i < first; ++i) {
+            if (nodes[i]->op != GGML_OP_CONT)
+                continue;
+            const auto* x = nodes[i]->src[0];
+            auto status   = dispatch(e, nodes + first, count - first, x, target, start, uint32_t(join->ne[2]));
+            if (status != GGML_STATUS_SUCCESS)
+                return status;
+            start += uint32_t(x->ne[2]);
+        }
+        return alias ? service->copy(e->backend, &target, &destination) : GGML_STATUS_SUCCESS;
+    }
 }
 
 void sd_ggml_register_vulkan_rope(ggml_backend_dev_t device) {
@@ -287,5 +465,11 @@ void sd_ggml_register_vulkan_rope(ggml_backend_dev_t device) {
     desc.supports  = nullptr;
     desc.match     = sd_vulkan_rope::match;
     desc.optimize  = sd_vulkan_rope::optimize;
+    GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+    desc.name     = "sd.qkv_chunks.vulkan.v1";
+    desc.op       = GGML_OP_CONT;
+    desc.match    = sd_vulkan_rope::match_chunks;
+    desc.optimize = sd_vulkan_rope::optimize_chunks;
+    desc.execute  = sd_vulkan_rope::execute_chunks;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
 }

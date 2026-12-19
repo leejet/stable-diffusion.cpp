@@ -381,8 +381,7 @@ ggml_backend_buffer_type_t sd_backend_dev_host_buffer_type(ggml_backend_dev_t de
     auto type = ggml_backend_dev_host_buffer_type(device);
     if (type != nullptr) {
         const auto owner = ggml_backend_buft_get_device(type);
-        // ggml's Vulkan host buffers are owned by the first device. Its host import
-        // path is disabled when either the first device or the importing device is AMD.
+        // Older external ggml builds return device 0's host buffers even when AMD cannot import them.
         if (owner != device && (sd_backend_is_amd_vulkan(owner) || sd_backend_is_amd_vulkan(device)))
             return nullptr;
     }
