@@ -36,7 +36,7 @@ var {
     height_path = "output/comfy-tatami-height_%05d.png"
     # @output {"label":"Normal (OpenGL)"}
     normal_path = "output/comfy-tatami-normal_%05d.png"
-    height_npy_path = "output/comfy-tatami-height.npy"
+    height_npy_path = "output/comfy-tatami-height_%05d.npy"
 
     # @input {"type":"integer","label":"Wrap padding","min":16,"step":16}
     wrap = 128
