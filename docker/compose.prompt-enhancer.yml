@@ -1,0 +1,59 @@
+# sd-server plus a llama.cpp router server exposing an OpenAI-compatible chat API that
+# the web UI uses for prompt enhancement (Settings -> Prompt Enhancement).
+#
+#   docker compose -f docker/compose.prompt-enhancer.yml up -d
+#
+# Relative host paths resolve against this file's directory (docker/).
+
+name: stable-diffusion
+
+services:
+  stable-diffusion:
+    image: ${SD_IMAGE:-fcollonval/stable-diffusion.cpp:latest-cuda13.2-thor}
+    container_name: stable-diffusion
+    restart: unless-stopped
+    entrypoint: /opt/sd-cpp/bin/sd-server
+    command:
+      - -l
+      - 0.0.0.0
+      - --listen-port
+      - "47851"
+      - --model-dir
+      - /models
+    ports:
+      - "${SD_PORT:-47851}:47851"
+    volumes:
+      - ${SD_MODELS_DIR:-../models}:/models:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  prompt-enhancer:
+    image: ${LLM_IMAGE:-local/llama.cpp:server-cuda13.2-thor}
+    container_name: prompt-enhancer
+    restart: unless-stopped
+    # Router mode: models from the presets file load on demand, selected by the
+    # "model" field of each chat request.
+    command:
+      - --host
+      - 0.0.0.0
+      - --models-preset
+      - /presets.ini
+      - --models-max
+      - "${LLM_MODELS_MAX:-1}"
+    ports:
+      - "${LLM_PORT:-47852}:8080"
+    volumes:
+      - ${LLM_MODELS_DIR:-${HOME}/models}:/models
+      - ${LLM_PRESETS:-./llm-presets.ini}:/presets.ini:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
