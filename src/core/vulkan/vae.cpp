@@ -1,8 +1,12 @@
 #include "core/ggml_extensions.h"
+#include "core/vae_tile.h"
 #include "ggml-ext-vulkan.h"
 #include "swiglu_bias.h"
+#include "vae_finish.h"
 #include "vae_frame_norm.h"
+#include "vae_merge.h"
 #include "vae_pad_3d.h"
+#include "vae_split.h"
 
 namespace sd_vulkan_vae {
 
@@ -29,6 +33,66 @@ namespace sd_vulkan_vae {
         auto query     = reinterpret_cast<ggml_ext_vulkan_api_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_vulkan_v1"));
         return query ? query() : nullptr;
     }
+
+    template <typename Parameters, size_t N>
+    static bool dispatch_tile(ggml_backend_t backend, const ggml_ext_vulkan_pipeline& pipeline, const ggml_ext_vulkan_binding (&bindings)[N], Parameters& p, uint32_t items, uint32_t planes) {
+        const auto device   = ggml_backend_get_device(backend);
+        const auto* service = api(device);
+        ggml_ext_vulkan_device_info info;
+        if (!service || !service->device_info(device, &info) || info.max_group_invocations < 128 || info.max_group_size[0] < 128)
+            return false;
+        for (size_t i = 0; i < N; ++i) {
+            ggml_ext_vulkan_buffer_info buffer;
+            if (!service->buffer_info(backend, &bindings[i], &buffer) || buffer.shader_offset % 4 ||
+                buffer.size + buffer.shader_offset > info.max_buffer_range || buffer.size > UINT32_MAX)
+                return false;
+            p.offsets[i] = buffer.shader_offset / 4;
+        }
+        const uint32_t groups[] = {(items + 127) / 128, planes, 1};
+        return service->dispatch(backend, &pipeline, bindings, &p, groups) == GGML_STATUS_SUCCESS;
+    }
+
+    static bool split(ggml_backend_t backend, const sd::VAETileLayout& l, int x, int y, int start) {
+        struct {
+            int width, height, frames, tile_w, tile_h, tile_frames;
+            int left, top, start;
+            uint32_t offsets[2];
+        } p{l.width, l.height, l.frames, l.tile_w, l.tile_h, l.tile_frames, x, y, start};
+        const ggml_ext_vulkan_binding bindings[] = {{l.latent}, {l.tile}};
+        const ggml_ext_vulkan_pipeline pipeline{"sd.vae_split.vulkan", sd_vulkan_shaders::vae_split,
+                                                sizeof(sd_vulkan_shaders::vae_split), 2, sizeof(p)};
+        return dispatch_tile(backend, pipeline, bindings, p, l.tile_w * l.tile_h, l.tile_frames * l.channels);
+    }
+
+    static bool merge(ggml_backend_t backend, const sd::VAETileLayout& l, TileSpan x, TileSpan y, const ggml_tensor* output) {
+        const int s = l.scale;
+        struct {
+            int width, height, tile_w, tile_h;
+            int decoded_frames, padding, stride, overlap;
+            int merge_frames, frame_offset, weight_offset, blend;
+            int left, top, before_x, after_x, before_y, after_y;
+            uint32_t offsets[3];
+        } p{l.width * s, l.height * s, l.tile_w * s, l.tile_h * s, l.decoded_frames, l.padding, l.stride, l.overlap,
+            l.merge_frames, l.frame_offset, l.weight_offset, l.weights != nullptr,
+            x.offset * s, y.offset * s, x.overlap_before * s, x.overlap_after * s, y.overlap_before * s, y.overlap_after * s};
+        const ggml_ext_vulkan_binding bindings[] = {{output}, {l.canvas}, {l.weights ? l.weights : output}};
+        const ggml_ext_vulkan_pipeline pipeline{"sd.vae_merge.vulkan", sd_vulkan_shaders::vae_merge,
+                                                sizeof(sd_vulkan_shaders::vae_merge), 3, sizeof(p)};
+        return dispatch_tile(backend, pipeline, bindings, p, p.tile_w * p.tile_h, l.colors * l.merge_frames);
+    }
+
+    static bool finish(ggml_backend_t backend, const sd::VAETileLayout& l, int frames, bool first, bool last) {
+        struct {
+            int area, stride, overlap, first, last, pack_rgb, colors, normalize;
+            uint32_t offsets[3];
+        } p{l.width * l.height * l.scale * l.scale, l.stride, l.overlap, first, last, l.packed != nullptr, l.colors, l.normalize};
+        const ggml_ext_vulkan_binding bindings[] = {{l.canvas}, {l.tail ? l.tail : l.canvas}, {l.packed ? l.packed : l.canvas}};
+        const ggml_ext_vulkan_pipeline pipeline{"sd.vae_finish.vulkan", sd_vulkan_shaders::vae_finish,
+                                                sizeof(sd_vulkan_shaders::vae_finish), 3, sizeof(p)};
+        return dispatch_tile(backend, pipeline, bindings, p, p.area / 4, frames);
+    }
+
+    const sd::VAETileOps vae_tile_ops{split, merge, finish};
 
     static bool bounded(const ggml_tensor* node, const ggml_ext_vulkan_device_info& info) {
         return node && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && ggml_nelements(node) > 0 &&

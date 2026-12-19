@@ -1,0 +1,64 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer Tile {
+    float tile[];
+};
+layout(binding = 1) buffer Canvas {
+    float canvas[];
+};
+layout(binding = 2) readonly buffer Weights {
+    float weights[];
+};
+layout(push_constant) uniform Params {
+    uint width, height, tile_w, tile_h;
+    uint decoded_frames, padding, stride, overlap;
+    uint merge_frames, frame_offset, weight_offset, blend;
+    uint left, top, before_x, after_x, before_y, after_y;
+    uint input_offset, output_offset, weights_offset;
+}
+p;
+
+// Correct reciprocal rounding before the quintic amplifies the error at tile edges.
+float ratio(float a, float b) {
+    precise float q      = a / b;
+    precise float result = q + fma(-q, b, a) / b;
+    return result;
+}
+
+float weight(uint i, uint size, uint before, uint after) {
+    precise float t = 1.0;
+    if (i < before)
+        t = ratio(float(i), float(before));
+    if (i >= size - after)
+        t = ratio(float(size - i), float(after));
+    precise float w = t * t * t * (t * (6.0 * t - 15.0) + 10.0);
+    return w;
+}
+
+void main() {
+    uint i     = gl_GlobalInvocationID.x;
+    uint plane = gl_GlobalInvocationID.y;
+    uint area  = p.tile_w * p.tile_h;
+    if (i >= area)
+        return;
+    uint u = i % p.tile_w, v = i / p.tile_w;
+    uint x = (p.left + u) % p.width, y = (p.top + v) % p.height;
+    uint t         = plane % p.merge_frames;
+    uint c         = plane / p.merge_frames;
+    uint src_t     = t + p.padding + (t >= p.stride ? p.padding : 0);
+    uint src       = p.input_offset + (c * p.decoded_frames + src_t) * area + i;
+    uint out_plane = c * (p.stride + p.overlap) + p.frame_offset + t;
+    if (p.blend != 0) {
+        uint dst          = p.output_offset + out_plane * area + i;
+        uint w            = p.weights_offset + 2 * (p.weight_offset + t);
+        precise float sum = canvas[dst] + tile[src] * weights[w];
+        canvas[dst]       = ratio(sum, weights[w + 1]);
+        return;
+    }
+    uint dst            = p.output_offset + (out_plane * p.height + y) * p.width + x;
+    float wx            = weight(u, p.tile_w, p.before_x, p.after_x);
+    float wy            = weight(v, p.tile_h, p.before_y, p.after_y);
+    precise float value = canvas[dst] + wx * wy * tile[src];
+    canvas[dst]         = value;
+}
