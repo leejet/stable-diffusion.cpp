@@ -309,7 +309,9 @@ namespace sd::weights {
                 ggml_backend_event_synchronize(buffer.last_use.get());
                 buffer.last_use.reset();
             } else {
-                group->wait_on_device = ggml_backend_supports_device_event_wait(queue);
+                // A Vulkan device wait opens a compute command buffer on the upload
+                // backend, so even transfer completion events then wait for compute.
+                group->wait_on_device = ggml_backend_supports_device_event_wait(queue) && !sd_backend_is(queue, "Vulkan");
 #ifdef _WIN32
                 // Reciprocal CUDA stream waits can serialize copies under WDDM.
                 if (sd_backend_is(queue, "CUDA"))
@@ -545,7 +547,22 @@ namespace sd::weights {
         return copies;
     }
 
+    void PrefetchJob::defer_release(PrefetchReservations& reservations, ggml_backend_t backend, PrefetchBuffer& buffer) {
+        if (!buffer.buffer || !buffer.last_use || !sd_backend_is(backend, "Vulkan"))
+            return;
+        // A rejected handoff still occupies device memory but provides no weight copies.
+        auto pending = std::make_unique<StagedBuffer>();
+        pending->block = std::make_unique<ComputeStagingBlock>();
+        pending->block->compute_backend = backend;
+        pending->block->buffer = buffer.buffer.release();
+        pending->previous_read = std::move(buffer.last_use);
+        pending->memory = reservations.reserve_staging(*pending->block);
+        deferred_release_ = std::move(pending);
+    }
+
     bool PrefetchJob::submit(WeightTransfer& uploader, UploadPhase phase) {
+        if (phase == UploadPhase::AfterCompute)
+            deferred_release_.reset();
         for (const auto& group : uploads_) {
             if (group->source != PrefetchSource::Resident || group->transfer.submitted)
                 continue;
