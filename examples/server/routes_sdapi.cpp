@@ -17,14 +17,29 @@
 
 namespace fs = std::filesystem;
 
+// Linear-time implementation. The previous std::regex based version was
+// O(n^2) in time and O(n) in stack depth (libstdc++ std::regex is recursive),
+// so a large prompt (e.g. an image embedded as base64 inside the extra args)
+// crashed the server with a stack overflow. Keep this allocation-light:
+// prompts can be hundreds of kilobytes.
 static std::string extract_and_remove_sd_cpp_extra_args(std::string& text) {
-    std::regex re("<sd_cpp_extra_args>(.*?)</sd_cpp_extra_args>");
-    std::smatch match;
+    static const std::string open_tag  = "<sd_cpp_extra_args>";
+    static const std::string close_tag = "</sd_cpp_extra_args>";
 
     std::string extracted;
-    if (std::regex_search(text, match, re)) {
-        extracted = match[1].str();
-        text      = std::regex_replace(text, re, "");
+    bool        first = true;
+    size_t      pos   = 0;
+    while ((pos = text.find(open_tag, pos)) != std::string::npos) {
+        const size_t content_begin = pos + open_tag.size();
+        const size_t close_pos     = text.find(close_tag, content_begin);
+        if (close_pos == std::string::npos) {
+            break;  // unmatched tag: leave the text untouched
+        }
+        if (first) {
+            extracted = text.substr(content_begin, close_pos - content_begin);
+            first     = false;
+        }
+        text.erase(pos, close_pos + close_tag.size() - pos);
     }
     return extracted;
 }
