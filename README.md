@@ -96,7 +96,7 @@ API and command-line option may change frequently.***
     - [LingBot-Video](./docs/models/lingbot_video.md)
   - Video Upscale Models
     - [RelayVSR](./docs/models/relay_vsr.md)
-    - [SeedVR2](./docs/models/seedvr2.md)
+    - [SeedVR2](./docs/models/seedvr2.md) (safetensors and GGUF)
   - [PhotoMaker](./docs/models/photo_maker.md) support.
   - [IP-Adapter](./docs/models/ip_adapter.md) support (SD 1.5 and SDXL, including Plus)
   - Control Net support with SD 1.5
