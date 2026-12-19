@@ -81,11 +81,36 @@ namespace WAN {
             int lp2 = 2 * std::get<0>(padding);
             int rp2 = 0;
 
+            if (cache_x == nullptr && x->ne[2] == 1 && w->ne[2] > 1 && lp2 == w->ne[2] - 1 &&
+                std::get<0>(stride) == 1 && std::get<0>(dilation) == 1 &&
+                !ctx->circular_x_enabled && !ctx->circular_y_enabled) {
+                // Single frame without a cache: the causal padding puts KD-1 zero frames before x, so only
+                // the last temporal tap sees data. Convolve with that slice as a 2D convolution (Draw Things
+                // builds the Wan 2.1 decoder for one frame the same way: 3x3 kernels from weight[:, :, 2]).
+                // Exact: the dropped taps multiply zeros. Avoids the padded copy and the scalar conv_3d kernel.
+                ggml_tensor* w_last = ggml_view_4d(ctx->ggml_ctx, w, w->ne[0], w->ne[1], 1, w->ne[3],
+                                                   w->nb[1], w->nb[2], w->nb[3], (w->ne[2] - 1) * w->nb[2]);
+                w_last              = ggml_cont(ctx->ggml_ctx, w_last);
+                return ggml_ext_conv_3d(ctx, x, w_last, b, in_channels,
+                                        std::get<2>(stride), std::get<1>(stride), 1,
+                                        lp0, lp1, 0,
+                                        std::get<2>(dilation), std::get<1>(dilation), 1,
+                                        false, ctx->conv3d_direct_enabled, scale, true);
+            }
+
             if (cache_x != nullptr && lp2 > 0) {
                 x = ggml_concat(ctx->ggml_ctx, cache_x, x, 2);
                 lp2 -= (int)cache_x->ne[2];
             }
 
+            if (lp2 == 0 && rp2 == 0 && w->ne[2] == 1 && x->ne[2] == 1 && !ctx->circular_x_enabled && !ctx->circular_y_enabled) {
+                // Single frame, no temporal taps: the 2D convolution pads itself, no padded copy.
+                return ggml_ext_conv_3d(ctx, x, w, b, in_channels,
+                                        std::get<2>(stride), std::get<1>(stride), std::get<0>(stride),
+                                        lp0, lp1, 0,
+                                        std::get<2>(dilation), std::get<1>(dilation), std::get<0>(dilation),
+                                        false, ctx->conv3d_direct_enabled, scale, true);
+            }
             x = ggml_ext_pad_ext(ctx, x, lp0, rp0, lp1, rp1, lp2, rp2, 0, 0, ctx->circular_x_enabled, ctx->circular_y_enabled);
             return ggml_ext_conv_3d(ctx, x, w, b, in_channels,
                                     std::get<2>(stride), std::get<1>(stride), std::get<0>(stride),
@@ -351,6 +376,30 @@ namespace WAN {
             int64_t T = x->ne[2];
             int64_t H = x->ne[1];
             int64_t W = x->ne[0];
+
+            if (first_chunk && T == 1 && factor_s == 2 && (factor_t == 1 || factor_t == 2)) {
+                // A single first frame keeps only the last temporal copy, so the shortcut is a
+                // gather (as Draw Things builds it): equal channels upsample, a halving with
+                // temporal factor 2 keeps the odd channels, one without makes each channel pair
+                // the top and bottom row of a 2x2 block. Saves the repeated concat, three
+                // transposing copies of twice the output and the slice.
+                auto c = ctx->ggml_ctx;
+                if (C == out_channels) {
+                    return ggml_upscale(c, x, 2, GGML_SCALE_MODE_NEAREST);
+                }
+                if (C == 2 * out_channels && factor_t == 2) {
+                    auto pairs = ggml_reshape_3d(c, x, W * H, 2, out_channels);
+                    auto odd   = ggml_view_3d(c, pairs, W * H, 1, out_channels, pairs->nb[1], pairs->nb[2], pairs->nb[1]);
+                    odd        = ggml_reshape_4d(c, ggml_cont(c, odd), W, H, 1, out_channels);
+                    return ggml_upscale(c, odd, 2, GGML_SCALE_MODE_NEAREST);
+                }
+                if (C == 2 * out_channels && factor_t == 1) {
+                    auto pairs = ggml_reshape_4d(c, x, W, H, 2, out_channels);
+                    auto rows  = ggml_cont(c, ggml_permute(c, pairs, 0, 2, 1, 3));  // [W, 2, H, OC]: row 2y + j
+                    rows       = ggml_reshape_4d(c, rows, W, 2 * H, 1, out_channels);
+                    return ggml_interpolate(c, rows, 2 * W, 2 * H, 1, out_channels, GGML_SCALE_MODE_NEAREST);
+                }
+            }
 
             auto x_ = x;
             for (int64_t i = 1; i < repeats; i++) {
