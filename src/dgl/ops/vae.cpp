@@ -43,6 +43,8 @@ namespace sd::dgl::ops {
         models::CircularAxesScope axes(model, options.circular_x, options.circular_y);
         VAETilingScope tiling(model, options);
         model.validate_vae_latent(latent);
+        if (packed)
+            *packed = {};
         if (latent.dim() == 4 && latent.shape().back() > 1) {
             Tensor<float> video;
             for (int64_t i = 0; i < latent.shape().back(); ++i) {
