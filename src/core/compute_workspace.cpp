@@ -6,6 +6,7 @@
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "core/ggml_compat.h"
 #include "core/ggml_extend_backend.h"
@@ -399,9 +400,10 @@ namespace sd {
                             ggml_backend_buft_is_host(buft) ? "RAM" : "VRAM",
                             ggml_backend_name(backend));
             }
-            ggml_backend_sched_free(scheduler_);
+            // A lost device can throw partway through destruction. Graph cleanup
+            // must not try to free the same scheduler again.
+            ggml_backend_sched_free(std::exchange(scheduler_, nullptr));
         }
-        scheduler_ = nullptr;
         peak_scheduler_bytes_.clear();
         return true;
     }

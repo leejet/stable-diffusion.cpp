@@ -309,7 +309,9 @@ namespace sd::weights {
                 ggml_backend_event_synchronize(buffer.last_use.get());
                 buffer.last_use.reset();
             } else {
-                group->wait_on_device = ggml_backend_supports_device_event_wait(queue);
+                // A Vulkan device wait opens a compute command buffer on the upload
+                // backend, so even transfer completion events then wait for compute.
+                group->wait_on_device = ggml_backend_supports_device_event_wait(queue) && !sd_backend_is(queue, "Vulkan");
 #ifdef _WIN32
                 // Reciprocal CUDA stream waits can serialize copies under WDDM.
                 if (sd_backend_is(queue, "CUDA"))

@@ -151,8 +151,8 @@ the discrete GPU with the largest positive memory budget (the first device on a
 tie), falling back to integrated GPUs when no discrete GPU has a positive budget.
 An integrated GPU's shared system memory does not give it priority over a discrete
 GPU. Explicit assignments such as `--backend Vulkan1` still select that device.
-It then checks whether the weights fit the remaining memory budgets and moves
-components to other GPUs when they do not. The plan is printed with `-v`.
+It then checks whether the weights fit the remaining memory budgets and can
+move components to other discrete GPUs. The plan is printed with `-v`.
 
 ```shell
 sd-cli -m model.safetensors -p "a cat" --auto-fit on
@@ -192,10 +192,12 @@ Auto-fit plans with whole-component weight sizes and a compute reserve of
 their runtime backend as their params backend; weights that do not fit move to
 RAM, then disk, as described in [weight residency](#weight-residency). When the
 main GPU and the RAM available for weights cannot hold all weights, components
-other than `diffusion` move to another GPU, starting from the lowest priority in
-`diffusion`, `te`, `vae` order. A component moves only to a GPU whose remaining
-budget holds all of its weights and compute reserve, and it then runs there and
-keeps its weights there. Components with an explicit `--backend` assignment are
+other than `diffusion` can move to another discrete GPU, starting from the lowest
+priority in `diffusion`, `te`, `vae` order. Auto-fit skips integrated GPUs for
+these moves because they share system RAM. The target GPU must have enough
+remaining budget for all of the component's weights and compute reserve.
+The component then runs there and keeps its weights there.
+Components with an explicit `--backend` assignment are
 not moved. A GPU exposed by several backends, such as CUDA and Vulkan, counts
 once. Auto-fit prefers CUDA when both CUDA and Vulkan expose the same GPU.
 
