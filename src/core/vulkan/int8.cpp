@@ -4,17 +4,23 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include "core/ggml_extend_backend.h"
 #include "core/ggml_extensions.h"
 #include "decode_w4a8.h"
 #include "ggml-ext-vulkan.h"
 #include "i8_lora_merge.h"
 #include "modulate_convrot.h"
+#include "mul_mat_i8_residual_cm1_amd.h"
 #include "mul_mat_i8_residual_cm2.h"
+#include "mul_mat_i8_swiglu_cm1_amd.h"
+#include "mul_mat_i8_swiglu_split_cm1_amd.h"
 #include "mul_mat_i8_swiglu_split_cm2.h"
 #include "mul_mat_i8_tensorwise.h"
 #include "mul_mat_i8_tensorwise_cm1.h"
+#include "mul_mat_i8_tensorwise_cm1_amd.h"
 #include "mul_mat_i8_tensorwise_cm2.h"
 #include "mul_mat_w4a4_convrot.h"
+#include "mul_mat_w4a4_convrot_cm1_amd.h"
 #include "mul_mat_w4a4_convrot_cm2.h"
 #include "mul_mat_w4a4_convrot_decode_cm2.h"
 #include "quantize_i8_convrot.h"
@@ -51,13 +57,16 @@
 
 namespace sd_vulkan_i8 {
     // Keep these budgets in sync with the cooperative matrix shader tile layouts.
+    static constexpr uint32_t i8_cm1_amd_shared(uint32_t vectors, bool swiglu = false) {
+        return 2 * 128 * (vectors + 1) * 16 + (swiglu ? 2 : 1) * 4 * 256 * 4;
+    }
     static constexpr uint32_t w4a4_shared       = 2 * (64 + 64) * (64 / 4 + 4) * 4;
     static constexpr uint32_t w4a4_large_shared = 2 * (64 + 128) * (64 / 4 + 4) * 4;
     struct Device {
         const ggml_ext_vulkan_api* api;
         ggml_ext_vulkan_device_info info;
         ggml_ext_vulkan_compute_info compute;
-        bool subgroup, cm2, cm2_small;
+        bool subgroup, cm1_amd, cm2, cm2_small;
         bool w4a4_cm2;
         uint32_t cm_m, cm_n, cm_k;
     };
@@ -72,7 +81,9 @@ namespace sd_vulkan_i8 {
         auto service = compute();
         if (!d.api->device_info(dev, &d.info) || !service->properties(dev, &d.compute))
             return false;
-        d.subgroup = d.info.subgroup_size == 32 && d.info.full_subgroups && d.info.subgroup_shuffle && d.compute.subgroup_arithmetic && d.info.max_group_invocations >= 256;
+        const bool wave32 = d.info.subgroup_size == 32 ||
+                            (d.info.subgroup_size_control && d.info.subgroup_min_size <= 32 && d.info.subgroup_max_size >= 32);
+        d.subgroup        = wave32 && d.info.full_subgroups && d.info.subgroup_shuffle && d.compute.subgroup_arithmetic && d.info.max_group_invocations >= 256;
         ggml_ext_vulkan_matrix_properties prop;
         for (uint32_t i = 0; service->matrix_properties(dev, i, &prop); ++i) {
             if (prop.a != GGML_TYPE_I8 || prop.b != GGML_TYPE_I8 || prop.accumulator != GGML_TYPE_I32 || prop.result != GGML_TYPE_I32 || prop.saturating || !prop.m || !prop.n || !prop.k)
@@ -82,6 +93,8 @@ namespace sd_vulkan_i8 {
                 d.cm_n = prop.n;
                 d.cm_k = prop.k;
             }
+            if (!prop.flexible && !prop.workgroup_scope && prop.m == 16 && prop.n == 16 && prop.k == 16)
+                d.cm1_amd = true;
             if (prop.flexible && prop.workgroup_scope && prop.invocations == 128 && 128 % prop.m == 0 && 64 % prop.n == 0 && 64 % prop.k == 0 && sizeof(sd_vulkan_shaders::mul_mat_i8_tensorwise_cm2) > 4) {
                 d.cm2 = true;
                 d.cm2_small |= 64 % prop.m == 0 && 32 % prop.n == 0;
@@ -90,7 +103,15 @@ namespace sd_vulkan_i8 {
                 d.w4a4_cm2 |= d.compute.shared_memory >= w4a4_shared && 64 % prop.k == 0 && sizeof(sd_vulkan_shaders::mul_mat_w4a4_convrot_cm2) > 4;
             }
         }
+        d.cm1_amd = d.cm1_amd && sizeof(sd_vulkan_shaders::mul_mat_i8_tensorwise_cm1_amd) > 4 &&
+                    d.info.subgroup_size_control && d.info.subgroup_min_size <= 64 && d.info.subgroup_max_size >= 64 &&
+                    d.info.full_subgroups && d.info.max_group_invocations >= 256 &&
+                    d.info.max_group_size[0] >= 256 && d.compute.shared_memory >= i8_cm1_amd_shared(4) &&
+                    sd_backend_is_amd_vulkan(dev);
         return d.info.integer_dot_product && sizeof(sd_vulkan_shaders::mul_mat_i8_tensorwise) > 4;
+    }
+    static bool use_cm1_amd(const Device& d, int64_t rows, int64_t cols) {
+        return d.cm1_amd && rows >= 128 && cols % 128 == 0;
     }
     static const ggml_tensor* node(const ggml_cgraph* graph, int i) {
         return ggml_graph_node(const_cast<ggml_cgraph*>(graph), i);
@@ -336,8 +357,13 @@ namespace sd_vulkan_i8 {
         return count;
     }
 
+    static bool use_cm1_swiglu(const Device& d, const ggml_tensor* mat) {
+        return !d.cm2 && use_cm1_amd(d, ggml_nrows(mat), mat->ne[0]) &&
+               d.compute.shared_memory >= i8_cm1_amd_shared(4, true);
+    }
+
     static bool match_i8_swiglu_split(const Device& device, const ggml_cgraph* graph, int i, int* indices) {
-        if (i < 2 || i >= count_nodes(graph) || !device.cm2_small) {
+        if (i < 2 || i >= count_nodes(graph) || (!device.cm2_small && !device.cm1_amd)) {
             return false;
         }
         const ggml_tensor* glu = node(graph, i);
@@ -350,7 +376,8 @@ namespace sd_vulkan_i8 {
         const ggml_tensor* gate = glu->src[0];
         const ggml_tensor* up   = glu->src[1];
         SDI8Operation gate_op, up_op;
-        if (gate == up || !sd_ggml_i8_describe(gate, &gate_op) || !sd_ggml_i8_describe(up, &up_op) ||
+        if (gate == up || (!device.cm2_small && !use_cm1_swiglu(device, gate)) ||
+            !sd_ggml_i8_describe(gate, &gate_op) || !sd_ggml_i8_describe(up, &up_op) ||
             gate_op.codebook || up_op.codebook || gate_op.input != up_op.input || !ggml_are_same_shape(gate, up)) {
             return false;
         }
@@ -380,13 +407,15 @@ namespace sd_vulkan_i8 {
     }
 
     static bool can_fuse_i8_swiglu(const Device& device, const ggml_cgraph* graph, int i) {
-        if (i + 1 >= count_nodes(graph) || !device.cm2_small) {
+        if (i + 1 >= count_nodes(graph) || (!device.cm2_small && !device.cm1_amd)) {
             return false;
         }
         const ggml_tensor* mat = node(graph, i);
         const ggml_tensor* glu = node(graph, i + 1);
+        if (!device.cm2_small && !use_cm1_swiglu(device, mat))
+            return false;
         return is_unchunked_matmul(device, mat) && can_matmul(device, mat) &&
-               mat->view_src == nullptr && mat->src[3] == nullptr && mat->ne[0] % 256 == 0 &&
+               mat->view_src == nullptr && (!device.cm2_small || mat->src[3] == nullptr) && mat->ne[0] % 256 == 0 &&
                glu->op == GGML_OP_GLU && ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
                param_i32(glu, 1) == 0 && glu->src[0] == mat && glu->src[1] == nullptr &&
                glu->type == GGML_TYPE_F32 && ggml_is_contiguous(glu) &&
@@ -394,7 +423,7 @@ namespace sd_vulkan_i8 {
     }
 
     static int match_i8_residual(const Device& device, const ggml_cgraph* graph, int add_idx, int* indices) {
-        if (add_idx < 2 || add_idx >= count_nodes(graph) || !device.cm2) {
+        if (add_idx < 2 || add_idx >= count_nodes(graph) || (!device.cm2 && !device.cm1_amd)) {
             return 0;
         }
         const ggml_tensor* dst = node(graph, add_idx);
@@ -409,6 +438,7 @@ namespace sd_vulkan_i8 {
         const bool scaled             = scaled_mat->op == GGML_OP_SCALE;
         const ggml_tensor* mat        = scaled ? scaled_mat->src[0] : scaled_mat;
         if (!is_unchunked_matmul(device, mat) || !can_matmul(device, mat) || mat->src[3] != nullptr ||
+            (!device.cm2 && !use_cm1_amd(device, ggml_nrows(mat), mat->ne[0])) ||
             (scaled && param_f32(scaled_mat, 1) != 0.0f)) {
             return 0;
         }
@@ -812,6 +842,19 @@ namespace sd_vulkan_i8 {
                     const uint32_t tail_k = small && k % 256 == 0 ? 256u : 64u;
                     status                = dispatch(pipeline, tail_cols, tail_rows, {tail_rows, small ? 2u : 0u, glu ? 1u : 0u, tail_cols, tail_k}, full_rows, rows - full_rows);
                 }
+            } else if (use_cm1_amd(d, rows, cols)) {
+                const bool deep_k = k >= 16384 && k % 128 == 0 && d.compute.shared_memory >= i8_cm1_amd_shared(8, glu != nullptr);
+                auto pipeline     = residual ? SD_VK_PIPELINE(mul_mat_i8_residual_cm1_amd, 8, MatParameters)
+                                             : SD_VK_PIPELINE(mul_mat_i8_tensorwise_cm1_amd, 6, MatParameters);
+                if (glu) {
+                    pipeline = up_mat ? SD_VK_PIPELINE(mul_mat_i8_swiglu_split_cm1_amd, 8, MatParameters)
+                                      : SD_VK_PIPELINE(mul_mat_i8_swiglu_cm1_amd, 6, MatParameters);
+                }
+                pipeline.full_subgroups         = true;
+                pipeline.required_subgroup_size = 64;
+                const bool wide                 = rows >= 2048 && (k == 5376 || k == 14336 || (k == 7168 && output_cols == 5376));
+                const uint32_t interleave       = wide && k != 7168 ? 16u : 1u;
+                status                          = dispatch(pipeline, glu ? 64 : 128, 128, {deep_k ? 8u : 4u, wide ? 8u : 4u, interleave}, 0, rows);
             } else {
                 uint32_t coop_rows = 0;
                 if (d.cm_m && k % d.cm_k == 0 && cols % (4 * d.cm_n) == 0 &&
@@ -887,7 +930,8 @@ namespace sd_vulkan_i8 {
                                      aligned(op.weight, 16) && sizeof(sd_vulkan_shaders::mul_mat_w4a4_convrot_decode_cm2) > 4;
         const uint32_t constants[] = {64, large_w4a4 ? 128u : 64u, 64};
         const char* force_dp4a     = std::getenv("GGML_VK_W4_FORCE_DP4A");
-        if (!(force_dp4a && std::atoi(force_dp4a)) && aligned(op.input, 16) && d.w4a4_cm2) {
+        const bool use_matrix      = !(force_dp4a && std::atoi(force_dp4a)) && aligned(op.input, 16);
+        if (use_matrix && d.w4a4_cm2) {
             pipeline = SD_VK_PIPELINE(mul_mat_w4a4_convrot_cm2, 6, Parameters);
             if (decode_w4a4) {
                 struct DecodeParameters {
@@ -914,6 +958,12 @@ namespace sd_vulkan_i8 {
             pipeline.constant_count = 3;
             tile_cols               = constants[0];
             tile_rows               = constants[1];
+        } else if (use_matrix && use_cm1_amd(d, rows, n) && aligned(op.weight, 8)) {
+            pipeline                        = SD_VK_PIPELINE(mul_mat_w4a4_convrot_cm1_amd, 6, Parameters);
+            pipeline.full_subgroups         = true;
+            pipeline.required_subgroup_size = 64;
+            tile_cols                       = 128;
+            tile_rows                       = 128;
         }
         const uint32_t groups[] = {(n + tile_cols - 1) / tile_cols, (rows + tile_rows - 1) / tile_rows, 1};
         auto status             = d.api->dispatch(e->backend, &pipeline, bindings.data(), &pc, groups);

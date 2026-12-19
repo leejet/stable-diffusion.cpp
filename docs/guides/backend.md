@@ -155,6 +155,13 @@ GPU. Explicit assignments such as `--backend Vulkan1` still select that device.
 It then checks whether the weights fit the remaining memory budgets and can
 move components to other discrete GPUs. The plan is printed with `-v`.
 
+When streaming weights from RAM, the bundled Vulkan backend can allocate
+pinned host buffers on the selected AMD GPU even when other GPUs are
+visible. Use the index from `sd-cli --list-devices`, for example
+`--backend vulkan2`. With older external ggml builds that allocate host
+buffers only on the first GPU, you can still set `GGML_VK_VISIBLE_DEVICES`
+to the AMD GPU's physical index and select `--backend vulkan0`.
+
 ```shell
 sd-cli -m model.safetensors -p "a cat" --auto-fit on
 sd-cli -m model.safetensors -p "a cat" --auto-fit on --max-vram cuda0=8,cuda1=14
@@ -358,16 +365,17 @@ architectures. HIP also skips timing on known CDNA MFMA architectures
 (`gfx908`, `gfx90a`, `gfx940`/`gfx941`/`gfx942`, `gfx950`) and RDNA 3/3.5/4
 WMMA architectures (`gfx11xx`/`gfx12xx`). The CDNA shortcut requires
 `GGML_HIP_MMQ_MFMA` to be enabled at build time. All shortcuts still check
-support for the FA probe graph. Vulkan devices whose description identifies
-NVIDIA RTX hardware (GeForce RTX, TITAN RTX, Quadro RTX and professional RTX)
-also skip timing. This is a device-name heuristic and needs no CUDA runtime.
+support for the FA probe graph. Vulkan enables flash attention by default on
+all devices that support this graph and skips the timing benchmark. Use
+`--attn-type off` to disable it, or `--attn-type diffusion=off` to disable
+it only for the diffusion model.
 Metal devices skip timing as well: only Apple GPUs support the FA probe graph
 there, and on them the two timed graphs are too small to separate the paths
 reliably, while at image sizes flash attention is faster and uses less memory.
 Like the other shortcuts, this skips the benchmark's output check too; the
 checks described below apply only to benchmarked configurations.
-Unsupported graphs are disabled; other configurations, including older or
-unknown HIP architectures and other Vulkan devices, are benchmarked.
+Unsupported graphs are disabled. Other configurations, including older or
+unknown HIP architectures, are benchmarked.
 
 The probe compares ordinary and flash attention through the same attention
 builder used by models, including layout conversion and F16 conversion. It uses
@@ -384,6 +392,20 @@ Different modules can select different results. A multi-device model enables
 flash attention only if all of its compute devices select it, preserving the
 model's existing single boolean setting. This conservative rule also covers
 row-split configurations, which can fall back to layer split during initialization.
+
+On AMD Vulkan devices with Wave32 and compatible KHR cooperative matrices,
+sd.cpp runs a small matrix multiplication once per device to check how the
+driver distributes matrix elements across lanes. The optimized kernel handles
+head sizes 40, 52, 64, 72, 80, 96, 120, 128, 160, 256 and 320 with contiguous
+F32 queries and F16 keys and values, at least 512 query and key tokens, and
+a batch dimension of one. An optional contiguous F16 additive mask has ggml
+dimensions `[keys, queries, mask_heads, 1]`. The query dimension may include
+padding, and the mask head count must divide the query head count. A fully
+masked query returns zeros. Attention sinks, ALiBi, soft capping, unsupported
+shapes and unrecognized layouts use the normal backend path. Use
+`-v` to see the detected layout. Set `SD_VULKAN_DISABLE_CM1_ATTN=1` before
+startup to skip this kernel and its layout check while keeping flash attention
+available.
 
 Library callers set the `attn_type` context-option key with `sd_opt_set_string()`
 to the same string, for example `"int8"` or `"auto,diffusion=sage,te=off"`; the

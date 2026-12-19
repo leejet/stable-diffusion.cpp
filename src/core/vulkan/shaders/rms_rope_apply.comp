@@ -42,6 +42,7 @@ layout(push_constant) uniform parameter {
     float eps;
     uint w_offset;
     float output_scale;
+    uint dst_tokens;
 }
 pc;
 
@@ -101,9 +102,9 @@ void main() {
                     value *= pc.output_scale;
                     value += 0.0;
                 }
-                data_d[pc.dst_offset + ((batch * pc.heads + head) * pc.tokens + token) * 128 + col] = float16_t(value);
+                data_d[pc.dst_offset + ((batch * pc.heads + head) * pc.dst_tokens + token) * 128 + col] = float16_t(value);
 #else
-                data_d[pc.dst_offset + ((batch * pc.heads + head) * pc.tokens + token) * 128 + col] = value;
+                data_d[pc.dst_offset + ((batch * pc.heads + head) * pc.dst_tokens + token) * 128 + col] = value;
 #endif
             }
         }

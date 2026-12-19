@@ -817,6 +817,10 @@ void sd_ggml_register_extensions(ggml_backend_t backend) {
     }
     if (!cpu) {
 #ifdef SD_BACKEND_EXTENSIONS
+#ifdef SD_USE_VULKAN
+        // The fragment layout probe needs an initialized backend to submit GPU work.
+        sd_ggml_register_vulkan_attention(backend);
+#endif
         for (auto register_backend : sd_backend_extensions)
             register_backend(device);
 #endif
