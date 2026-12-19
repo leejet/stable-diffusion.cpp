@@ -27,6 +27,8 @@ class MmapWrapper;
 struct DeviceMmapRange {
     size_t first = 0;
     size_t last  = 0;
+    // largest tensor the buffer was created for: a backend may split its buffer by this size
+    size_t max_tensor_size = 0;
     std::shared_ptr<struct ggml_backend_buffer> buffer;
 };
 

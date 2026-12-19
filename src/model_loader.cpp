@@ -1073,7 +1073,7 @@ static void map_device_ranges(ModelFileData& fdata,
             break;
         }
         fdata.device_mmap_ranges[device].push_back(
-            {range.first, range.last, std::shared_ptr<struct ggml_backend_buffer>(buf, ggml_backend_buffer_free)});
+            {range.first, range.last, range.max_tensor_size, std::shared_ptr<struct ggml_backend_buffer>(buf, ggml_backend_buffer_free)});
         mapped_bytes += range.last - range.first;
         mapped_count++;
     }
@@ -1184,7 +1184,7 @@ std::vector<MmapTensorStore> ModelLoader::mmap_tensors(std::map<std::string, ggm
             std::shared_ptr<struct ggml_backend_buffer> buffer = fdata.mmbuffer;
             if (device != nullptr) {
                 const DeviceMmapRange* range = find_device_range(fdata, device, tensor_storage->offset, tensor_size);
-                if (range == nullptr) {
+                if (range == nullptr || tensor_size > range->max_tensor_size) {
                     // let load_tensors copy it
                     continue;
                 }
