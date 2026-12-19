@@ -14,6 +14,7 @@
 #include "dgl/models/diffusion_prediction.h"
 #include "model/diffusion/animatediff.hpp"
 #include "model/diffusion/minimax_h3.hpp"
+#include "model/diffusion/rd_flow.hpp"
 #include "model/diffusion/z_image.hpp"
 #include "model_definition.h"
 #include "runtime/denoiser.hpp"
@@ -316,10 +317,21 @@ namespace sd::dgl::models {
         const auto down_factor  = get_diffusion_model_down_factor();
         const bool packed       = sd_version_is_ltxav(version()) || sd_version_is_minimax_h3(version());
         const bool unet_batch   = shape.size() == 4 && sd_version_is_unet(version());
-        if ((shape.size() != 4 && shape.size() != 5) ||
-            (packed ? shape[channel_axis] < get_latent_channel() : shape[channel_axis] != get_latent_channel()) ||
-            (!unet_batch && shape.back() != 1) || shape[0] % down_factor || shape[1] % down_factor) {
+        // RD Flow draws pixels and batches them itself, so the latent contract below does not apply.
+        const bool rd_flow = sd_version_is_rd_flow(version());
+        if (!rd_flow && ((shape.size() != 4 && shape.size() != 5) ||
+                         (packed ? shape[channel_axis] < get_latent_channel()
+                                 : shape[channel_axis] != get_latent_channel()) ||
+                         (!unet_batch && shape.back() != 1) || shape[0] % down_factor || shape[1] % down_factor)) {
             throw std::runtime_error("latent shape does not match the diffusion model");
+        }
+        // RD Flow skips the latent contract above, so check its pixel contract here:
+        // a draw takes a [64, 64, 4, 1] sprite, the pointer head takes features. The
+        // batch axis stays at one, matching the dedicated sampler; the shared solver
+        // does not expand timesteps or conditioning across a larger batch.
+        if (rd_flow && (options.rd_flow == nullptr || !options.rd_flow->pointer_head) &&
+            (shape.size() != 4 || shape[0] != 64 || shape[1] != 64 || shape[2] != 4 || shape[3] != 1)) {
+            throw Error(SD_STATUS_INVALID_ARGUMENT, "RD Flow draws one 64 x 64 sprite per call; the input must be shaped [64, 64, 4, 1]");
         }
         if (!condition.c_concat.empty()) {
             auto concat_shape = condition.c_concat.shape();
@@ -336,6 +348,15 @@ namespace sd::dgl::models {
         if (parameterization.prediction() == SEFI_FLOW_PRED && !has_semantic_time)
             throw std::runtime_error("SeFi predictions require both noise times; use sefi::sample");
         auto base_times = has_semantic_time ? std::vector<float>{sigma * TIMESTEPS} : std::vector<float>{parameterization.timestep(sigma)};
+        // RD Flow's runner already returns the clean prediction, so the flow
+        // denoiser's velocity scalings must not be applied on top: skipping the
+        // input and passing the output through makes an Euler step end exactly on
+        // the prediction. Set the clean-prediction defaults before the transform
+        // runs so a transform can still override them.
+        if (sd_version_is_rd_flow(version()) && (options.rd_flow == nullptr || !options.rd_flow->pointer_head)) {
+            scaling[0] = 0.f;
+            scaling[1] = 1.f;
+        }
         if (options.transform) {
             const auto transformed = options.transform({sigma, base_times.front(), scaling[2], scaling[0], scaling[1]});
             base_times.front()     = transformed.timestep;
@@ -415,6 +436,51 @@ namespace sd::dgl::models {
                                                present(options.video_positions), first(condition.extra_c_crossattns), present(step.mask)};
         } else if (sd_version_is_minit2i(version())) {
             params.extra = MiniT2IDiffusionExtra{params.y};
+        } else if (sd_version_is_rd_flow(version())) {
+            // rd_flow::sample passes per-step state through options; without it this
+            // is a plain text-to-image forward with the mask in c_vector.
+            RDFlowDiffusionExtra extra;
+            if (options.rd_flow != nullptr) {
+                extra = *options.rd_flow;
+            }
+            if (extra.text_mask == nullptr) {
+                extra.text_mask = params.y;
+            }
+            // The pointer head scores slots over features and carries no text; every
+            // other call reads the prompt embeddings and indexes the text mask rows,
+            // so a missing or empty one is an argument error rather than a runner-side
+            // failure. The dedicated sampler validates its own inputs up front.
+            if (!extra.pointer_head) {
+                if (condition.c_crossattn.empty()) {
+                    throw Error(SD_STATUS_INVALID_ARGUMENT, "RD Flow draws need prompt embeddings in c_crossattn");
+                }
+                if (extra.text_mask == nullptr || extra.text_mask->empty()) {
+                    throw Error(SD_STATUS_INVALID_ARGUMENT, "RD Flow draws need a text mask; pass the prompt condition's c_vector rows");
+                }
+                // The graph concatenates the prompt rows onto a null-text row of the
+                // model's text width, so an incompatible rank or width would fail deep
+                // in graph construction; reject it here instead.
+                if (const auto* runner = dynamic_cast<const RDFlow::RDFlowRunner*>(diffusion_model.get())) {
+                    const auto& text = condition.c_crossattn;
+                    // A rank-three embedding carries a batch axis that must agree with
+                    // the single-image input; anything else mismatches the graph's
+                    // concat axes.
+                    if ((text.dim() != 2 && text.dim() != 3) || text.shape()[0] != runner->config.text_dim ||
+                        (text.dim() == 3 && text.shape()[2] != 1)) {
+                        throw Error(SD_STATUS_INVALID_ARGUMENT,
+                                    "RD Flow prompt embeddings must be [text_dim, tokens] (or [text_dim, tokens, 1]) with the model's text width");
+                    }
+                    // The graph pairs the mask rows with the prompt token rows one to
+                    // one (after the fallback assignment above this covers both the
+                    // explicit text_mask and the c_vector fallback), so a token-count
+                    // mismatch would otherwise surface as a ggml shape assertion.
+                    if (extra.text_mask->shape()[0] != text.shape()[1] || extra.text_mask->numel() != text.shape()[1]) {
+                        throw Error(SD_STATUS_INVALID_ARGUMENT,
+                                    "RD Flow text mask must hold one entry per prompt token");
+                    }
+                }
+            }
+            params.extra = extra;
         } else if (sd_version_is_sensenova_u1(version())) {
             params.extra = SenseNovaU1DiffusionExtra{present(condition.c_input_ids)};
         } else if (sd_version_is_z_image(version()) && !step.controls.empty()) {
@@ -432,7 +498,9 @@ namespace sd::dgl::models {
             }
             throw std::runtime_error("diffusion compute failed");
         }
-        if (result.shape() != shape) {
+        // The RD Flow pointer head outputs palette-slot scores, not an image shape.
+        const bool rd_flow_pointer = options.rd_flow != nullptr && options.rd_flow->pointer_head;
+        if (!rd_flow_pointer && result.shape() != shape) {
             throw std::runtime_error("diffusion output shape " + sd::tensor_shape_to_string(result.shape()) +
                                      " does not match input " + sd::tensor_shape_to_string(shape));
         }

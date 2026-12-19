@@ -105,6 +105,20 @@ struct MiniT2IDiffusionExtra {
     const sd::Tensor<float>* mask = nullptr;
 };
 
+struct RDFlowDiffusionExtra {
+    const sd::Tensor<float>* text_mask  = nullptr;  // [L], 0 = padding, all-zero row = unconditional
+    const sd::Tensor<float>* self_cond  = nullptr;  // [64, 64, 4, B], null on the first step
+    int bg_mode                         = 2;        // 1 = opaque, 2 = transparent
+    const sd::Tensor<float>* pal_rgb    = nullptr;  // [P, 3, B] sRGB 0..255
+    const sd::Tensor<float>* pal_valid  = nullptr;  // [P, B]
+    const sd::Tensor<int32_t>* pal_ramp = nullptr;  // [P, B]
+    const sd::Tensor<float>* pal_level  = nullptr;  // [P, B]
+    int style                           = 0;
+    int source                          = 6;
+    sd::Tensor<float>* out_features     = nullptr;  // u0 features of the forward, when requested
+    bool pointer_head                   = false;    // x holds features; result is [1 + P, size*size, B] slot scores
+};
+
 struct SenseNovaU1DiffusionExtra {
     const sd::Tensor<int32_t>* input_ids = nullptr;
 };
@@ -153,6 +167,7 @@ using DiffusionExtraParams = std::variant<std::monostate,
                                           LTXAVDiffusionExtra,
                                           MiniMaxH3DiffusionExtra,
                                           MiniT2IDiffusionExtra,
+                                          RDFlowDiffusionExtra,
                                           SenseNovaU1DiffusionExtra,
                                           HunyuanVideoDiffusionExtra,
                                           LLaDAImageDiffusionExtra,
