@@ -112,8 +112,8 @@ namespace SD_CUDA_NAMESPACE {
         return cuda_last_error() == cuda_success;
     }
 
-#if !defined(__HIP_DEVICE_COMPILE__)
-    // HIP can emit namespace-scope constants into the device image, but these launchers are host-only.
+#if !defined(__HIP_DEVICE_COMPILE__) && !defined(__MUSA_ARCH__)
+    // HIP and MUSA can emit namespace-scope constants into the device image, but these launchers are host-only.
     const sd::VAETileOps vae_tile_ops{vae_split, vae_merge, vae_finish};
 #endif
 }
