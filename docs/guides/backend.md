@@ -505,6 +505,13 @@ following location. Reaching disk releases the weight without writing to the
 model file. Weights needed sooner by the current plan, then more recently used
 weights, have priority.
 
+On discrete Vulkan and ROCm GPUs with asynchronous uploads and a configured
+`--max-ram` limit, the runner keeps room for the next upload when moving
+weights from VRAM to RAM. It can release unshared, unmodified weights
+directly to the model file when the move would leave less than 1 GiB or
+half the RAM budget, whichever is smaller. This avoids a GPU-to-host
+copy at the cost of potentially reading the weights again from disk.
+
 Weights stored away from the compute device are copied to it while a component
 runs. These copies are released when the component finishes, so `cpu`,
 another GPU, or `disk` keeps device memory free between components. Copies of
