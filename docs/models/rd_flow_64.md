@@ -29,6 +29,18 @@ the slightly different weights shift the extracted palette, so a handful of
 pixels land on neighbouring colours (about 290 of the 4096 at f16, fewer at f32);
 see the caveat under [Notes and limitations](#notes-and-limitations).
 
+GGUF exports work too: an f32 GGUF is byte-identical to the safetensors run, and
+`q8_0` (0.27 GiB) keeps the composition and counts while shifting the palette a
+little in gradient skies. `q4_K` (0.14 GiB) still draws a lighthouse-like scene
+but small subjects degrade (gulls turn into blobs), so prefer `q8_0` or better.
+
+```sh
+./bin/sd-cli -M convert \
+  -m ../models/rd-flow-64/rd-flow-64.safetensors \
+  -o ../models/rd-flow-64/rd-flow-64.q8_0.gguf \
+  --type q8_0
+```
+
 ## Usage
 
 ### Web UI
