@@ -17,21 +17,26 @@ namespace sd_cuda {
     struct SageDevice {
         int cc;
         int compiled_cc;
+        bool fp4;
     };
 
     static ggml_sage_attn_mode sage_mode(const SageDevice& device, ggml_sage_attn_mode requested) {
         if (requested != GGML_SAGE_ATTN_AUTO)
             return requested;
+        if (device.fp4)
+            return GGML_SAGE_ATTN_3;
         if (sage_cuda_version >= 12040 && device.cc >= 89 && device.compiled_cc >= 89) {
             if (sage_cuda_version >= 12080 && device.cc != 90)
                 return GGML_SAGE_ATTN_2_PLUS_PLUS;
             return GGML_SAGE_ATTN_2;
         }
-        return GGML_SAGE_ATTN_AUTO;
+        return GGML_SAGE_ATTN_1;
     }
 
     static sage::Kernel sage_kernel(ggml_sage_attn_mode mode) {
         switch (mode) {
+            case GGML_SAGE_ATTN_3:
+                return sage::Kernel::Fp4;
             case GGML_SAGE_ATTN_2:
                 return sage::Kernel::Fp8;
             case GGML_SAGE_ATTN_2_PLUS_PLUS:
@@ -96,19 +101,22 @@ namespace sd_cuda {
         } else {
             if (device.cc < 80 || device.compiled_cc < 80 || op->src[3] || q->ne[0] > 128)
                 return false;
-            if (mode != GGML_SAGE_ATTN_AUTO && (sage_cuda_version < 12040 || device.cc < 89 || device.compiled_cc < 89))
+            if (mode == GGML_SAGE_ATTN_3 && !device.fp4)
                 return false;
-            if (mode == GGML_SAGE_ATTN_2_PLUS_PLUS && sage_cuda_version < 12080)
+            if (mode != GGML_SAGE_ATTN_1 && (sage_cuda_version < 12040 || device.cc < 89 || device.compiled_cc < 89))
+                return false;
+            if (mode == GGML_SAGE_ATTN_2_PLUS_PLUS && (sage_cuda_version < 12080 || device.cc == 90))
                 return false;
         }
         for (const ggml_tensor* t : std::initializer_list<const ggml_tensor*>{q, k, v, op, op->src[3]}) {
             if (t && ggml_nelements(t) > INT_MAX)
                 return false;
         }
-        if ((reinterpret_cast<uintptr_t>(op->data) & 15) || q->ne[2] > 65535 || q->ne[3] > 65535 || k->ne[2] * k->ne[3] > 65535)
+        if ((reinterpret_cast<uintptr_t>(op->data) & 15) || q->ne[2] * q->ne[3] > 65535 || k->ne[2] * k->ne[3] > 65535)
             return false;
         const int64_t padded = sage::padded_head_dim(int(q->ne[0]));
-        return padded * GGML_PAD(k->ne[1], 64) * k->ne[2] * k->ne[3] <= INT_MAX && padded * GGML_PAD(q->ne[1], 128) * q->ne[2] * q->ne[3] <= INT_MAX;
+        const int64_t tile   = mode == GGML_SAGE_ATTN_3 ? 128 : 64;
+        return padded * GGML_PAD(k->ne[1], tile) * k->ne[2] * k->ne[3] <= INT_MAX && padded * GGML_PAD(q->ne[1], 128) * q->ne[2] * q->ne[3] <= INT_MAX;
     }
 
     static ggml_status sage_prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* workspace, void* user_data) {
@@ -170,12 +178,20 @@ namespace sd_cuda {
             cudaSetDevice(info.device) != cudaSuccess)
             return;
         const auto error = cudaFuncGetAttributes(&attributes, sage::sage_output);
+        bool fp4         = false;
+#if __CUDACC_VER_MAJOR__ * 1000 + __CUDACC_VER_MINOR__ * 10 >= 12080
+        // A generic SM120 image has the same binaryVersion as SM120a but lacks NVFP4 MMA.
+        if (error == cudaSuccess && properties.major == 12) {
+            if (cudaMemcpyFromSymbol(&fp4, sage::fp4_compiled, sizeof(fp4)) != cudaSuccess)
+                fp4 = false;
+        }
+#endif
         if (cudaSetDevice(previous) != cudaSuccess || error != cudaSuccess)
             return;
         // PTX compiled for an older target retains that target's instruction guards after JIT.
         static std::map<int, SageDevice> devices;
         auto& data                = devices[info.device];
-        data                      = {properties.major * 10 + properties.minor, std::min(attributes.binaryVersion, attributes.ptxVersion)};
+        data                      = {properties.major * 10 + properties.minor, std::min(attributes.binaryVersion, attributes.ptxVersion), fp4};
         ggml_ext_kernel_desc desc = {};
         desc.abi_version          = GGML_EXT_ABI_VERSION;
         desc.name                 = "sd.sage_attn.cuda.v3";
