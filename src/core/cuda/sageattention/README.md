@@ -1,4 +1,16 @@
-# SageAttention CUDA device code
+# SageAttention device code
+
+## HIP
+
+The sd.cpp HIP kernels in `hip/` and `../hip_sage_kernels.cuh` implement the
+same unmasked attention pipeline using wave32 WMMA. Q and centered K use
+per-token INT8 scales. V is transposed in 16-key tiles for FP16, E4M3 FP8
+or signed INT8 products. The INT8 path centers V and uses a per-tile
+probability scale. The FP8 path uses the RDNA4 conversion instructions and
+FP32 accumulation. The device helpers account for the different fragment
+layouts on RDNA3 and RDNA4.
+
+## CUDA
 
 Adapted from [thu-ml/SageAttention](https://github.com/thu-ml/SageAttention),
 revision `d1a57a546c3d395b1ffcbeecc66d81db76f3b4b5`, under Apache-2.0 (see LICENSE).

@@ -25,6 +25,7 @@ namespace SD_CUDA_NAMESPACE {
 #endif
 #if defined(SD_CUDA_VENDOR_HIP)
     void register_wmma_attention(ggml_backend_dev_t device);
+    void register_sage_attention(ggml_backend_dev_t device);
 #endif
 #if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
     void register_lora(ggml_backend_dev_t device);
@@ -52,6 +53,7 @@ namespace SD_CUDA_NAMESPACE {
 #endif
 #if defined(SD_CUDA_VENDOR_HIP)
         register_wmma_attention(device);
+        register_sage_attention(device);
 #endif
 #if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
         register_lora(device);

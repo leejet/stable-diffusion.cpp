@@ -19,6 +19,7 @@ $patterns = @(
     "src/core/cuda/*.cuh"
     "src/core/cuda/*.h"
     "src/core/cuda/sageattention/*.cuh"
+    "src/core/cuda/sageattention/hip/*.cuh"
     "src/core/probe/*.cpp"
     "src/core/probe/*.h"
     "src/core/vulkan/*.cpp"
