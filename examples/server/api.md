@@ -71,8 +71,10 @@ Current endpoints include:
 All three API families share the server's execution context and its component
 cache. The command-line model supplies the initial configuration. When `--model`
 or `--diffusion-model` is set, the server probes the model family before
-listening and exits with an error if the probe fails. Model components are
-loaded on demand.
+listening and exits with an error if the probe fails. By default, model
+components load on demand. With `--eager-load`, the server loads the startup
+components before listening and exits if loading fails. Models selected by
+later requests still load when the worker processes the request.
 
 Native image and video jobs can select a recipe and component files in the
 request. Video requests with an explicit recipe require that recipe to declare
@@ -849,7 +851,10 @@ The preview is updated in place as sampling progresses; poll `GET /sdcpp/v1/jobs
 
 #### `GET /sdcpp/v1/capabilities`
 
-Returns frontend-friendly capability metadata.
+Returns frontend-friendly capability metadata. HTTP 200 means the server can
+answer requests, even if no model is configured. With a command-line model
+and `--eager-load`, this endpoint becomes reachable after startup loading
+finishes. It does not report weight residency or guarantee a warm first inference.
 
 The mode-aware fields are the primary interface. The top-level compatibility fields are deprecated mirrors kept for older clients.
 
