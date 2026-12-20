@@ -113,8 +113,9 @@ namespace media_view {
     }
 
     static FileHandle open_or_create_directory(const FileHandle& parent, const fs::path& part) {
-        FileHandle directory(create_relative(parent, part,
-                                             FILE_TRAVERSE | FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        // Creating a child is checked against the directory's ACL, not the rights granted to this handle, so an
+        // ancestor the server cannot write to still works.
+        FileHandle directory(create_relative(parent, part, FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN_IF, FILE_DIRECTORY_FILE));
         BY_HANDLE_FILE_INFORMATION info{};
         if (!directory || !GetFileInformationByHandle(directory.get(), &info) ||
@@ -126,7 +127,7 @@ namespace media_view {
     // FILE_CREATE fails on any existing entry, links included, so nothing outside the directory is opened.
     static FileHandle create_new_file(const FileHandle& parent, const fs::path& part) {
         return FileHandle(create_relative(parent, part, FILE_WRITE_DATA | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                                          0, FILE_CREATE, FILE_NON_DIRECTORY_FILE));
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_CREATE, FILE_NON_DIRECTORY_FILE));
     }
 
     static bool write_all(const FileHandle& file, std::string_view bytes) {
