@@ -680,8 +680,8 @@ static bool load_model_into_memory(ModelLoader& model_loader,
         const bool quant_src        = ggml_is_quantized(storage.type);
         const bool quant_dst        = ggml_is_quantized(export_type);
         const bool half_src         = storage.type == GGML_TYPE_F16 || storage.type == GGML_TYPE_BF16;
-        if (export_type == GGML_TYPE_I8) {
-            // INT8 is quantized from the merged weight in F32.
+        if (export_type == GGML_TYPE_I8 && storage.type != GGML_TYPE_I8) {
+            // INT8 is quantized from the merged weight in F32; a stored I8 tensor is copied.
             load_type = GGML_TYPE_F32;
         } else if (quant_src && quant_dst) {
             load_type = GGML_TYPE_F16;
