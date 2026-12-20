@@ -288,7 +288,8 @@ to `auto`:
 | --- | --- |
 | `auto` | Flash attention when the backend supports it (see probing below), otherwise ordinary attention. Never selects quantized attention. |
 | `flash` | Request flash attention. Unsupported attention operations still fall back to ordinary attention. |
-| `sage` | CUDA [SageAttention](sage_attention.md) in the diffusion model. |
+| `sage` | Automatically select the highest supported CUDA [SageAttention](sage_attention.md) version per diffusion device. |
+| `sage1`, `sage2`, `sage2++`, `sage3` | Require a specific [SageAttention version](sage_attention.md) on every diffusion device. |
 | `int8` (alias `i8`) | CUDA [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
 | `sol` | CUDA Sol-Attn for compatible diffusion attention layers, with flash attention fallback. |
 | `spark` | CUDA [Spark-Attn](performance.md#spark-attn) for long video sequences. |
@@ -307,13 +308,13 @@ Supported modules are `diffusion`, `te`, `clip_vision`, `vae`, `controlnet`, and
 `audio_encoder`. Modules without an assignment use the default (`auto` if no
 default is supplied). A bare value or `all=`, `default=`, or `*=` sets the default;
 module-specific settings take precedence regardless of their position, and the
-last setting for the same module or default wins. `sage`, `int8`, `sol`, and `spark` are
+last setting for the same module or default wins. All SageAttention modes, `int8`, `sol`, and `spark` are
 diffusion-only settings. A bare default applies to the diffusion model,
 including the high-noise model, and other modules use `auto`. Assignments such
-as `te=sol` are rejected. Layers that `sage` or `int8` cannot handle use flash
-attention; both kernels need CUDA devices on which `auto`
+as `te=sol` are rejected. Layers that SageAttention or `int8` cannot handle use flash
+attention. Both require CUDA devices on which `auto`
 selects flash attention anyway. The local window attention of the RelayVSR
-diffusion model keeps its dedicated CUDA window kernel under `sage` and `int8`,
+diffusion model keeps its dedicated CUDA window kernel under all SageAttention modes and `int8`,
 because it is faster than quantized attention over gathered, masked tiles. Context creation does not load models, so it
 succeeds even if the selected quantized attention is unavailable on the device
 or build; loading the diffusion model, normally in the first generation call,
@@ -354,7 +355,7 @@ attention for unsupported layers, while
 
 Selection happens when a module is loaded, before its first inference, and is
 cached once per compute backend in that context. Parameter-storage backends are
-not benchmarked. Only modules that resolve to `auto`, `sage`, or `int8` need
+not benchmarked. Only modules that resolve to `auto`, a SageAttention mode, or `int8` need
 backend probing. An explicit `flash` or `off` for one module does not change
 another module's decision, even when they share a backend. Modules without
 configurable attention are rejected instead of silently ignoring their settings.
@@ -503,6 +504,13 @@ copied further. If room still cannot be made, the weight moves on to the
 following location. Reaching disk releases the weight without writing to the
 model file. Weights needed sooner by the current plan, then more recently used
 weights, have priority.
+
+On discrete Vulkan and ROCm GPUs with asynchronous uploads and a configured
+`--max-ram` limit, the runner keeps room for the next upload when moving
+weights from VRAM to RAM. It can release unshared, unmodified weights
+directly to the model file when the move would leave less than 1 GiB or
+half the RAM budget, whichever is smaller. This avoids a GPU-to-host
+copy at the cost of potentially reading the weights again from disk.
 
 Weights stored away from the compute device are copied to it while a component
 runs. These copies are released when the component finishes, so `cpu`,

@@ -3,7 +3,7 @@ ARG UBUNTU_VERSION=24.04
 FROM ubuntu:$UBUNTU_VERSION AS build
 
 # sd-server embeds the web UI at build time, so the build image needs Node/pnpm.
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential git cmake libvulkan-dev glslc spirv-headers libssl-dev ca-certificates curl gnupg && \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential git cmake libvulkan-dev spirv-headers libssl-dev ca-certificates curl gnupg xz-utils && \
     mkdir -p /etc/apt/keyrings && \
     curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o /tmp/nodesource-repo.gpg.key && \
     gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg /tmp/nodesource-repo.gpg.key && \
@@ -17,11 +17,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 
 WORKDIR /sd.cpp
 
+COPY scripts/ci-vulkan.sh scripts/ci-vulkan.sh
+RUN if [ "$(uname -m)" = x86_64 ]; then \
+        bash scripts/ci-vulkan.sh install /usr/local/bin/glslc; \
+    else \
+        apt-get update && apt-get install -y --no-install-recommends glslc; \
+    fi
+
 COPY . .
 
 RUN cmake . -B ./build \
     -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE \
     -DSD_VULKAN=ON \
+    -DVulkan_GLSLC_EXECUTABLE="$(command -v glslc)" \
     -DSD_BUILD_SHARED_LIBS=ON \
     -DGGML_NATIVE=OFF \
     -DSD_BUILD_SHARED_GGML_LIB=ON \
@@ -29,7 +37,8 @@ RUN cmake . -B ./build \
     -DGGML_CPU_ALL_VARIANTS=ON \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
     -DCMAKE_INSTALL_RPATH='$ORIGIN'
-RUN cmake --build ./build --config Release -j$(nproc)
+RUN cmake --build ./build --config Release -j$(nproc) && \
+    if [ "$(uname -m)" = x86_64 ]; then bash scripts/ci-vulkan.sh check build build/bin/libggml-vulkan.so; fi
 
 FROM ubuntu:$UBUNTU_VERSION AS runtime
 

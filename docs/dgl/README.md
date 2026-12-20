@@ -37,7 +37,7 @@ See the [server guide](../../examples/server/README.md#dgl-editor).
 
 For a large video input, set `max_frames` on `video::load` to limit how many
 frames it decodes. See [video input formats and limits](../dgl.md#reading-video)
-and [NumPy tensor files](../dgl.md#tensor-files).
+and [NumPy and safetensors files](../dgl.md#tensor-files).
 
 ## Model examples
 

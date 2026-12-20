@@ -571,7 +571,7 @@ static bool sage_attn_infer(ggml_tensor* const* inputs, int count, const void* a
     SDSageAttentionParams params;
     std::memcpy(&params, attributes, sizeof(params));
     if (!std::isfinite(params.scale) || params.scale <= 0.f || !std::isfinite(params.v_scale) || params.v_scale <= 0.f ||
-        params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_INT8)
+        params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_3)
         return false;
     for (int i = 0; i < 3; ++i) {
         const auto* t = inputs[i];
