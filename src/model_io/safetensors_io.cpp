@@ -217,12 +217,22 @@ bool SafetensorsHeader::parse_entry(const std::string& name, const nlohmann::jso
     entry.bytes  = size_t(end - begin);
     entry.shape.reserve(shape.size());
     for (const auto& dim : shape) {
-        if (!dim.is_number_unsigned() || dim.get<uint64_t>() > INT64_MAX / std::max<uint64_t>(entry.elements, 1)) {
+        if (!dim.is_number_unsigned() || dim.get<uint64_t>() > INT64_MAX) {
             set_error(error, "invalid dimensions for tensor '" + name + "'");
             return false;
         }
         entry.shape.push_back(dim.get<int64_t>());
-        entry.elements *= entry.shape.back();
+        if (entry.shape.back() == 0)
+            entry.elements = 0;
+    }
+    if (entry.elements) {
+        for (const auto dim : entry.shape) {
+            if (uint64_t(dim) > INT64_MAX / entry.elements) {
+                set_error(error, "invalid dimensions for tensor '" + name + "'");
+                return false;
+            }
+            entry.elements *= dim;
+        }
     }
     if (entry.dtype == "U8" && entry.elements != entry.bytes) {
         set_error(error, "size mismatch for tensor '" + name + "' (U8)");
@@ -352,6 +362,10 @@ bool read_safetensors_file(const std::string& file_path,
         }
 
         if (n_dims == 5) {
+            if (ne[0] && ne[1] > INT64_MAX / ne[0]) {
+                set_error(error, "merged dimension overflows for tensor '" + name + "'");
+                return false;
+            }
             n_dims = 4;
             ne[0]  = ne[0] * ne[1];
             ne[1]  = ne[2];
