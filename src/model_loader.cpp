@@ -1025,7 +1025,8 @@ static const DeviceMmapRange* find_device_range(const ModelFileData& fdata, ggml
 
 // Wraps the parts of the file that hold these tensors in device buffers. A device buffer makes
 // everything it covers resident on that device, so the tensors in between, which are copied or
-// belong to another component, are left out.
+// belong to another component, are left out. A device maps whole pages, so the ranges are
+// page-aligned: the buffer size, which counts against --max-vram, is then what is mapped.
 static void map_device_ranges(ModelFileData& fdata,
                               ggml_backend_dev_t device,
                               const std::vector<std::pair<const TensorStorage*, ggml_tensor*>>& tensors) {
@@ -1034,12 +1035,16 @@ static void map_device_ranges(ModelFileData& fdata,
         size_t last;
         size_t max_tensor_size;
     };
+    const size_t page_size = MmapWrapper::page_size();
+    const size_t file_size = fdata.mmapped->size();
     std::vector<Range> ranges;
     for (const auto& [tensor_storage, dst_tensor] : tensors) {
         const size_t offset = tensor_storage->offset;
         const size_t size   = tensor_storage->nbytes();
         if (find_device_range(fdata, device, offset, size) == nullptr) {
-            ranges.push_back({offset, offset + size, size});
+            const size_t first = offset / page_size * page_size;
+            const size_t last  = (offset + size + page_size - 1) / page_size * page_size;
+            ranges.push_back({first, std::min(last, file_size), size});
         }
     }
     if (ranges.empty()) {
@@ -1047,11 +1052,9 @@ static void map_device_ranges(ModelFileData& fdata,
     }
     std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) { return a.first < b.first; });
 
-    // Memory is mapped in whole pages: splitting is only useful where an unused page lies in between.
-    const size_t page_size = MmapWrapper::page_size();
     std::vector<Range> merged;
     for (const Range& range : ranges) {
-        if (!merged.empty() && range.first / page_size <= (merged.back().last + page_size - 1) / page_size) {
+        if (!merged.empty() && range.first <= merged.back().last) {
             merged.back().last            = std::max(merged.back().last, range.last);
             merged.back().max_tensor_size = std::max(merged.back().max_tensor_size, range.max_tensor_size);
         } else {
