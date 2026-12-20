@@ -16,9 +16,11 @@ void main() {
     const uint col = gl_GlobalInvocationID.x;
     if (col >= p.stride)
         return;
-    const uint i  = gl_GlobalInvocationID.y * p.stride + col;
-    const uvec4 a = src[i];
-    // Match ggml's round-to-nearest-even conversion before packing pairs.
-    const uvec4 b = a + 0x7fffu + ((a >> 16) & 1u);
+    const uint i        = gl_GlobalInvocationID.y * p.stride + col;
+    const uvec4 a       = src[i];
+    const bvec4 is_nan  = greaterThan(a & 0x7fffffffu, uvec4(0x7f800000u));
+    const uvec4 rounded = a + 0x7fffu + ((a >> 16) & 1u);
+    // Keep the sign and high payload bits of NaNs and force the quiet bit.
+    const uvec4 b = mix(rounded, a | 0x00400000u, is_nan);
     dst[i]        = (b.xz >> 16) | (b.yw & 0xffff0000u);
 }
