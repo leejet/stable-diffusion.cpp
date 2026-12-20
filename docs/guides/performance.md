@@ -244,8 +244,8 @@ On AMD Vulkan devices, CPU-offloaded weights use pageable system RAM. Other
 Vulkan devices try to store offloaded weight blocks in `Vulkan_Host` and fall
 back to pageable RAM if pinned memory is unavailable.
 
-On these backends, prefetch can upload pageable weights through two reusable
-host staging slots of up to 64 MiB each per transfer queue. This adds a CPU
+Backends with pinned host buffers can upload pageable weights through two
+reusable staging slots of up to 64 MiB each per transfer queue. This adds a CPU
 copy. The runner queues the current segment's computation before filling the
 slots for the next segment. If it cannot allocate staging memory, uploads
 from pageable RAM may block.
@@ -263,10 +263,13 @@ the current segment runs. Reads for later segments stay in RAM until their
 segment is next. With pinned host memory and available VRAM, the runner
 can overlap that upload with further reads and the current computation.
 CPU-offloaded weights can use the same pipeline on first use. The runner can
-keep the prefetched host buffer as the RAM copy for later iterations. CUDA
-parameters can also use this pipeline during segmented execution and keep
-the uploaded buffer as the device copy. Weights outside the read budget load
-on demand.
+keep the prefetched host buffer as the RAM copy for later iterations.
+
+Backends with asynchronous transfers, events and pinned host buffers can
+also keep an upload as the device copy when the weights use the compute
+backend's default device memory. This includes eligible CUDA, HIP, MUSA,
+Vulkan and SYCL devices. Actual overlap depends on the transfer queue and
+available memory. Weights outside the read budget load on demand.
 
 On a single device, the runner can use spare RAM to prefetch the next
 model's weights while the current model runs. This can reduce the wait
@@ -275,9 +278,11 @@ between stages. Use `--max-ram` to limit RAM used for weights or
 
 When planning a new monolithic workspace allocation, the runner requires an
 additional 128 MiB in both available device memory and any explicit managed
-budget. New device allocations also reserve 512 MiB for backend scratch
-buffers, or 1 GiB on Windows CUDA. A graph that reuses its resident weights and
-workspace still checks the managed budget.
+budget. New device allocations also leave 512 MiB free for backend scratch
+buffers and allocations still in use. Windows CUDA leaves 1 GiB free.
+On Linux, Vulkan also leaves 1 GiB free on discrete AMD GPUs with at least
+6 GiB of total VRAM. A graph that reuses its resident
+weights and workspace still checks the managed budget.
 
 - `--max-vram <GiB>` optionally lowers the live-memory limit. A positive value is a managed per-device budget, `0` uses the device's current free memory without an explicit budget, and a negative value snapshots free memory at startup while reserving that many GiB (`--max-vram -1` reserves about 1 GiB). Driver contexts and unrelated external allocations remain outside the managed budget.
 - `--max-ram <GiB>` caps host memory used by managed weight buffers in `sd-cli` and `sd-server`, including DGL runs. Use a nonnegative value. `0` disables the explicit cap. Temporary compute buffers are outside this budget.
@@ -297,8 +302,8 @@ completion. Cross-graph caches survive individual graphs, but cut buffers do not
 CUDA, HIP, and discrete Vulkan can reuse released device buffers of the same
 size. The pool retains up to 4 GiB per device for CUDA and HIP and up to 1 GiB
 for Vulkan, subject to the remaining device budget. Under pressure, the runner
-trims idle buffers and can pass a matching evicted CUDA or HIP weight buffer
-directly to a prefetch. Set
+trims idle buffers. A prefetch can also reuse an evicted weight buffer
+directly when its size and buffer type match. Set
 `GGML_CUDA_REUSE_BUFFERS=0` for CUDA or HIP, or `GGML_VK_REUSE_BUFFERS=0` for
 Vulkan, to disable the pool. Vulkan also disables the pool when it prefers host
 memory. Unified-memory mode disables the pool.

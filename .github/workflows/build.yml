@@ -165,7 +165,8 @@ jobs:
         id: depends
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libvulkan-dev glslc spirv-headers libssl-dev
+          sudo apt-get install -y build-essential libvulkan-dev spirv-headers libssl-dev xz-utils
+          bash scripts/ci-vulkan.sh install "$RUNNER_TEMP/glslc"
 
       - name: Build
         id: cmake_build
@@ -173,8 +174,10 @@ jobs:
           mkdir build
           cd build
           cmake .. -DSD_BUILD_SHARED_LIBS=ON -DSD_VULKAN=ON -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_GGML_LIB=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DVulkan_GLSLC_EXECUTABLE="$RUNNER_TEMP/glslc" \
             -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE
           cmake --build . --config Release
+          bash ../scripts/ci-vulkan.sh check . bin/libggml-vulkan.so
 
       - name: Get commit hash
         id: commit
@@ -498,6 +501,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if ($imports -match '\b(?:lib)?(?:ssl|crypto)\S*\.dll') { throw "$exe links to a TLS DLL" }
           }
+
+      - name: Verify Vulkan BF16 shaders
+        if: ${{ matrix.build == 'vulkan' }}
+        shell: bash
+        run: bash scripts/ci-vulkan.sh check build build/bin/ggml-vulkan.dll
 
       - name: Get commit hash
         id: commit

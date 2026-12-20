@@ -281,6 +281,14 @@ cmake .. -DSD_VULKAN=ON
 cmake --build . --config Release
 ```
 
+Native BF16 matrix multiplication requires a `glslc` that supports
+`GL_EXT_bfloat16` and a GPU driver that exposes BF16 cooperative matrices.
+The Linux x86-64 and Windows x64 release builds use Vulkan SDK 1.4.328.1.
+If CMake reports `GL_EXT_bfloat16 not supported by glslc`, use a fresh build
+directory and pass `-DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK/bin/glslc"` with
+the SDK environment set up. Check the selected GPU in `sd-cli --list-devices`
+for `bf16: 1`. Builds without native support can still load BF16 weights.
+
 ## Build with OpenCL (for Adreno GPU)
 
 Currently, it supports only Adreno GPUs and is primarily optimized for Q4_0 type
