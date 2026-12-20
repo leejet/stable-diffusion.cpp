@@ -26,6 +26,7 @@ namespace sd_cuda::sage {
         Fp8,
         Fp8PlusPlus,
         Int8,
+        Fp4,
     };
 
     // FP32 or FP16 [head_dim][len][heads][batch] with element strides for the token, head and
@@ -85,6 +86,9 @@ namespace sd_cuda::sage {
         size_t q_scale    = 0;
         size_t k_scale    = 0;
         size_t k_mean     = 0;
+        size_t q_mean     = 0;
+        size_t delta      = 0;
+        int delta_rows    = 0;
         size_t v          = 0;
         size_t v_scale    = 0;
         size_t v_mean     = 0;
@@ -98,6 +102,26 @@ namespace sd_cuda::sage {
             const size_t D         = padded_head_dim(p.head_dim);
             const size_t q_planes  = size_t(p.hq) * p.batch;
             const size_t kv_planes = size_t(p.hk) * p.batch;
+            if (kernel == Kernel::Fp4) {
+                const size_t nq = pad_to(p.lq, 128) * q_planes;
+                const size_t nk = pad_to(p.lk, 128) * kv_planes;
+                q               = reserve(D * nq / 2);
+                k               = reserve(D * nk / 2);
+                v               = reserve(D * nk / 2);
+                q_scale         = reserve(D * nq / 16);
+                k_scale         = reserve(D * nk / 16);
+                v_scale         = reserve(D * nk / 16);
+                q_mean          = reserve(D * (nq / 128) * sizeof(float));
+                k_mean          = reserve(D * kv_planes * sizeof(float));
+                stats           = reserve(D * 3 * stat_chunks(p) * kv_planes * sizeof(float));
+                counters        = reserve(kv_planes * sizeof(uint32_t));
+                // Stream the query-block corrections in batches to bound quadratic scratch space.
+                constexpr int max_delta_elements = 64 * 1024 * 1024 / sizeof(float);
+                const int stride                 = pad_to(p.lk, 128);
+                delta_rows                       = std::min(int(nq / 128), std::max(1, max_delta_elements / stride));
+                delta                            = reserve(size_t(delta_rows) * stride * sizeof(float));
+                return;
+            }
             q                      = reserve(D * p.lq * q_planes);
             k                      = reserve(D * p.lk * kv_planes);
             q_scale                = reserve(size_t(pad_to(p.lq, 128)) / 32 * 8 * q_planes * sizeof(float));
@@ -769,11 +793,25 @@ namespace sd_cuda::sage {
         return launch_int8_kernel<D, CTA_Q, sageattention::Int8MaskMode::kFull>(stream, params, lq, hq, batch);
     }
 
+}  // namespace sd_cuda::sage
+
+#if __CUDACC_VER_MAJOR__ * 1000 + __CUDACC_VER_MINOR__ * 10 >= 12080
+#include "sage_fp4.cuh"
+#endif
+
+namespace sd_cuda::sage {
+
     template <int D>
     static bool run(cudaStream_t stream, const Problem& p, Kernel kernel, bool rotate, char* data) {
         const Workspace work(p, kernel);
         bool launched = true;
         switch (kernel) {
+            case Kernel::Fp4:
+#if __CUDACC_VER_MAJOR__ * 1000 + __CUDACC_VER_MINOR__ * 10 >= 12080
+                if constexpr (D <= 128)
+                    return run_fp4<D>(stream, p, data, work);
+#endif
+                return false;
             case Kernel::Int8:
                 launched = rotate ? run_int8<D, true>(stream, p, data, work) : run_int8<D, false>(stream, p, data, work);
                 break;

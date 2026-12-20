@@ -42,7 +42,7 @@ GGML, CUDA Toolkit 12 or newer and kernels compiled for your GPU.
 
 | CLI option | Minimum NVIDIA GPU | When to try it |
 | --- | --- | --- |
-| `--attn-type sage` or `--sage-attn` | SM80 | Unmasked attention with head dimensions up to 128 |
+| `--attn-type sage` or `--sage-attn` | SM80 | Unmasked attention with head dimensions up to 128. Selects the highest supported [SageAttention version](sage_attention.md). |
 | `--attn-type int8` or `--attn-type i8` | SM75 | Head dimensions up to 256, including layers with supported additive masks |
 | `--attn-type spark` | SM80 | Long video sequences in Wan 2.1/2.2, LTX-2 and MiniMax H3 |
 
@@ -52,15 +52,16 @@ when present. Other modules keep their automatic settings. In DGL, set
 `load_dit(model_path, family = "wan2", attn_type = "spark")`.
 
 Unsupported layers fall back to flash attention when available. If the build
-or diffusion device lacks the requested `sage` or `int8` kernel, loading the
+or diffusion device lacks the requested SageAttention or `int8` kernel, loading the
 diffusion model fails. With `spark`, an unsupported device also uses the
 fallback path.
 
 ### SageAttention and INT8 attention
 
-Both modes quantize queries and keys to INT8 at runtime and work independently
-of weight quantization. SageAttention uses FP16 or FP8 for the product of
-attention probabilities and values, depending on the GPU and CUDA build.
+Attention quantization is independent of weight quantization. Use `sage1`,
+`sage2`, `sage2++` or `sage3` to force a version. SageAttention3 uses NVFP4
+for both matrix products on supported Blackwell GPUs. Earlier versions use
+INT8 queries and keys with FP16 or FP8 probabilities and values.
 INT8 attention uses 8-bit probabilities and values with INT32 accumulation.
 It can skip fully masked blocks of 64 keys. See the
 [SageAttention guide](sage_attention.md) for kernel selection, mask layouts
