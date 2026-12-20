@@ -44,8 +44,9 @@ static constexpr int INT8_CONVROT_GROUP = 256;
 
 // --type i8 (alias int8_convrot) picks the linear weights inside the repeated
 // transformer blocks, as ComfyUI's INT8 ConvRot checkpoints and the comfy-quants
-// recipes do (qwen_image, flux2, ltx2: "*blocks.*", norms excluded); embedders,
-// modulation and the input and output projections keep their source type. A
+// recipes do (qwen_image, flux2, ltx2: "*blocks.*", norms excluded). That includes the
+// modulation weights of a block (img_mod, txt_mod); embedders, modulation outside the
+// blocks and the input and output projections keep their source type. A
 // `--tensor-type-rules` entry `<regex>=i8` selects other linear weights explicitly.
 static bool int8_export_eligible(const TensorStorage& tensor_storage, bool explicit_rule) {
     const std::string& name = tensor_storage.name;

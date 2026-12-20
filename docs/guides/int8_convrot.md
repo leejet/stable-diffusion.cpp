@@ -233,9 +233,11 @@ floating-point checkpoint, for example the bf16 safetensors on Hugging Face:
 - By default the linear weights inside the repeated blocks are quantized
   (`blocks.<n>.` in the name, e.g. `transformer_blocks.3.attn.to_q.weight`; norms
   excluded), as ComfyUI's INT8 convrot checkpoints and Comfy-Org's comfy-quants
-  recipes do. Embedders, modulation and the input and output projections keep their
-  source type. `--tensor-type-rules "<regex>=i8"` quantizes further linear weights;
-  a rule with another type keeps a block weight out (the first matching rule wins).
+  recipes do. This includes the modulation weights of a block (`img_mod`, `txt_mod` of
+  Qwen Image). Embedders, modulation outside the blocks and the input and output
+  projections keep their source type. `--tensor-type-rules "<regex>=i8"` quantizes
+  further linear weights; a rule with another type keeps a block weight out (the first
+  matching rule wins).
 - Weights whose input width is a multiple of 256 get the H256 rotation; others are
   written as plain `int8_tensorwise` without the `convrot` keys.
 - Quantization runs in F32: the rotation is sd.cpp's runtime rotation, the row scale
