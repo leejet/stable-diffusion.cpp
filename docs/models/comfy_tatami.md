@@ -14,7 +14,7 @@ on [Marigold V2](https://huggingface.co/huawei-bayerlab/marigold-v2-0).
 | Qwen Image Edit 2509 | [GGUF](https://huggingface.co/QuantStack/Qwen-Image-Edit-2509-GGUF/tree/main)<br>[Safetensors](https://huggingface.co/Comfy-Org/Comfy-Tatami/tree/main/diffusion_models) | `load_dit` | Required |
 | LoRAs | [One per map](https://huggingface.co/Comfy-Org/Comfy-Tatami/tree/main/loras) | `load_lora` | Required |
 | VAEs | [Albedo, depth and normals](https://huggingface.co/Comfy-Org/Comfy-Tatami/tree/main/vae) | `load_vae` | Use the VAE of each map below; the ordinary Qwen Image VAE does not match |
-| Conditioning | [Albedo, depth and normals](https://huggingface.co/Comfy-Org/Comfy-Tatami/tree/main/embeddings) | `tensor::load` | Convert to `.npy` first; replaces the text encoder |
+| Conditioning | [Albedo, depth and normals](https://huggingface.co/Comfy-Org/Comfy-Tatami/tree/main/embeddings) | `tensor::load` | Required; replaces the text encoder |
 
 | Map | LoRA | VAE | Conditioning |
 | --- | --- | --- | --- |
@@ -23,19 +23,6 @@ on [Marigold V2](https://huggingface.co/huawei-bayerlab/marigold-v2-0).
 | Ambient occlusion | `comfy_tatami_ao` | `marigold_v2_depth_log_stage2_vae` | `marigold_v2_depth_conditioning` |
 | Height | `comfy_tatami_height` | `marigold_v2_depth_log_stage2_vae` | `marigold_v2_depth_conditioning` |
 | Normal | `comfy_tatami_normal` | `marigold_v2_normals_vae` | `marigold_v2_normals_conditioning` |
-
-`tensor::load` reads `.npy` files. Convert the three conditioning files once,
-from the directory that holds them, with Python and the `torch`, `numpy` and
-`safetensors` packages:
-
-```python
-import numpy as np
-from safetensors.torch import load_file
-
-for name in ("albedo", "depth", "normals"):
-    path = f"marigold_v2_{name}_conditioning"
-    np.save(path + ".npy", load_file(path + ".safetensors")["conditioning"].float().numpy())
-```
 
 ## Usage
 

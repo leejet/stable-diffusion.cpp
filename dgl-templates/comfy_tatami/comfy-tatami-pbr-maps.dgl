@@ -20,9 +20,9 @@ var {
     depth_vae_path = "models/vae/marigold_v2_depth_log_stage2_vae.safetensors"
     # @input {"type":"model","label":"Normals VAE","category":"vae"}
     normals_vae_path = "models/vae/marigold_v2_normals_vae.safetensors"
-    albedo_conditioning_path = "models/embeddings/marigold_v2_albedo_conditioning.npy"
-    depth_conditioning_path = "models/embeddings/marigold_v2_depth_conditioning.npy"
-    normals_conditioning_path = "models/embeddings/marigold_v2_normals_conditioning.npy"
+    albedo_conditioning_path = "models/embeddings/marigold_v2_albedo_conditioning.safetensors"
+    depth_conditioning_path = "models/embeddings/marigold_v2_depth_conditioning.safetensors"
+    normals_conditioning_path = "models/embeddings/marigold_v2_normals_conditioning.safetensors"
 
     # @input {"type":"image","label":"Texture"}
     input_path = "input/texture.png"
@@ -148,10 +148,10 @@ fn main() {
     saved_normal = image::save(normal_path, to_image(normalize_vectors(normal)))
 
     return {
-        basecolor = saved_basecolor,
-        roughness = saved_roughness,
-        ao = saved_ao,
-        height = saved_height,
-        normal = saved_normal
+        basecolor_path = saved_basecolor,
+        roughness_path = saved_roughness,
+        ao_path = saved_ao,
+        height_path = saved_height,
+        normal_path = saved_normal
     }
 }
