@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <regex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -169,6 +170,30 @@ static std::string int8_marker_json(int convrot_group) {
 
 static std::string module_name_of_weight(const std::string& weight_name) {
     return weight_name.substr(0, weight_name.size() - std::string(".weight").size());
+}
+
+// A weight with its own scale is stored scaled: its values alone are not the weight, and the
+// scale written with the INT8 codes would take the same name.
+static bool check_int8_weights_unscaled(const std::vector<TensorExportInfo>& tensors, std::string* error) {
+    std::set<std::string> names;
+    for (const auto& info : tensors) {
+        names.insert(info.storage.name);
+    }
+    for (const auto& info : tensors) {
+        if (!info.is_int8()) {
+            continue;
+        }
+        // Loading a model renames .scale_weight to .weight_scale.
+        for (const char* suffix : {".weight_scale", ".scale_weight"}) {
+            const std::string scale_name = module_name_of_weight(info.storage.name) + suffix;
+            if (names.count(scale_name) != 0) {
+                *error = "tensor '" + info.storage.name + "' is scaled by '" + scale_name +
+                         "': convert from the bf16, f16 or f32 checkpoint";
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // Per-output-row INT8 of one linear weight, after the optional ConvRot rotation, in
@@ -565,6 +590,7 @@ static bool export_loaded_model(ModelLoader& model_loader,
                 break;
             }
         }
+        success = success && check_int8_weights_unscaled(tensors, &error);
     }
     if (success) {
         std::unique_ptr<StreamingModelWriter> writer;
