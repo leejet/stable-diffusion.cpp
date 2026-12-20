@@ -145,11 +145,11 @@ namespace sd::dgl::models {
             case SDAttentionType::SAGE:
             case SDAttentionType::SAGE1:
                 name        = type == SDAttentionType::SAGE ? "SageAttention" : "SageAttention1";
-                requirement = "CUDA 12.0+ and SM80 or newer kernels";
+                requirement = "CUDA 12.0+ and SM80 or newer kernels, or HIP RDNA3/3.5/4 WMMA kernels";
                 break;
             case SDAttentionType::SAGE2:
                 name        = "SageAttention2";
-                requirement = "CUDA 12.4+ and SM89 or newer kernels";
+                requirement = "CUDA 12.4+ and SM89 or newer kernels, or HIP RDNA4 FP8 WMMA kernels";
                 break;
             case SDAttentionType::SAGE2_PLUS_PLUS:
                 name        = "SageAttention2++";
@@ -161,7 +161,7 @@ namespace sd::dgl::models {
                 break;
             case SDAttentionType::INT8:
                 name        = "INT8 attention";
-                requirement = "CUDA 12.0+ and SM75 or newer kernels";
+                requirement = "CUDA 12.0+ and SM75 or newer kernels, or HIP RDNA3/3.5/4 WMMA kernels";
                 break;
             default:
                 return true;
@@ -195,7 +195,7 @@ namespace sd::dgl::models {
         if (type != SDAttentionType::SAGE) {
             LOG_INFO("Using %s in the diffusion model; unsupported layers use flash attention", name);
         } else {
-            LOG_INFO("Using SageAttention in the diffusion model; CUDA selects the supported kernel, unsupported layers use flash attention");
+            LOG_INFO("Using SageAttention in the diffusion model; each device selects the supported kernel, unsupported layers use flash attention");
         }
         return true;
     }
