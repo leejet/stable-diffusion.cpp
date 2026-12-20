@@ -122,11 +122,11 @@ namespace sd_cuda::sage {
                 delta                            = reserve(size_t(delta_rows) * stride * sizeof(float));
                 return;
             }
-            q                      = reserve(D * p.lq * q_planes);
-            k                      = reserve(D * p.lk * kv_planes);
-            q_scale                = reserve(size_t(pad_to(p.lq, 128)) / 32 * 8 * q_planes * sizeof(float));
-            k_scale                = reserve(size_t(pad_to(p.lk, 64)) / 64 * 4 * kv_planes * sizeof(float));
-            k_mean                 = reserve(D * kv_planes * sizeof(float));
+            q       = reserve(D * p.lq * q_planes);
+            k       = reserve(D * p.lk * kv_planes);
+            q_scale = reserve(size_t(pad_to(p.lq, 128)) / 32 * 8 * q_planes * sizeof(float));
+            k_scale = reserve(size_t(pad_to(p.lk, 64)) / 64 * 4 * kv_planes * sizeof(float));
+            k_mean  = reserve(D * kv_planes * sizeof(float));
             // INT8 and FP8 V, or the FP16 copy of V for the FP16 PV kernel.
             v        = reserve(D * pad_to(p.lk, 64) * kv_planes * (kernel == Kernel::Fp16Pv ? sizeof(half) : 1));
             v_scale  = reserve(D * kv_planes * sizeof(float));
