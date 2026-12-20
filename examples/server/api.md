@@ -1853,16 +1853,20 @@ view is disabled.
 `POST /sdcpp/v1/media/upload?name=photo.png` stores a raw image, video, or
 audio file sent with `Content-Type: application/octet-stream` in
 `input/web-uploads/` in the server's working directory. `name` must end in a
-supported media extension, and the content must match it. Uploads are limited
-to 256 MiB.
+supported media extension, and the file header must match that format, using
+the same check as `/sdcpp/v1/view`. Only the header is checked, so an upload
+that passes is not guaranteed to decode. Uploads are limited to 256 MiB. The
+server refuses to write through links: it returns `500` if `input` or
+`input/web-uploads` is a link.
 
 The stored name is the sanitized original name followed by a hash of the
-content, so uploading the same file again reuses it. The response is `201` for
+content. Uploading the same bytes again reuses the stored file after comparing
+its content. The response is `201` for
 a new file and `200` for an existing one, with `root` (`input`), `path` (for
 example `web-uploads/photo-3f2a9c01b7d4.png`), and `kind` (`image`, `video`,
 or `audio`). `root/path` can be used directly as a DGL media path. The
 endpoint returns `403` when media view is disabled, `413` for files over the
-limit, and `415` when the content does not match the extension.
+limit, and `415` when the file header does not match the extension.
 
 ### Read a DGL source from media
 

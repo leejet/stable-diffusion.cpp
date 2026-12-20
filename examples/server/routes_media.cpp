@@ -5,10 +5,12 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
-#include <fstream>
+#include <cstring>
 #include <limits>
+#include <random>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "server_access.h"
 #include "stable-diffusion.h"
@@ -90,6 +92,76 @@ namespace media_view {
             return 0;
         return count;
     }
+
+    static HANDLE create_relative(const FileHandle& parent, const fs::path& part, ACCESS_MASK access, ULONG share,
+                                  ULONG disposition, ULONG options) {
+        static const auto create_file = reinterpret_cast<decltype(&NtCreateFile)>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+        if (!create_file)
+            return INVALID_HANDLE_VALUE;
+        auto name        = part.native();
+        const auto bytes = static_cast<USHORT>(name.size() * sizeof(wchar_t));
+        UNICODE_STRING relative{bytes, bytes, name.data()};
+        OBJECT_ATTRIBUTES object;
+        InitializeObjectAttributes(&object, &relative, OBJ_CASE_INSENSITIVE, parent.get(), nullptr);
+        IO_STATUS_BLOCK status{};
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        if (create_file(&handle, access, &object, &status, nullptr, FILE_ATTRIBUTE_NORMAL, share, disposition,
+                        options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0) < 0)
+            return INVALID_HANDLE_VALUE;
+        return handle;
+    }
+
+    static FileHandle open_or_create_directory(const FileHandle& parent, const fs::path& part) {
+        FileHandle directory(create_relative(parent, part,
+                                             FILE_TRAVERSE | FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN_IF, FILE_DIRECTORY_FILE));
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!directory || !GetFileInformationByHandle(directory.get(), &info) ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            return FileHandle();
+        return directory;
+    }
+
+    // FILE_CREATE fails on any existing entry, links included, so nothing outside the directory is opened.
+    static FileHandle create_new_file(const FileHandle& parent, const fs::path& part) {
+        return FileHandle(create_relative(parent, part, FILE_WRITE_DATA | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                          0, FILE_CREATE, FILE_NON_DIRECTORY_FILE));
+    }
+
+    static bool write_all(const FileHandle& file, std::string_view bytes) {
+        while (!bytes.empty()) {
+            DWORD count      = 0;
+            const auto chunk = static_cast<DWORD>(std::min<size_t>(bytes.size(), 1u << 30));
+            if (!WriteFile(file.get(), bytes.data(), chunk, &count, nullptr) || count == 0)
+                return false;
+            bytes.remove_prefix(count);
+        }
+        return true;
+    }
+
+    static bool replace_child(const FileHandle& parent, const FileHandle& file, const fs::path&, const fs::path& to) {
+        using SetInformationFile  = LONG(NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, ULONG);
+        static const auto set_info = reinterpret_cast<SetInformationFile>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationFile"));
+        if (!set_info)
+            return false;
+        const auto& name = to.native();
+        std::vector<char> buffer(sizeof(FILE_RENAME_INFO) + name.size() * sizeof(wchar_t));
+        auto* info            = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+        info->ReplaceIfExists = TRUE;
+        info->RootDirectory   = parent.get();
+        info->FileNameLength  = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+        std::copy(name.begin(), name.end(), info->FileName);
+        IO_STATUS_BLOCK status{};
+        constexpr ULONG file_rename_information = 10;
+        return set_info(file.get(), &status, info, static_cast<ULONG>(buffer.size()), file_rename_information) >= 0;
+    }
+
+    static void discard_new_file(const FileHandle&, const FileHandle& file, const fs::path&) {
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition, sizeof(disposition));
+    }
 #else
     class FileHandle {
         int fd_;
@@ -131,6 +203,36 @@ namespace media_view {
             count = pread(file.get(), buffer, length, static_cast<off_t>(offset));
         } while (count < 0 && errno == EINTR);
         return count > 0 ? static_cast<size_t>(count) : 0;
+    }
+
+    static FileHandle open_or_create_directory(const FileHandle& parent, const fs::path& part) {
+        if (mkdirat(parent.get(), part.c_str(), 0777) != 0 && errno != EEXIST)
+            return FileHandle();
+        return open_child(parent, part, true);
+    }
+
+    static FileHandle create_new_file(const FileHandle& parent, const fs::path& part) {
+        return FileHandle(openat(parent.get(), part.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
+    }
+
+    static bool write_all(const FileHandle& file, std::string_view bytes) {
+        while (!bytes.empty()) {
+            const auto count = write(file.get(), bytes.data(), bytes.size());
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0)
+                return false;
+            bytes.remove_prefix(static_cast<size_t>(count));
+        }
+        return true;
+    }
+
+    static bool replace_child(const FileHandle& parent, const FileHandle&, const fs::path& from, const fs::path& to) {
+        return renameat(parent.get(), from.c_str(), parent.get(), to.c_str()) == 0;
+    }
+
+    static void discard_new_file(const FileHandle& parent, const FileHandle&, const fs::path& name) {
+        unlinkat(parent.get(), name.c_str(), 0);
     }
 #endif
 
@@ -471,9 +573,18 @@ namespace media_view {
         return std::string(text, 12);
     }
 
-    static bool is_plain_directory(const fs::path& path) {
-        std::error_code ec;
-        return fs::is_directory(fs::symlink_status(path, ec));
+    static bool same_content(const FileHandle& parent, const fs::path& part, std::string_view bytes) {
+        const auto file = open_child(parent, part, false);
+        if (!file || file_size(file) != bytes.size())
+            return false;
+        std::array<char, 64 * 1024> buffer;
+        for (size_t offset = 0; offset < bytes.size();) {
+            const auto count = read_at(file, offset, buffer.data(), std::min(buffer.size(), bytes.size() - offset));
+            if (count == 0 || std::memcmp(buffer.data(), bytes.data() + offset, count) != 0)
+                return false;
+            offset += count;
+        }
+        return true;
     }
 
     static void upload_media(const httplib::Request& req, httplib::Response& res, const httplib::ContentReader& reader) {
@@ -503,35 +614,34 @@ namespace media_view {
         if (bytes.empty() || !media_type(extension, std::string_view(bytes).substr(0, 256), bytes.size()))
             return write_metadata_response(res, 415, {{"error", "The file content does not match its extension"}});
 
-        const fs::path input_root = "input";
-        const fs::path directory  = input_root / "web-uploads";
-        std::error_code ec;
-        fs::create_directories(directory, ec);
-        // Media view refuses links, so a linked upload directory would hold files the editor cannot show.
-        if (!is_plain_directory(input_root) || !is_plain_directory(directory))
+        // Every step goes through checked directory handles: media view refuses links, and a link planted in the
+        // upload directory must not redirect a write outside it.
+        const auto cwd       = open_directory(".");
+        const auto input     = cwd ? open_or_create_directory(cwd, "input") : FileHandle();
+        const auto directory = input ? open_or_create_directory(input, "web-uploads") : FileHandle();
+        if (!directory)
             return write_metadata_response(res, 500, {{"error", "input/web-uploads is not a usable directory"}});
 
         const auto file_name = upload_stem(name) + "-" + content_hash(bytes) + extension;
-        const auto target    = directory / fs::u8path(file_name);
-        const auto status    = fs::symlink_status(target, ec);
-        const bool reusable  = fs::is_regular_file(status) && fs::file_size(target, ec) == bytes.size() && !ec;
+        const auto target    = fs::u8path(file_name);
+        bool reusable        = same_content(directory, target, bytes);
         if (!reusable) {
             static std::atomic<unsigned> counter{0};
-            const auto temporary = directory / fs::u8path("." + file_name + "." + std::to_string(++counter) + ".tmp");
-            {
-                std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-                out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-                if (!out.flush()) {
-                    out.close();
-                    fs::remove(temporary, ec);
-                    return write_metadata_response(res, 500, {{"error", "Could not save the uploaded file"}});
-                }
+            static const auto process_token = std::to_string(std::random_device{}());
+            FileHandle file;
+            fs::path temporary;
+            for (int attempt = 0; !file && attempt < 8; ++attempt) {
+                temporary = fs::u8path("." + file_name + "." + process_token + "-" + std::to_string(++counter) + ".tmp");
+                file      = create_new_file(directory, temporary);
             }
-            fs::rename(temporary, target, ec);
-            if (ec) {
-                fs::remove(temporary, ec);
+            if (!file)
+                return write_metadata_response(res, 500, {{"error", "Could not save the uploaded file"}});
+            if (!write_all(file, bytes) || !replace_child(directory, file, temporary, target)) {
+                discard_new_file(directory, file, temporary);
+                file = FileHandle();
                 // A concurrent upload of the same content may hold the target open; its copy is identical.
-                if (!fs::is_regular_file(fs::symlink_status(target, ec)))
+                reusable = same_content(directory, target, bytes);
+                if (!reusable)
                     return write_metadata_response(res, 500, {{"error", "Could not save the uploaded file"}});
             }
         }
