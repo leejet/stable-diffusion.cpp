@@ -1848,6 +1848,22 @@ entry in `files` has `root` (`input` or `assets`), a slash-separated `path`, and
 `kind` (`image`, `video`, or `audio`). The endpoint returns `403` when media
 view is disabled.
 
+### Upload media to the input directory
+
+`POST /sdcpp/v1/media/upload?name=photo.png` stores a raw image, video, or
+audio file sent with `Content-Type: application/octet-stream` in
+`input/web-uploads/` in the server's working directory. `name` must end in a
+supported media extension, and the content must match it. Uploads are limited
+to 256 MiB.
+
+The stored name is the sanitized original name followed by a hash of the
+content, so uploading the same file again reuses it. The response is `201` for
+a new file and `200` for an existing one, with `root` (`input`), `path` (for
+example `web-uploads/photo-3f2a9c01b7d4.png`), and `kind` (`image`, `video`,
+or `audio`). `root/path` can be used directly as a DGL media path. The
+endpoint returns `403` when media view is disabled, `413` for files over the
+limit, and `415` when the content does not match the extension.
+
 ### Read a DGL source from media
 
 `POST /sdcpp/v1/media/metadata` accepts a raw image or video with

@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -427,6 +430,114 @@ namespace media_view {
         }
         write_dgl_source(res, bytes);
     }
+
+    static std::string upload_stem(std::string name) {
+        const auto slash = name.find_last_of("/\\");
+        if (slash != std::string::npos)
+            name.erase(0, slash + 1);
+        const auto dot = name.find_last_of('.');
+        if (dot != std::string::npos)
+            name.erase(dot);
+        if (!valid_utf8(name))
+            name.clear();
+        for (auto& ch : name) {
+            const auto c = static_cast<unsigned char>(ch);
+            if (c < 32 || c == 127 || std::string_view(":*?\"<>|").find(ch) != std::string_view::npos)
+                ch = '_';
+        }
+        // Keep room for the hash suffix and trim on a UTF-8 boundary.
+        constexpr size_t max_stem_bytes = 80;
+        if (name.size() > max_stem_bytes) {
+            size_t end = max_stem_bytes;
+            while (end > 0 && (static_cast<unsigned char>(name[end]) & 0xc0) == 0x80)
+                --end;
+            name.resize(end);
+        }
+        while (!name.empty() && (name.back() == '.' || name.back() == ' '))
+            name.pop_back();
+        while (!name.empty() && name.front() == ' ')
+            name.erase(0, 1);
+        return name.empty() ? "upload" : name;
+    }
+
+    static std::string content_hash(std::string_view bytes) {
+        uint64_t hash = 0xcbf29ce484222325ull;
+        for (const auto c : bytes) {
+            hash ^= static_cast<unsigned char>(c);
+            hash *= 0x100000001b3ull;
+        }
+        char text[17];
+        std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
+        return std::string(text, 12);
+    }
+
+    static bool is_plain_directory(const fs::path& path) {
+        std::error_code ec;
+        return fs::is_directory(fs::symlink_status(path, ec));
+    }
+
+    static void upload_media(const httplib::Request& req, httplib::Response& res, const httplib::ContentReader& reader) {
+        if (req.get_header_value("Content-Type") != "application/octet-stream")
+            return reject_upload(res, 415, "Expected binary media");
+        if (req.get_header_value_u64("Content-Length") > max_media_bytes)
+            return reject_upload(res, 413, "File is too large to upload");
+        const auto name       = req.get_param_value("name");
+        const auto dot        = name.find_last_of('.');
+        std::string extension = dot == std::string::npos ? "" : name.substr(dot);
+        for (auto& ch : extension) {
+            if (ch >= 'A' && ch <= 'Z')
+                ch += 'a' - 'A';
+        }
+        const auto* kind = media_kind(extension);
+        if (req.get_param_value_count("name") != 1 || !kind)
+            return reject_upload(res, 400, "Expected a PNG, JPEG, GIF, WebP, MP4, WebM, AVI, WAV, MP3, FLAC, or Ogg file name");
+        std::string bytes;
+        bool too_large = false;
+        if (!reader([&](const char* data, size_t size) {
+                too_large = size > max_media_bytes - bytes.size();
+                if (!too_large)
+                    bytes.append(data, size);
+                return !too_large;
+            }))
+            return reject_upload(res, too_large ? 413 : 400, too_large ? "File is too large to upload" : "Could not read the file");
+        if (bytes.empty() || !media_type(extension, std::string_view(bytes).substr(0, 256), bytes.size()))
+            return write_metadata_response(res, 415, {{"error", "The file content does not match its extension"}});
+
+        const fs::path input_root = "input";
+        const fs::path directory  = input_root / "web-uploads";
+        std::error_code ec;
+        fs::create_directories(directory, ec);
+        // Media view refuses links, so a linked upload directory would hold files the editor cannot show.
+        if (!is_plain_directory(input_root) || !is_plain_directory(directory))
+            return write_metadata_response(res, 500, {{"error", "input/web-uploads is not a usable directory"}});
+
+        const auto file_name = upload_stem(name) + "-" + content_hash(bytes) + extension;
+        const auto target    = directory / fs::u8path(file_name);
+        const auto status    = fs::symlink_status(target, ec);
+        const bool reusable  = fs::is_regular_file(status) && fs::file_size(target, ec) == bytes.size() && !ec;
+        if (!reusable) {
+            static std::atomic<unsigned> counter{0};
+            const auto temporary = directory / fs::u8path("." + file_name + "." + std::to_string(++counter) + ".tmp");
+            {
+                std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+                out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                if (!out.flush()) {
+                    out.close();
+                    fs::remove(temporary, ec);
+                    return write_metadata_response(res, 500, {{"error", "Could not save the uploaded file"}});
+                }
+            }
+            fs::rename(temporary, target, ec);
+            if (ec) {
+                fs::remove(temporary, ec);
+                // A concurrent upload of the same content may hold the target open; its copy is identical.
+                if (!fs::is_regular_file(fs::symlink_status(target, ec)))
+                    return write_metadata_response(res, 500, {{"error", "Could not save the uploaded file"}});
+            }
+        }
+        write_metadata_response(res, reusable ? 200 : 201,
+                                {{"root", "input"}, {"path", "web-uploads/" + file_name}, {"kind", kind}});
+    }
 }
 
 void register_media_view_endpoint(httplib::Server& svr, bool enabled, const std::filesystem::path& output_root) {
@@ -458,6 +569,13 @@ void register_media_view_endpoint(httplib::Server& svr, bool enabled, const std:
         res.set_content(json({{"files", items}}).dump(), "application/json");
     });
     svr.Post("/sdcpp/v1/media/metadata", media_view::inspect_uploaded_metadata);
+    svr.Post("/sdcpp/v1/media/upload", [enabled](const httplib::Request& req, httplib::Response& res, const httplib::ContentReader& reader) {
+        if (!enabled) {
+            SDHttpServer::close_after_response();
+            return media_view::write_metadata_response(res, 403, {{"error", "Media view is disabled"}});
+        }
+        media_view::upload_media(req, res, reader);
+    });
     svr.Get("/sdcpp/v1/media/metadata", [enabled, output_root](const httplib::Request& req, httplib::Response& res) {
         if (!enabled)
             return media_view::write_metadata_response(res, 403, {{"error", "Media view is disabled"}});
