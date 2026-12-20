@@ -529,7 +529,8 @@ the same actions.
 `--eager-load` reads weights when a model loads instead of on first use. Each
 weight takes the highest location on its chain with free capacity, leaving a
 2 GiB compute reserve on GPUs, without releasing resident weights. Weights that
-do not fit load on first use.
+do not fit load on first use. With a [command-line model](../../examples/server/README.md#models-loaded-at-startup),
+`sd-server --eager-load` also loads the configured components before listening.
 
 Weights with a merged LoRA follow the same chain. Releasing a
 merged weight to disk discards the merge, and the next use merges again. When
