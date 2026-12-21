@@ -444,7 +444,8 @@ namespace sd {
             }
             requests.push_back({size.backend, session_.owner_id(), pending,
                                 retained, limit});
-            requests.back().recoverable = task_.capacity_failure_recoverable;
+            requests.back().recoverable              = task_.capacity_failure_recoverable;
+            requests.back().can_retry_with_less_work = task_.capacity_failure_recoverable;
         }
         return requests;
     }
