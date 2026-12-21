@@ -5,6 +5,7 @@
 #include <string>
 #include "convrot_kernel.h"
 #include "core/ggml_extensions.h"
+#include "core/indexed_modulation.h"
 #include "runtime.h"
 
 namespace SD_CUDA_NAMESPACE {
@@ -41,6 +42,7 @@ namespace SD_CUDA_NAMESPACE {
             const ggml_tensor* input      = nullptr;
             const ggml_tensor* up         = nullptr;
             const ggml_tensor* modulation = nullptr;
+            const ggml_tensor* indices    = nullptr;
             const ggml_tensor* weight     = nullptr;
             const ggml_tensor* shift      = nullptr;
             int64_t k, rows, stride, up_stride, gate_offset = 0, up_offset = 0;
@@ -100,7 +102,8 @@ namespace SD_CUDA_NAMESPACE {
                 op.shift      = first->src[2];
                 if (!vector(op.modulation, op.k) || (op.shift && !vector(op.shift, op.k)))
                     return false;
-            } else if (first->op == GGML_OP_RMS_NORM && value == nodes[count - 2] && sd_ggml_modulate_describe(value)) {
+            } else if (first->op == GGML_OP_RMS_NORM && value == nodes[count - 2] &&
+                       (sd_ggml_modulate_describe(value) || ggml_ext_op_get(value) == sd_ggml_indexed_modulation_op(false))) {
                 if (count == 3 && value->src[0] == first && vector_rms_input(op.input, op.k)) {
                     op.kind = RMS_MOD_VEC;
                 } else if (count == 4 && nodes[1]->op == GGML_OP_MUL && nodes[1]->src[0] == first &&
@@ -113,7 +116,9 @@ namespace SD_CUDA_NAMESPACE {
                 op.modulation = value->src[1];
                 op.shift      = value->src[2];
                 op.eps        = param_f32(first, 0);
-                if (!vector(op.modulation, op.k) || (op.shift && !vector(op.shift, op.k)))
+                if (ggml_ext_op_get(value) == sd_ggml_indexed_modulation_op(false)) {
+                    op.indices = value->src[3];
+                } else if (!vector(op.modulation, op.k) || (op.shift && !vector(op.shift, op.k)))
                     return false;
             } else if (count == 2 && first->op == GGML_OP_GLU && value == first) {
                 const auto glu = ggml_get_glu_op(first);
@@ -148,7 +153,7 @@ namespace SD_CUDA_NAMESPACE {
             for (int i = 0; i < count - 1; ++i) {
                 if (!f32(nodes[i]) || !ggml_are_same_shape(nodes[i], value))
                     return false;
-                for (const auto* input : {op.input, op.up, op.modulation, op.weight, op.shift})
+                for (const auto* input : {op.input, op.up, op.modulation, op.weight, op.shift, op.indices})
                     if (input == nodes[i])
                         return false;
             }
@@ -172,7 +177,7 @@ namespace SD_CUDA_NAMESPACE {
                                                                                                                            : 2;
             if (available < count)
                 return 0;
-            ggml_tensor* nodes[6];
+            ggml_tensor* nodes[4];
             for (int j = 0; j < count; ++j)
                 nodes[j] = ggml_graph_node(g, first + j);
             Operation op;
@@ -186,10 +191,10 @@ namespace SD_CUDA_NAMESPACE {
                 int group;
                 if (!sd_ggml_convrot_describe(quant, &group) || !fused_group(group))
                     continue;
-                ggml_tensor* chain[6] = {};
+                ggml_tensor* chain[4] = {};
                 int count             = 0;
                 auto* value           = quant->src[0];
-                if (sd_ggml_modulate_describe(value)) {
+                if (sd_ggml_modulate_describe(value) || ggml_ext_op_get(value) == sd_ggml_indexed_modulation_op(false)) {
                     auto* weight = value->src[0];
                     if (weight->op == GGML_OP_MUL && weight->src[0]->op == GGML_OP_RMS_NORM) {
                         chain[0] = weight->src[0];
@@ -288,7 +293,8 @@ namespace SD_CUDA_NAMESPACE {
             auto data            = [](const ggml_tensor* t) { return t ? static_cast<const float*>(t->data) : nullptr; };
             quantize<Swiglu, false, Normalize, Scaled, warp, float, Sigmoid, RMS, Modulate, Situ, Gelu, RMSVec, Rotate><<<unsigned(op.rows), threads, size_t(op.k) * sizeof(float), stream>>>(
                 data(op.input) + op.gate_offset, output, reinterpret_cast<float*>(output + op.k * padded), op.k, op.rows, op.k,
-                op.up ? data(op.up) + op.up_offset : nullptr, op.stride, op.up_stride, nullptr, nullptr, data(op.modulation), op.eps, op.scale, op.bias, data(op.weight), data(op.shift));
+                op.up ? data(op.up) + op.up_offset : nullptr, op.stride, op.up_stride, nullptr, nullptr, data(op.modulation), op.eps, op.scale, op.bias, data(op.weight), data(op.shift),
+                op.indices ? static_cast<const int32_t*>(op.indices->data) : nullptr, op.indices ? op.modulation->nb[1] / sizeof(float) : 0);
             return cuda_last_error();
         }
         template <bool Swiglu = false, bool Normalize = false, bool Scaled = false, bool Sigmoid = false, bool RMS = false, bool Modulate = false, bool Situ = false, bool Gelu = false, bool RMSVec = false>
@@ -308,7 +314,7 @@ namespace SD_CUDA_NAMESPACE {
                 return GGML_STATUS_FAILED;
             auto stream = static_cast<CUDAStream>(context.stream);
             bool alias  = false;
-            for (const auto* input : {op.input, op.up, op.modulation, op.weight, op.shift})
+            for (const auto* input : {op.input, op.up, op.modulation, op.weight, op.shift, op.indices})
                 alias |= overlaps(dst, input);
             auto* output         = static_cast<int8_t*>(alias ? ggml_backend_buffer_get_base(execution->workspace) : dst->data);
             const int64_t padded = (op.rows + 3) / 4 * 4;
