@@ -116,7 +116,8 @@ namespace sd::weights {
                                              ggml_backend_name(request.compute_backend),
                                              available.required_device_bytes / (1024.0 * 1024.0),
                                              available.required_budget_bytes / (1024.0 * 1024.0), device_bytes.c_str(), budget_bytes.c_str());
-        if (budget_allows) {
+        // Retry before execution, when an in-place LoRA merge has not yet written any weights.
+        if (budget_allows && !request.recoverable) {
             LOG_WARN("%s. Continuing with the backend allocation", message.c_str());
             return AllocStatus::Success;
         }
