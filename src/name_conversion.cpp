@@ -1882,6 +1882,15 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
         prefix_map["clip_g."] = "text_encoders.clip_g.transformer.";
     }
 
+    if (sd_version_is_unet(version)) {
+        if (starts_with(name, "te.1."))
+            name = "cond_stage_model.1.transformer." + name.substr(sizeof("te.1.") - 1);
+        else if (starts_with(name, "te.2."))
+            name = "cond_stage_model.1.transformer." + name.substr(sizeof("te.2.") - 1);
+        else if (starts_with(name, "text_encoder.2."))
+            name = "cond_stage_model.1.transformer." + name.substr(sizeof("text_encoder.2.") - 1);
+    }
+
     replace_with_prefix_map(name, prefix_map);
     name = convert_connector_name(std::move(name), version);
 
