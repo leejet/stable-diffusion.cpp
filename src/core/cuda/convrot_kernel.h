@@ -97,7 +97,9 @@ namespace SD_CUDA_NAMESPACE {
             float input_scale              = 1.0f,
             float input_bias               = 0.0f,
             const float* rms_weight        = nullptr,
-            const float* rms_shift         = nullptr) {
+            const float* rms_shift         = nullptr,
+            const int32_t* modulation_ids  = nullptr,
+            int64_t modulation_stride      = 0) {
             constexpr int group_size       = 256;
             constexpr float rotation_scale = rotate ? (1.0f / 16.0f) : 1.0f;
             static_assert(rotate || swiglu || warp_rotation);
@@ -115,6 +117,11 @@ namespace SD_CUDA_NAMESPACE {
 
             [[maybe_unused]] float rms_scale = 1.0f;
             if constexpr (rms_modulation) {
+                if (modulation_ids) {
+                    const int64_t offset = modulation_ids[row] * modulation_stride;
+                    modulation += offset;
+                    rms_shift += offset;
+                }
                 __shared__ float sums[32];
                 // Match the unfused RMSNorm reduction across a smaller physical block.
                 const int reduction_threads = rms_vec ? k / 4 : 1024;

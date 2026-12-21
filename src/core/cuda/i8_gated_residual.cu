@@ -10,6 +10,7 @@
 #include <mutex>
 #include <unordered_map>
 #include "core/ggml_extensions.h"
+#include "core/indexed_modulation.h"
 
 namespace sd_i8_gated {
     struct BandedStreamK : cutlass::gemm::threadblock::ThreadblockSwizzleStreamK {
@@ -98,7 +99,59 @@ namespace sd_i8_gated {
         }
     };
 
-    template <class Config, bool scaled, bool stream_k>
+    // A tile can straddle a modality boundary. Use the actual output coordinate
+    // for each fragment, including Stream-K's final reduction epilogue.
+    template <class Map>
+    struct IndexedGate {
+        struct Arguments {
+            const float* table;
+            const int32_t* ids;
+            int64_t stride;
+        };
+        using Params = Arguments;
+        struct SharedStorage {};
+        Params params;
+
+        template <class Shape>
+        static constexpr Params to_underlying_arguments(const Shape&, const Arguments& args, void*) { return args; }
+        template <class Shape>
+        static size_t get_workspace_size(const Shape&, const Arguments&) { return 0; }
+
+        IndexedGate() = default;
+        CUTLASS_HOST_DEVICE IndexedGate(const Params& p, const SharedStorage&) : params(p) {}
+
+        template <class Coords>
+        struct Callbacks : cutlass::epilogue::threadblock::EmptyCallbacks {
+            Params params;
+            Coords coords;
+            int rows, cols;
+
+            CUTLASS_DEVICE Callbacks(const Params& p, Coords c, int m, int n) : params(p), coords(c), rows(m), cols(n) {}
+
+            template <class Acc, int Size>
+            CUTLASS_DEVICE auto visit(int step, int row, int col, int, const cutlass::Array<Acc, Size>&) {
+                static_assert(Size == 4);
+                const auto coord = coords(0, col, row, step);
+                const int m      = cute::get<0>(coord);
+                const int n      = cute::get<1>(coord);
+                cutlass::Array<float, Size> gate;
+                gate.clear();
+                if (m < rows && n < cols) {
+                    const float* ptr = params.table + params.ids[m] * params.stride + n;
+                    cutlass::arch::global_load<decltype(gate), 16>(gate, ptr, true);
+                }
+                return gate;
+            }
+        };
+
+        template <class Shape>
+        CUTLASS_DEVICE auto get_callbacks(cutlass::gemm::GemmCoord tile, int thread, Shape shape) {
+            auto coords = cute::group_modes<3, 6>(Map::partition(cute::make_identity_tensor(shape), thread, tile));
+            return Callbacks<decltype(coords)>(params, coords, cute::get<0>(shape), cute::get<1>(shape));
+        }
+    };
+
+    template <class Config, bool scaled, bool stream_k, bool indexed>
     struct KernelTypes {
         using Tile         = typename Config::Tile;
         using Warp         = typename Config::Warp;
@@ -116,7 +169,8 @@ namespace sd_i8_gated {
         using Scalar       = cutlass::epilogue::threadblock::VisitorScalarBroadcast<float>;
         using ScaleOut     = cutlass::epilogue::threadblock::Sm80EVT<GateMul, WithBias, Scalar>;
         using Scaled       = std::conditional_t<scaled, ScaleOut, WithBias>;
-        using Gated        = cutlass::epilogue::threadblock::Sm80EVT<GateMul, Scaled, Row>;
+        using Gate         = std::conditional_t<indexed, IndexedGate<Map>, Row>;
+        using Gated        = cutlass::epilogue::threadblock::Sm80EVT<GateMul, Scaled, Gate>;
         using WithResidual = cutlass::epilogue::threadblock::Sm80EVT<Add, Gated, Residual>;
         using Output       = WithResidual;
         using Store        = cutlass::epilogue::threadblock::VisitorAuxStore<Map, float, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, cute::_1, int64_t>>;
@@ -189,6 +243,7 @@ namespace sd_i8_gated {
     struct Operation {
         SDI8Operation mat;
         const ggml_tensor* gate;
+        const ggml_tensor* indices;
         const ggml_tensor* residual;
         const ggml_tensor* prefix;
         float scale;
@@ -197,16 +252,23 @@ namespace sd_i8_gated {
     static Operation describe(ggml_tensor* const* nodes, int count) {
         Operation op = {};
         sd_ggml_i8_describe(nodes[0], &op.mat);
-        const bool concat = nodes[count - 1]->op == GGML_OP_CONCAT;
-        const auto* add   = nodes[count - (concat ? 2 : 1)];
-        const auto* mul   = nodes[count - (concat ? 3 : 2)];
-        op.gate           = mul->src[1];
-        op.residual       = add->src[0] == mul ? add->src[1] : add->src[0];
-        op.prefix         = concat ? nodes[count - 1]->src[0] : nullptr;
-        op.scale          = nodes[1]->op == GGML_OP_SCALE ? param_f32(nodes[1], 0) : 1.f;
-        op.rows           = ggml_nrows(nodes[0]);
-        op.n              = nodes[0]->ne[0];
-        op.k              = op.mat.weight->ne[0];
+        if (count == 2) {
+            op.gate     = nodes[1]->src[1];
+            op.residual = nodes[1]->src[2];
+            op.indices  = nodes[1]->src[3];
+            op.scale    = 1.f;
+        } else {
+            const bool concat = nodes[count - 1]->op == GGML_OP_CONCAT;
+            const auto* add   = nodes[count - (concat ? 2 : 1)];
+            const auto* mul   = nodes[count - (concat ? 3 : 2)];
+            op.gate           = mul->src[1];
+            op.residual       = add->src[0] == mul ? add->src[1] : add->src[0];
+            op.prefix         = concat ? nodes[count - 1]->src[0] : nullptr;
+            op.scale          = nodes[1]->op == GGML_OP_SCALE ? param_f32(nodes[1], 0) : 1.f;
+        }
+        op.rows = ggml_nrows(nodes[0]);
+        op.n    = nodes[0]->ne[0];
+        op.k    = op.mat.weight->ne[0];
         return op;
     }
     template <class Types>
@@ -226,7 +288,12 @@ namespace sd_i8_gated {
             scaled = with_bias;
         else
             scaled = {with_bias, {{op.scale}}, {}};
-        typename Types::Epilogue::Arguments epilogue = {{{scaled, {gate, 0.f, {}}, {}}, {residual, 0.f, {op.n, cute::_1{}, op.rows * op.n}}, {}}, {output, {op.n, cute::_1{}, op.rows * op.n}}};
+        typename Types::Gate::Arguments gate_args;
+        if constexpr (std::is_same<typename Types::Gate, typename Types::Row>::value)
+            gate_args = {gate, 0.f, {}};
+        else
+            gate_args = {gate, metadata ? nullptr : static_cast<const int32_t*>(op.indices->data), int64_t(op.gate->nb[1] / sizeof(float))};
+        typename Types::Epilogue::Arguments epilogue = {{{scaled, gate_args, {}}, {residual, 0.f, {op.n, cute::_1{}, op.rows * op.n}}, {}}, {output, {op.n, cute::_1{}, op.rows * op.n}}};
         return {cutlass::gemm::GemmUniversalMode::kGemm, {int(op.rows), int(op.n), int(op.k)}, 1, epilogue, x, w, nullptr, nullptr, op.rows * op.k, op.n * op.k, 0, 0, op.k, op.k, 0, 0};
     }
     struct Plan {
@@ -261,9 +328,9 @@ namespace sd_i8_gated {
         cutlass::Kernel2<Kernel><<<params.get_grid_dims(), Kernel::kThreadCount, sizeof(typename Kernel::SharedStorage), stream>>>(params);
         return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
-    template <class Config, bool Scaled, bool StreamK>
+    template <class Config, bool Scaled, bool StreamK, bool Indexed = false>
     static bool configure(const Operation& op, Plan& plan) {
-        using Types  = KernelTypes<Config, Scaled, StreamK>;
+        using Types  = KernelTypes<Config, Scaled, StreamK, Indexed>;
         using Kernel = typename Types::Kernel;
         if (sizeof(typename Kernel::SharedStorage) > plan.device.shared)
             return false;
@@ -291,6 +358,16 @@ namespace sd_i8_gated {
         return op.rows >= 8192 ? configure<Config, false, true>(op, plan) : configure<Config, false, false>(op, plan);
     }
     static bool configure(const Operation& op, Plan& plan) {
+        if (op.indices) {
+            if (op.scale != 1.f)
+                return false;
+            if (op.rows < 8192)
+                return configure<TileConfig<128, 128, 64>, false, false, true>(op, plan);
+            if (select_tile(op.rows, op.n, plan.device.sms) == TILE_128_256 &&
+                configure<TileConfig<128, 256, 64>, false, true, true>(op, plan))
+                return true;
+            return configure<TileConfig<128, 128, 64>, false, true, true>(op, plan);
+        }
         if (op.scale == 1.f &&
             op.rows >= 8192 && op.n >= 2048 && op.n <= 4096 && op.k >= 4096) {
             if (op.k >= 2 * op.n) {
@@ -367,7 +444,7 @@ namespace sd_i8_gated {
         return 0;
 #else
         const int available = ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph)) - first;
-        if (fusion_disabled() || available < 3)
+        if (fusion_disabled() || available < 2)
             return 0;
         ggml_tensor* nodes[5] = {};
         for (int i = 0; i < std::min(available, 5); ++i)
@@ -383,6 +460,15 @@ namespace sd_i8_gated {
         for (const auto* t : {mat.weight, mat.input, mat.weight_scale, mat.packed ? mat.weight_scale : mat.input_scale})
             if (!aligned(t))
                 return 0;
+        if (ggml_ext_op_get(nodes[1]) == sd_ggml_indexed_modulation_op(true) && nodes[1]->src[0] == nodes[0]) {
+            const auto op = describe(nodes, 2);
+            if (!aligned(op.gate) || op.gate->nb[1] % 16 || !aligned(op.residual) ||
+                op.gate == nodes[0] || op.residual == nodes[0])
+                return 0;
+            Plan plan;
+            plan.device = device_info(device);
+            return plan.device.major >= 8 && plan.device.sms > 0 && configure(op, plan) ? 2 : 0;
+        }
         const bool scaled = nodes[1]->op == GGML_OP_SCALE;
         int count         = scaled ? 4 : 3;
         if (available < count || (scaled && (nodes[1]->src[0] != nodes[0] || param_f32(nodes[1], 1) != 0.f)))
@@ -436,7 +522,7 @@ namespace sd_i8_gated {
     static bool needs_scratch(const ggml_tensor* dst, const Operation& op) {
         if (address(dst) % 16 != 0)
             return true;
-        for (const auto* input : {op.mat.weight, op.mat.input, op.mat.input_scale, op.mat.weight_scale, op.mat.bias, op.gate, op.residual, op.prefix}) {
+        for (const auto* input : {op.mat.weight, op.mat.input, op.mat.input_scale, op.mat.weight_scale, op.mat.bias, op.gate, op.indices, op.residual, op.prefix}) {
             if (input == op.residual && !op.prefix && address(input) == address(dst))
                 continue;
             if (overlaps(dst, input))

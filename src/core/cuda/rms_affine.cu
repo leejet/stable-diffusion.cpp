@@ -3,6 +3,7 @@
 #include <cstring>
 #include "bf16.h"
 #include "core/ggml_extensions.h"
+#include "core/indexed_modulation.h"
 #include "rms_affine.h"
 
 namespace SD_CUDA_NAMESPACE {
@@ -26,16 +27,19 @@ namespace SD_CUDA_NAMESPACE {
             const auto* norm     = ggml_graph_node(g, first);
             const auto* affine   = ggml_graph_node(g, first + 1);
             const auto* modulate = ggml_graph_node(g, first + 2);
+            const bool indexed   = ggml_ext_op_get(modulate) == sd_ggml_indexed_modulation_op(false);
             if (norm->op != GGML_OP_RMS_NORM || affine->op != GGML_OP_MUL || affine->src[0] != norm ||
-                !sd_ggml_modulate_describe(modulate) || modulate->src[0] != affine)
+                (!indexed && !sd_ggml_modulate_describe(modulate)) || modulate->src[0] != affine)
                 return 0;
             const auto* x = norm->src[0];
             if (!f32(x) || !f32(norm) || !f32(affine) || x->ne[0] < 32 || x->ne[0] > 8192 ||
                 ggml_nrows(x) > INT_MAX || !ggml_are_same_shape(x, norm) || !ggml_are_same_shape(x, affine))
                 return 0;
             for (const auto* parameter : {affine->src[1], modulate->src[1], modulate->src[2]}) {
-                if (parameter && (!f32(parameter) || parameter == norm || parameter == affine ||
-                                  parameter->ne[0] != x->ne[0] || ggml_nelements(parameter) != x->ne[0]))
+                if (parameter == norm || parameter == affine)
+                    return 0;
+                if (parameter && (!indexed || parameter == affine->src[1]) &&
+                    (!f32(parameter) || parameter->ne[0] != x->ne[0] || ggml_nelements(parameter) != x->ne[0]))
                     return 0;
             }
             return affine->src[1] ? 3 : 0;
@@ -69,7 +73,7 @@ namespace SD_CUDA_NAMESPACE {
                 return;
             for (int i = 2; i < ggml_graph_n_nodes(graph); ++i) {
                 const auto* mul = ggml_graph_node(graph, i);
-                if (!sd_ggml_modulate_describe(mul)) {
+                if (!sd_ggml_modulate_describe(mul) && ggml_ext_op_get(mul) != sd_ggml_indexed_modulation_op(false)) {
                     if (i + 1 >= ggml_graph_n_nodes(graph))
                         continue;
                     const auto* add = ggml_graph_node(graph, i + 1);
@@ -106,6 +110,7 @@ namespace SD_CUDA_NAMESPACE {
             const ggml_tensor* gate;
             const ggml_tensor* residual = nullptr;
             const ggml_tensor* shift    = nullptr;
+            const ggml_tensor* indices  = nullptr;
             ggml_tensor* output;
             float eps;
         };
@@ -118,8 +123,9 @@ namespace SD_CUDA_NAMESPACE {
             op.output = nodes[count - 1];
             std::memcpy(&op.eps, nodes[0]->op_params, sizeof(op.eps));
             if (count == 3) {
-                op.kind  = Kind::Modulate;
-                op.shift = op.output->src[2];
+                op.kind    = Kind::Modulate;
+                op.shift   = op.output->src[2];
+                op.indices = op.output->src[3];
             } else {
                 op.residual = op.output->src[0] == nodes[2] ? op.output->src[1] : op.output->src[0];
                 if (op.residual == nodes[1]) {
@@ -131,9 +137,16 @@ namespace SD_CUDA_NAMESPACE {
         }
 
         template <int Block, int Groups, Kind Op, typename T>
-        static __global__ void kernel(const float* x, const float* weight, const float* gate, const float* residual, const float* shift, T* dst, int width, float eps) {
+        static __global__ void kernel(const float* x, const float* weight, const float* gate, const float* residual, const float* shift, T* dst, int width, float eps, const int32_t* ids, int64_t stride) {
             const int col0     = threadIdx.x;
             const int64_t base = int64_t(blockIdx.x) * width;
+            if constexpr (Op == Kind::Modulate) {
+                if (ids) {
+                    const int64_t offset = ids[blockIdx.x] * stride;
+                    gate += offset;
+                    shift += offset;
+                }
+            }
             float values[Groups][8];
             __shared__ float sums[32];
             const int lane = col0 % 32;
@@ -189,7 +202,7 @@ namespace SD_CUDA_NAMESPACE {
             const auto* dst = op.output;
             return (overlaps(dst, op.input) && address(dst) != address(op.input)) ||
                    (overlaps(dst, op.residual) && address(dst) != address(op.residual)) ||
-                   overlaps(dst, op.weight) || overlaps(dst, op.gate) || overlaps(dst, op.shift);
+                   overlaps(dst, op.weight) || overlaps(dst, op.gate) || overlaps(dst, op.shift) || overlaps(dst, op.indices);
         }
 
         static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* workspace, void*) {
@@ -218,7 +231,8 @@ namespace SD_CUDA_NAMESPACE {
             compute<<<unsigned(ggml_nrows(op.input)), threads, 0, stream>>>(
                 static_cast<const float*>(op.input->data), static_cast<const float*>(op.weight->data),
                 static_cast<const float*>(op.gate->data), op.residual ? static_cast<const float*>(op.residual->data) : nullptr,
-                op.shift ? static_cast<const float*>(op.shift->data) : nullptr, output, int(op.input->ne[0]), op.eps);
+                op.shift ? static_cast<const float*>(op.shift->data) : nullptr, output, int(op.input->ne[0]), op.eps,
+                op.indices ? static_cast<const int32_t*>(op.indices->data) : nullptr, op.gate->nb[1] / sizeof(float));
             return cuda_last_error();
         }
 
