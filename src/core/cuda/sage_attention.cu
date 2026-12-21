@@ -176,18 +176,27 @@ namespace sd_cuda {
         auto* g = const_cast<ggml_cgraph*>(graph);
         if (first + 4 >= ggml_graph_n_nodes(g))
             return 0;
+        // Fusion only materializes quantized Q (and optionally K). Inputs still
+        // read in their original format cannot come from the eliminated chains.
+        auto* nodes     = ggml_graph_nodes(g) + first;
+        auto eliminated = [nodes](const ggml_tensor* input, int count) {
+            return std::find(nodes, nodes + count, input) != nodes + count;
+        };
         if (first + 8 < ggml_graph_n_nodes(g)) {
-            const auto* both = ggml_graph_node(g, first + 8);
+            const auto* both = nodes[8];
             if (both->op == GGML_OP_CUSTOM && sage_query_supported(device, both, user_data)) {
-                const int query = ggml_graph_node(g, first + 3) == both->src[0] ? first : first + 4;
+                const int query = nodes[3] == both->src[0] ? first : first + 4;
                 const int key   = query == first ? first + 4 : first;
                 if (sage_query_chain(g, key, both->src[1]) && ggml_graph_node(g, key + 2)->src[1]->ne[2] == 48 &&
-                    sage_query_chain(g, query, both->src[0]))
+                    sage_query_chain(g, query, both->src[0]) && !eliminated(both->src[2], 8) &&
+                    !eliminated(nodes[4]->src[0], 4) && !eliminated(nodes[5]->src[1], 4) && !eliminated(nodes[6]->src[1], 4))
                     return 9;
             }
         }
-        const auto* attn = ggml_graph_node(g, first + 4);
-        return sage_query_supported(device, attn, user_data) && sage_query_chain(g, first, attn->src[0]) ? 5 : 0;
+        const auto* attn = nodes[4];
+        if (!sage_query_supported(device, attn, user_data) || !sage_query_chain(g, first, attn->src[0]))
+            return 0;
+        return eliminated(attn->src[1], 4) || eliminated(attn->src[2], 4) ? 0 : 5;
     }
 
     static ggml_status sage_prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* workspace, void* user_data) {
