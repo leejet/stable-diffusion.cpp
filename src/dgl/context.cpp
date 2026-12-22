@@ -102,6 +102,15 @@ namespace sd::dgl {
             if (mode == model_execution_.segmented_compute)
                 return;
             model_execution_.segmented_compute = mode;
+        } else if (key == "disable_segmented_compute") {
+            // Deprecated alias for segmented_compute (true -> off, false -> auto).
+            bool disabled;
+            if (!parse_strict_bool(value, disabled))
+                throw std::runtime_error("disable_segmented_compute expects a boolean");
+            const auto mode = disabled ? SD_SEGMENTED_COMPUTE_OFF : SD_SEGMENTED_COMPUTE_AUTO;
+            if (mode == model_execution_.segmented_compute)
+                return;
+            model_execution_.segmented_compute = mode;
         } else {
             static constexpr std::pair<const char*, bool models::ModelExecutionOptions::*> flags[] = {
                 {"enable_mmap", &models::ModelExecutionOptions::enable_mmap},
