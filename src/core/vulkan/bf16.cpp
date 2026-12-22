@@ -72,6 +72,24 @@ namespace sd_vulkan_bf16 {
         return true;
     }
 
+    static int match_swiglu(ggml_backend_dev_t dev, const ggml_cgraph* graph, int first, void*) {
+        auto* g = const_cast<ggml_cgraph*>(graph);
+        if (first + 1 >= ggml_graph_n_nodes(g))
+            return 0;
+        const auto* mat = ggml_graph_node(g, first);
+        const auto* glu = ggml_graph_node(g, first + 1);
+        if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+            glu->src[0] != mat || glu->src[1] || glu->op_params[1] || glu->view_src ||
+            glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) || !ggml_is_matrix(glu) ||
+            glu->ne[0] != mat->ne[0] / 2 || glu->ne[1] != mat->ne[1] || !supports(dev, mat, nullptr))
+            return 0;
+        ggml_ext_vulkan_device_info info;
+        if (!api(dev)->device_info(dev, &info) || info.fusion_disabled ||
+            reinterpret_cast<uintptr_t>(glu->data) % info.buffer_alignment)
+            return 0;
+        return 2;
+    }
+
     static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* bytes, void*) {
         *bytes = ggml_nbytes(nodes[0]->src[1]) / 2;
         return GGML_STATUS_SUCCESS;
@@ -79,13 +97,13 @@ namespace sd_vulkan_bf16 {
 
     static void destroy(void*, void*) {}
 
-    static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+    static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
         using namespace sd_vulkan_shaders;
         const auto* service                         = api(ggml_backend_get_device(e->backend));
-        const auto* dst                             = nodes[0];
-        const auto* w                               = dst->src[0];
-        const auto* x                               = dst->src[1];
-        const Parameters pc                         = {uint32_t(w->ne[1]), uint32_t(x->ne[1]), uint32_t(w->ne[0])};
+        const auto* dst                             = nodes[count - 1];
+        const auto* w                               = nodes[0]->src[0];
+        const auto* x                               = nodes[0]->src[1];
+        const Parameters pc                         = {uint32_t(dst->ne[0]), uint32_t(x->ne[1]), uint32_t(w->ne[0])};
         const uint32_t stride                       = pc.k / 4;
         const ggml_ext_vulkan_binding packed        = {nullptr, e->workspace, 0, ggml_nbytes(x) / 2};
         const ggml_ext_vulkan_binding pack_inputs[] = {{x}, packed};
@@ -96,11 +114,11 @@ namespace sd_vulkan_bf16 {
         if (status != GGML_STATUS_SUCCESS)
             return status;
 
-        const uint32_t vectors                   = pc.k % 2048 == 0 ? 8u : 4u;
+        const uint32_t constants[]               = {pc.k % 2048 == 0 ? 8u : 4u, count == 2 ? 1u : 0u};
         const ggml_ext_vulkan_binding bindings[] = {{w}, packed, {dst}};
         const ggml_ext_vulkan_pipeline pipeline  = {"sd.matmul_bf16_cm1_amd.vulkan", mul_mat_bf16_cm1_amd, sizeof(mul_mat_bf16_cm1_amd),
-                                                    3, sizeof(pc), &vectors, 1, 64, true};
-        const uint32_t groups[]                  = {pc.cols / 128, (pc.rows + 127) / 128, 1};
+                                                    3, sizeof(pc), constants, 2, 64, true};
+        const uint32_t groups[]                  = {uint32_t(w->ne[1] / 128), (pc.rows + 127) / 128, 1};
         return service->dispatch(e->backend, &pipeline, bindings, &pc, groups);
     }
 }
@@ -116,6 +134,7 @@ void sd_ggml_register_vulkan_bf16(ggml_backend_dev_t device) {
     desc.priority             = 200;
     desc.supports             = supports;
     desc.preferred            = supports;
+    desc.match                = match_swiglu;
     desc.prepare              = prepare;
     desc.execute              = execute;
     desc.destroy              = destroy;

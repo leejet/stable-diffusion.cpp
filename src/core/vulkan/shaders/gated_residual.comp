@@ -1,0 +1,37 @@
+#version 450
+
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) readonly buffer X {
+    vec4 x[];
+};
+layout(binding = 1, std430) readonly buffer Table {
+    vec4 table[];
+};
+layout(binding = 2, std430) readonly buffer Other {
+    vec4 other[];
+};
+layout(binding = 3, std430) writeonly buffer D {
+    vec4 dst[];
+};
+layout(binding = 4, std430) readonly buffer Indices {
+    uint ids[];
+};
+layout(constant_id = 0) const bool INDEXED  = false;
+layout(constant_id = 1) const bool RESIDUAL = true;
+layout(push_constant) uniform Parameters {
+    uint stride, table_stride, table_rows;
+}
+p;
+
+void main() {
+    const uint col = gl_GlobalInvocationID.x;
+    if (col >= p.stride)
+        return;
+    const uint row       = gl_GlobalInvocationID.y;
+    const uint i         = row * p.stride + col;
+    const uint id        = INDEXED ? min(ids[row], p.table_rows - 1) : 0;
+    const uint j         = id * p.table_stride + col;
+    precise vec4 product = x[i] * table[j];
+    precise vec4 value   = RESIDUAL ? other[i] + product : (x[i] + product) + other[j];
+    dst[i]               = value;
+}

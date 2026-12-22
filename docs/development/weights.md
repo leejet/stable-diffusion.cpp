@@ -226,6 +226,10 @@ of total memory leave room for a full 1 GiB staging block. The threshold
 uses device capacity, independent of the configured
 VRAM limit. A split allocation uses the larger margin only if every
 participating device qualifies. Fully reused buffers need no extra space.
+On a single qualifying AMD Vulkan device, prefetch requests for blocks
+larger than 512 MiB also cap residency at device capacity minus two
+blocks (up to 2 GiB of headroom). This covers concurrent uploads even
+when the requested allocation can be reused.
 
 RAM order: merged caches oldest first, then weights needed later, then shared
 compute copies, then least recently used.
@@ -407,6 +411,9 @@ two more streaming reads. The next segment resumes normal read-ahead
 so the CPU can allocate more buffers while the GPU computes.
 
 An upload can also reuse an evicted device block after its last reader finishes.
+On discrete Vulkan devices with a buffer pool, the scheduler can reclaim an
+evicted storage allocation of the requested size through the pool before
+checking capacity again. Staging allocations use a direct handoff.
 If the next segment already has a streaming upload and the following
 batch is ready, the scheduler can reserve a second upload. This lets
 a slow copy span two compute windows without canceling the first upload.
