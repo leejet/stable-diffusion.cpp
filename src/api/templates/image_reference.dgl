@@ -8,6 +8,8 @@
 {% if encode %}
 {% if flags.raw_reference %}
     {{latent}} = vae_encode(vae, {{name}}_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}})
+{% elif flags.ming %}
+    {{latent}} = vae_to_dit_latents(vae, vae_encode(vae, {{name}}_pixels, rng = encode_rng, posterior = "mode"{{vae_run_options}}))
 {% elif augment %}
     {{latent}}_raw = vae_to_dit_latents(vae, vae_encode(vae, {{name}}_pixels, rng = encode_rng{{vae_run_options}}))
     {{latent}} = h3_image_reference_noise({{latent}}_raw, seed)
