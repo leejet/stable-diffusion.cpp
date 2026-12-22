@@ -38,7 +38,7 @@ namespace sd::weights {
         PrefetchPublication file_publication = PrefetchPublication::ReadAheadOnly;
         size_t file_scratch = 0;
         bool reclaim_host = false;
-        bool recycle_host = false;
+        bool stream_file = false;
         ggml_backend_buffer_type_t reusable_type = nullptr;
         size_t reusable_bytes = 0;
     };
@@ -76,6 +76,7 @@ namespace sd::weights {
         virtual PrefetchPlan plan_prefetch(const std::vector<ggml_tensor*>& tensors, bool files_only) const = 0;
         virtual bool admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states = nullptr) = 0;
         virtual bool admit_device(const DeviceAdmission& device) = 0;
+        virtual bool retain_file_storage(size_t bytes) const = 0;
         virtual void pin_host(const TensorState& state, ggml_backend_buffer_t buffer, HostPin& pin) = 0;
         virtual bool still_current(const TensorState& state, const PrefetchExpectation& expected) const = 0;
     };
@@ -126,7 +127,7 @@ namespace sd::weights {
         bool drop_host_staging();
 
         bool empty() const { return entries_.empty() && !deferred_release_; }
-        bool recycles_host() const;
+        bool streams_file() const;
         bool has_file() const { return host_ != nullptr; }
         bool has_completed_host_read() const;
         bool has_queued_host_read() const;

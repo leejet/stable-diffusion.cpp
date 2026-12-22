@@ -353,7 +353,7 @@ namespace sd::weights {
         {
             bool fits = false;
             if (host) {
-                // Keep room for one file upload instead of evicting a RAM block to read back
+                // Keep room for both file queues instead of evicting a RAM block to read back
                 // another unmodified block over the same link used by the next upload.
                 if (max_ram_bytes_ && !block.shared && first->params_backend() == first->compute_backend &&
                     use_streaming_prefetch(first->compute_backend) &&
@@ -361,11 +361,11 @@ namespace sd::weights {
                         return !state->resource->has_loras_ && state->storage_epoch() == UINT64_MAX;
                     })) {
                     size_t available = 0;
-                    const auto reserve = std::min(MAX_WEIGHT_BLOCK_BYTES, max_ram_bytes_ / 2);
+                    const auto reserve = std::min(2 * MAX_WEIGHT_BLOCK_BYTES, max_ram_bytes_ / 2);
                     // Retaining this layer avoids a file read on every later step.
-                    // Drop speculative model reads first, without waiting on I/O.
+                    // Idle upload buffers and speculative reads can yield without waiting on I/O.
                     while (!fits_host_capacity(bytes, true, 0, available) || available - bytes < reserve) {
-                        if (!prefetcher_.reclaim_model())
+                        if (!prefetcher_.release_spare_host() && !prefetcher_.reclaim_model())
                             return false;
                     }
                 }
@@ -531,12 +531,15 @@ namespace sd::weights {
             }
         }
         auto candidates = reclaim_candidates(request.compute_backend, plan);
-        // A repeated graph's opening segments have little compute to hide a
-        // registered upload or a pageable copy. Keep them as fallback victims.
-        constexpr size_t startup_segments = 4;
-        if (buffer && preferred_eviction_order.size() > startup_segments &&
-            (sd_backend_is(request.compute_backend, "ROCm") ||
-             sd_backend_is_amd_vulkan(ggml_backend_get_device(request.compute_backend)))) {
+        if (!buffer || preferred_eviction_order.empty())
+            return candidates;
+        // The first execution can include setup segments that later passes skip.
+        // HIP copy kernels and pageable AMD Vulkan uploads need more time to overlap.
+        const bool amd = sd_backend_is(request.compute_backend, "ROCm") ||
+                         sd_backend_is_amd_vulkan(ggml_backend_get_device(request.compute_backend));
+        const size_t startup_segments = amd ? 8 : 4;
+        if (preferred_eviction_order.size() > startup_segments &&
+            (amd || sd_backend_is(request.compute_backend, "CUDA") || sd_backend_is(request.compute_backend, "Vulkan"))) {
             std::unordered_set<ggml_tensor*> startup;
             for (auto it = preferred_eviction_order.rbegin(); it != preferred_eviction_order.rbegin() + startup_segments; ++it)
                 startup.insert(it->begin(), it->end());

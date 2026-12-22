@@ -180,7 +180,7 @@ namespace sd::weights {
         return bytes;
     }
 
-    size_t Residency::host_weight_bytes() const {
+    size_t Residency::host_weight_bytes(bool include_prefetch) const {
         size_t bytes    = cached_lora_bytes();
         auto add        = [&](size_t size) { bytes += std::min(size, SIZE_MAX - bytes); };
         auto add_buffer = [&](ggml_backend_buffer_t buffer) {
@@ -197,7 +197,8 @@ namespace sd::weights {
         }
         for (const auto& block : store_.compute_blocks())
             add_buffer(block->buffer);
-        add(prefetcher_.reservations().committed_host_bytes());
+        if (include_prefetch)
+            add(prefetcher_.reservations().committed_host_bytes());
         return bytes;
     }
 

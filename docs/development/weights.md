@@ -367,6 +367,9 @@ Integrated GPUs and backends without ordered submissions can still upload
 ahead and wait on the host for file transfers to finish.
 
 Model read-ahead and segment read-ahead can each hold part of a segment.
+On CUDA, when a CPU parameter batch overlaps a pending read for the same segment,
+the scheduler promotes the completed host reads before planning the upload.
+This allows the segment to reuse a single device block.
 For Vulkan device parameter storage, normal preparation can combine both sets of
 weights into one allocation. This preserves the block sizes that later uploads
 can reuse after eviction. If the component's raw weights alone exceed the
@@ -374,17 +377,25 @@ combined explicit RAM and VRAM limits, early file uploads take priority.
 This check only guides scheduling. Actual allocations still go through the
 normal memory budget checks.
 
-When a component exceeds both limits together, reading the next model
-can starve the current segment queue. In that case the scheduler skips
-the next model's speculative reads. For fully uploadable batches without
-LoRA, it can alternate detached reads between two queues. Reads that share
-a model loader stay on one queue. Detached segment reads can use a
-temporary read-only mapping. On Linux these mappings ignore
-`SD_MMAP_FLAGS` so that reading one segment does not preload or evict
+On discrete GPUs with ordered submissions, fully uploadable segment batches
+without LoRA can alternate detached reads between two queues regardless of
+the configured memory limits. Reads that share a model loader stay on one
+queue. With an explicit RAM budget, speculative next-model reads yield
+when the remaining space is at most 2 GiB or the current
+component exceeds its storage budget. CPU-offloaded originals count
+against RAM alone. Detached segment reads can use a temporary read-only
+mapping. On Linux these mappings ignore `SD_MMAP_FLAGS` so that
+reading one segment does not preload or evict
 the entire file. A failed mapping falls back to ordinary file reads.
 
-After a successful streaming upload, the segment keeps the device copy
-and returns the host buffer and its registration to a pool. Idle buffers
+After a successful streaming upload, the segment can adopt the host or
+device buffer as parameter storage. The retention policy leaves room for
+two file batches, up to half the RAM budget. When another original would
+consume that space, the segment keeps only the compute copy. Reloaded
+device weights also stay in reusable compute blocks so eviction can hand
+their allocations directly to later uploads.
+Unused host buffers return to a pool with their registrations. The pool
+holds at most two full batches' worth of idle buffers. Idle buffers
 still count against the RAM limit and can be reclaimed before active
 prefetches. The pool is cleared at phase changes and teardown. An upload
 can also reuse an evicted device block after its last reader finishes.
@@ -396,18 +407,20 @@ can initialize its padding before the upload starts. On AMD Vulkan, CPU
 parameters normally stay pageable to limit GTT use. Streaming uploads
 from those buffers use the transfer queue's bounded host staging slots.
 
-When a device weight can move to RAM, a cancelable model read can give up
-its reservation to make room for both the weight and the file upload
-reserve. During speculative buffer handoff on HIP and AMD Vulkan, blocks
-used by the first four segments are fallback eviction candidates. The
-opening segments of a repeated graph have little preceding compute to
-hide an upload. Required allocations can still reclaim these blocks.
+When a device weight can move to RAM, idle buffers and cancelable model
+reads can give up their reservations to make room. The opening segments
+of a repeated graph have little preceding compute to hide an upload.
+During speculative buffer handoff, CUDA and Vulkan leave the first four
+segments as fallback eviction candidates. HIP and AMD Vulkan use the
+first eight to cover setup segments that later passes can skip.
+Required allocations can still reclaim these blocks.
 
 When a batch reaches the next segment, the execution thread can allocate
 its device destination if the upload path supports the host buffer and capacity permits.
 If the read has finished, the execution thread queues the upload. On Vulkan
-it submits the ready batch with the current segment's compute work, after
-setting up later read-ahead buffers. If the read is still pending, the
+it submits a ready file batch with the current segment's compute work.
+Uploads from resident weights follow the compute submission so the current
+segment need not wait for the next segment's transfer. If a file read is still pending, the
 reader queues the upload when the read completes, then starts the next read.
 Reclaim can release a speculative device allocation while keeping its host
 batch available for the segment.

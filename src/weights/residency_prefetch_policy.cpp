@@ -153,13 +153,13 @@ namespace sd::weights {
         return candidates;
     }
 
-    // If even the raw weights exceed both budgets together, keep streaming
-    // partial reads rather than waiting to build a reusable storage block.
+    // A lower bound for speculative model reads and fragmented Vulkan uploads.
     static bool component_exceeds_budget(const WeightStore& store, const TensorState& first,
                                          size_t host_bytes, size_t device_bytes) {
-        if (!host_bytes || !device_bytes)
+        const bool offloaded = sd_backend_is_cpu(home_backend(first));
+        if (!host_bytes || (!offloaded && !device_bytes))
             return false;
-        size_t remaining = device_bytes + std::min(host_bytes, SIZE_MAX - device_bytes);
+        size_t remaining = offloaded ? host_bytes : device_bytes + std::min(host_bytes, SIZE_MAX - device_bytes);
         for (const auto& state : store.tensor_states()) {
             if (state->resource != first.resource || state->component != first.component ||
                 state->compute_backend != first.compute_backend || !state->tensor || state->tensor->view_src || state->sources.empty())
@@ -219,16 +219,6 @@ namespace sd::weights {
         const auto limit = (!streaming || host_upload) && sd_backend_uses_host_registration(compute_backend) ? HOST_WEIGHT_BLOCK_BYTES : SIZE_MAX;
         auto info = plan_prefetch_batch(candidates, file_budget, limit);
         info.reclaim_host = reclaim_host && info.file_publication == PrefetchPublication::HostStorage;
-        if (streaming && max_ram_bytes_ && max_vram_bytes(compute_backend)) {
-            const auto file = std::find_if(info.entries.begin(), info.entries.end(), [](const auto& entry) {
-                return entry.source == PrefetchSource::File;
-            });
-            if (file != info.entries.end() && !file->state->resource->has_loras_ &&
-                std::all_of(file, info.entries.end(), [](const auto& entry) {
-                    return entry.source == PrefetchSource::Resident || entry.early_upload;
-                }))
-                info.recycle_host = component_exceeds_budget(store_, *file->state, max_ram_bytes_, max_vram_bytes(compute_backend));
-        }
         // Fragmented Vulkan allocations can serialize later uploads when no
         // exact-size staging block can be handed off. Other queues can overlap
         // those copies without delaying the first upload.
@@ -243,6 +233,14 @@ namespace sd::weights {
                         entry.early_upload = false;
             }
         }
+        info.stream_file = streaming && info.file_publication != PrefetchPublication::ReadAheadOnly &&
+                           std::all_of(info.entries.begin(), info.entries.end(), [](const auto& entry) {
+                               return entry.source == PrefetchSource::Resident || (entry.early_upload && !entry.state->resource->has_loras_);
+                           });
+        // On CUDA, promote split host reads together so one upload can reuse a whole segment block.
+        if (info.stream_file && info.file_publication == PrefetchPublication::HostStorage && sd_backend_is(compute_backend, "CUDA") &&
+            std::any_of(states.begin(), states.end(), [&](auto* state) { return state && prefetcher_.contains(state); }))
+            info.stream_file = false;
         for (auto& entry : info.entries) {
             if (entry.source != PrefetchSource::File)
                 continue;
@@ -276,24 +274,25 @@ namespace sd::weights {
         auto& target = prefetch_target_;
         if (!target.resource || prefetcher_.planned(target.phase, target.resource))
             return;
-        // Reading a later model can consume the current component's entire
-        // read-ahead window, leaving just one synchronous file batch per segment.
-        if (max_ram_bytes_ && !planned_next_use_.empty()) {
-            for (const auto& state : store_.tensor_states()) {
-                if (!state->compute_backend || next_weight_use(*state) >= target.phase || state->component == ModelComponent::LoRA)
-                    continue;
-                if (is_ordered_discrete_gpu(state->compute_backend) &&
-                    component_exceeds_budget(store_, *state, max_ram_bytes_, max_vram_bytes(state->compute_backend))) {
-                    target = {};
-                    return;
-                }
-                break;
-            }
-        }
         try {
             size_t available = 0;
             if (!fits_host_capacity(0, true, 0, available) || available == SIZE_MAX || !available)
                 return;
+            // Do not split upcoming segments between two loaders when the
+            // current component still needs the read-ahead window.
+            if (max_ram_bytes_ && !planned_next_use_.empty()) {
+                for (const auto& state : store_.tensor_states()) {
+                    if (!state->compute_backend || next_weight_use(*state) >= target.phase || state->component == ModelComponent::LoRA)
+                        continue;
+                    if (is_ordered_discrete_gpu(state->compute_backend) &&
+                        (available <= 2 * MAX_WEIGHT_BLOCK_BYTES ||
+                         component_exceeds_budget(store_, *state, max_ram_bytes_, max_vram_bytes(state->compute_backend)))) {
+                        target = {};
+                        return;
+                    }
+                    break;
+                }
+            }
             std::vector<TensorState*> candidates;
             for (const auto& item : store_.tensor_states()) {
                 auto* state = item.get();
@@ -316,6 +315,15 @@ namespace sd::weights {
         } catch (...) {
             LOG_DEBUG("model prefetch skipped after an unknown exception");
         }
+    }
+
+    bool Residency::retain_file_storage(size_t bytes) const {
+        if (!max_ram_bytes_)
+            return true;
+        // In-flight reads already occupy the read-ahead window. Count only the
+        // originals that will survive it when deciding whether to keep another.
+        const auto limit = max_ram_bytes_ - std::min(2 * MAX_WEIGHT_BLOCK_BYTES, max_ram_bytes_ / 2);
+        return bytes <= limit && host_weight_bytes(false) <= limit - bytes;
     }
 
     bool Residency::admit_host(size_t bytes, size_t device_commit, const std::vector<TensorState*>* protected_states) {

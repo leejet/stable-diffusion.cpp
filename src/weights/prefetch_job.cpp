@@ -183,7 +183,7 @@ namespace sd::weights {
         }
     }
 
-    bool PrefetchJob::recycles_host() const {
+    bool PrefetchJob::streams_file() const {
         return host_ && host_->pool;
     }
 
@@ -331,6 +331,10 @@ namespace sd::weights {
         }
 
         auto group = std::make_unique<UploadGroup>(PrefetchSource::Resident, backend, queue);
+        // A Vulkan compute wait can otherwise include the next segment's upload
+        // when the destination has no outstanding reader of its own.
+        if (sd_backend_is(queue, "Vulkan"))
+            group->phase = UploadPhase::AfterCompute;
         if (buffer.last_use) {
             // CUDA initializes quantization padding on the host thread's default
             // stream during tensor allocation, before the upload is submitted.
@@ -464,7 +468,7 @@ namespace sd::weights {
         }
 
         std::vector<TensorState*> protected_states;
-        if (plan.recycle_host)
+        if (plan.stream_file)
             host->pool = resources.pool;
         if (plan.reclaim_host) {
             for (const auto& entry : plan.entries)
@@ -593,9 +597,9 @@ namespace sd::weights {
             // Keep the lock inside the callback so drop_host() can join the reader on failure.
             std::lock_guard<std::mutex> lock(upload_mutex_);
             if (host_->ready) {
-                group->ready_file = recycles_host() || sd_backend_is(backend, "Vulkan");
+                group->ready_file = streams_file() || sd_backend_is(backend, "Vulkan");
                 if (group->buffers.front().previous_read ||
-                    (recycles_host() && sd_backend_is_amd_vulkan(ggml_backend_get_device(backend))))
+                    (streams_file() && sd_backend_is_amd_vulkan(ggml_backend_get_device(backend))))
                     group->phase = UploadPhase::AfterCompute;
                 if (!group->ready_file)
                     resources.file_transfers.submit(group->transfer, upload_copies(*group));
@@ -795,14 +799,19 @@ namespace sd::weights {
         });
         const bool file_current = file != uploads_.end() && current(**file);
         const auto publication = host_ ? host_->publication : PrefetchPublication::ReadAheadOnly;
-        // Streaming batches keep their device copy and return the registered host buffer to the pool.
-        const bool recycle = file_current && recycles_host();
+        // A streamed upload may still become permanent storage. Only the
+        // host buffer left over after publication can return to the pool.
+        const bool reload = publication == PrefetchPublication::DeviceStorage &&
+                            std::any_of(host_->upload.begin(), host_->upload.end(), [](const auto* state) {
+                                return state->last_use_epoch != 0;
+                            });
+        const bool transient = file_current && streams_file() && (reload || !policy.retain_file_storage(host_->bytes()));
         // Keep host originals bound before publishing compute copies, which swap tensor bindings.
-        const bool host_bound = !recycle && publication == PrefetchPublication::HostStorage &&
+        const bool host_bound = !transient && publication == PrefetchPublication::HostStorage &&
                                 adopt_storage(store, policy, host_->buffer.get(), file_tensors());
         if (host_bound)
             release_adopted_buffer();
-        const bool publish_file = file_current && (recycle || publication != PrefetchPublication::HostStorage || host_bound);
+        const bool publish_file = file_current && (transient || publication != PrefetchPublication::HostStorage || host_bound);
 
         for (auto& group : uploads_) {
             const bool from_file = group->source == PrefetchSource::File;
@@ -812,7 +821,7 @@ namespace sd::weights {
             for (auto& staging : group->buffers) {
                 auto& block = staging.block;
                 const auto& tensors = block->staged_tensors;
-                if (from_file && !recycle && publication == PrefetchPublication::DeviceStorage) {
+                if (from_file && !transient && publication == PrefetchPublication::DeviceStorage) {
                     if (!adopt_storage(store, policy, block->buffer, tensors))
                         continue;
                     LOG_DEBUG("weight prefetch activated %.2f MiB of prefetched params on %s",
@@ -839,8 +848,17 @@ namespace sd::weights {
         }
         uploads_.clear();
         erase_entries(PrefetchSource::Resident);
-        if (recycle && entries_.empty())
+        if (file_current && streams_file() && !host_bound && entries_.empty()) {
+            // Limit idle registrations even when a large RAM budget let us read the whole graph ahead.
+            size_t bytes = host_->bytes();
+            for (const auto& slot : *host_->pool)
+                bytes += slot.bytes();
+            while (bytes > 2 * MAX_WEIGHT_BLOCK_BYTES && !host_->pool->empty()) {
+                bytes -= host_->pool->front().bytes();
+                host_->pool->pop_front();
+            }
             host_->pool->push_back(std::move(*host_));
+        }
         if (host_bound)
             retire_adopted_host();
         else if (entries_.empty())

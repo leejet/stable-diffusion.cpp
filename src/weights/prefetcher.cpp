@@ -79,9 +79,9 @@ namespace sd::weights {
         bool ahead = false;
         if (existing != jobs_.end()) {
             // A ready second upload can absorb a copy that runs longer than one segment.
-            if (!next && distance(key) == 2 && existing->second->recycles_host() && existing->second->has_completed_host_read()) {
+            if (!next && distance(key) == 2 && existing->second->streams_file() && existing->second->has_completed_host_read()) {
                 const auto first = jobs_.find({key.first, key.second - 1});
-                ahead = first != jobs_.end() && first->second->has_uploads() && first->second->recycles_host();
+                ahead = first != jobs_.end() && first->second->has_uploads() && first->second->streams_file();
             }
             if ((!next && !ahead) || existing->second->has_uploads())
                 return;
@@ -96,7 +96,7 @@ namespace sd::weights {
         const bool allow_files = existing == jobs_.end() &&
                                  std::none_of(jobs_.upper_bound(key), end, [](const auto& entry) {
                                      const auto& later = *entry.second;
-                                     return later.has_file() && !(later.recycles_host() && later.has_completed_host_read());
+                                     return later.has_file() && !(later.streams_file() && later.has_completed_host_read());
                                  });
         if (!next && !ahead && !allow_files)
             return;
@@ -121,7 +121,7 @@ namespace sd::weights {
         // Keep this batch out of the reclaim candidates while admitting its upload.
         auto job = existing == jobs_.end() ? std::make_unique<PrefetchJob>() : std::move(jobs_.extract(existing).mapped());
         // Detached segment reads can run in parallel. Model reads share loaders and stay on one queue.
-        const bool alternate = key.second % 2 && (job->has_file() ? job->recycles_host() : plan.recycle_host);
+        const bool alternate = key.second % 2 && (job->has_file() ? job->streams_file() : plan.stream_file);
         PrefetchResources resources{reservations_, transfers_, alternate ? streaming_transfers_ : file_transfers_,
                                     alternate ? streaming_reader_ : reader_, nullptr, &host_pool_};
         if (allow_files) {
