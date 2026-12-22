@@ -180,9 +180,9 @@ encoder plus the matching matrix:
 Use Euler, CFG 1, and `--sigmas minimax-h3-image` for the model's six-step
 schedule. The default discrete scheduler also produces this schedule with
 `--steps 6`. Prompt expansion is not included. Omitting the CFG scale and step
-count defaults to 1 and 6 for this checkpoint; explicitly setting another CFG
-value (or APG/guidance schedules) is rejected, and other step counts may
-degrade output because the checkpoint is distilled for exactly six steps.
+count defaults to 1 and 6 for this checkpoint. Other CFG values, APG/guidance
+schedules, and step counts are not rejected, but they may degrade output
+because the checkpoint is distilled for CFG 1 and exactly six steps.
 
 #### Reference-image editing
 
@@ -252,7 +252,10 @@ Small references are enlarged and dimensions are rounded to multiples of 32.
   memory requirements.
 - On AMD Vulkan, a multi-megapixel diffusion step is a single long-running GPU
   job that can exceed the amdgpu job watchdog (`ring comp_* timeout`, followed
-  by `ErrorDeviceLost`). `--force-segmented-compute` runs each transformer
-  block as a separate submission and avoids the timeout without raising
-  `amdgpu/parameters/timeout_period`. The VAE decoder can take about half of
-  the total render time at large sizes; keep `--vae-tiling` enabled.
+  by `ErrorDeviceLost`). `--segmented-compute on` runs each transformer block
+  as a separate submission and may help avoid the timeout without raising
+  `amdgpu/parameters/timeout_period`, but it does not guarantee avoidance: an
+  individual segment may still exceed the watchdog timeout, so raising
+  `timeout_period` remains an alternative. This was not tested on the affected
+  hardware. The VAE decoder can take about half of the total render time at
+  large sizes; keep `--vae-tiling` enabled.

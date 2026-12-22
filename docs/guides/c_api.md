@@ -490,7 +490,6 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `diffusion_flash_attn` | `bool` | context |
 | `diffusion_model_path` | `string` | context |
 | `disable_prefetch` | `bool` | context |
-| `disable_segmented_compute` | `bool` | context |
 | `eager_load` | `bool` | context |
 | `embeddings` | `embeddings` | context |
 | `embeddings_connectors_path` | `string` | context |
@@ -499,7 +498,6 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `flash_attn` | `bool` | context |
 | `flash_attn_mode` | `string` | context |
 | `force_sdxl_vae_conv_scale` | `bool` | context |
-| `force_segmented_compute` | `bool` | context |
 | `fps` | `int` | video |
 | `height` | `int` | image, video |
 | `high_noise_diffusion_model_path` | `string` | context |
@@ -551,6 +549,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `sample.steps` | `int` | image, video |
 | `sampler_rng_type` | `string` | context |
 | `seed` | `int` | image, video |
+| `segmented_compute` | `string` | context. `auto` (default), `on`, or `off` |
 | `split_mode` | `string` | context |
 | `strength` | `float` | image, video |
 | `t5xxl_path` | `string` | context |

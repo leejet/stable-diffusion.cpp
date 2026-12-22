@@ -191,19 +191,6 @@ namespace sd::api {
         if (std::isfinite(image_scale) && image_scale != 1.f &&
             !sd_version_is_inpaint_or_unet_edit(version) && !reference_guidance)
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "sample.guidance.img_cfg is not supported by this model with these inputs");
-        if (version == VERSION_MINIMAX_H3_IMAGE) {
-            const auto txt_cfg = request.image.sample_params.guidance.txt_cfg;
-            if (txt_cfg != 1.f)
-                throw dgl::Error(SD_STATUS_UNSUPPORTED, "MiniMax-H3-Image requires CFG scale 1.0; other values are not supported");
-            const int64_t width  = request.values.value("width", request.image.width);
-            const int64_t height = request.values.value("height", request.image.height);
-            const int64_t area   = width * height;
-            if (area > 0 && area < 4194304)
-                LOG_WARN("MiniMax-H3-Image generated area %lld x %lld (%lld px) is below the model's 4194304 px (2048 x 2048) working minimum; output quality may be poor (grainy)", (long long)width, (long long)height, (long long)area);
-            const int steps = request.values.value("steps", request.image.sample_params.sample_steps);
-            if (steps != 6)
-                LOG_WARN("MiniMax-H3-Image is distilled for 6 steps; %d steps may degrade output quality", steps);
-        }
         if (version != VERSION_QWEN_IMAGE_LAYERED && request.options && scalar_values(request.options).contains("qwen_image_layers"))
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "qwen_image_layers requires Qwen Image Layered");
         const bool image_guidance  = (inpaint || sd_version_is_control(version) || (sd_version_is_unet_edit(version) && refs) || reference_guidance) && std::isfinite(image_scale) && image_scale != 1.f;

@@ -95,13 +95,18 @@ namespace sd::dgl {
             if (count == model_execution_.tensor_executor->num_threads())
                 return;
             model_execution_.tensor_executor = std::make_shared<sd::ParallelExecutor>(count);
+        } else if (key == "segmented_compute") {
+            const auto mode = str_to_sd_segmented_compute(value.c_str());
+            if (mode == SD_SEGMENTED_COMPUTE_COUNT)
+                throw std::runtime_error("segmented_compute expects auto, on or off");
+            if (mode == model_execution_.segmented_compute)
+                return;
+            model_execution_.segmented_compute = mode;
         } else {
             static constexpr std::pair<const char*, bool models::ModelExecutionOptions::*> flags[] = {
                 {"enable_mmap", &models::ModelExecutionOptions::enable_mmap},
                 {"eager_load", &models::ModelExecutionOptions::eager_load},
                 {"disable_prefetch", &models::ModelExecutionOptions::disable_prefetch},
-                {"disable_segmented_compute", &models::ModelExecutionOptions::disable_segmented_compute},
-                {"force_segmented_compute", &models::ModelExecutionOptions::force_segmented_compute},
             };
             auto flag = std::find_if(std::begin(flags), std::end(flags), [&](const auto& item) { return key == item.first; });
             if (flag == std::end(flags))
@@ -112,9 +117,6 @@ namespace sd::dgl {
             auto& current = model_execution_.*(flag->second);
             if (current == enabled)
                 return;
-            if (enabled && ((key == "disable_segmented_compute" && model_execution_.force_segmented_compute) ||
-                            (key == "force_segmented_compute" && model_execution_.disable_segmented_compute)))
-                throw std::runtime_error("disable_segmented_compute and force_segmented_compute cannot both be enabled");
             current = enabled;
         }
         // Runner sessions and weight storage take their settings from the model at initialization.

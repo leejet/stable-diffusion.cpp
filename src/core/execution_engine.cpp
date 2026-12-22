@@ -991,8 +991,7 @@ namespace sd {
           cache_(backend),
           cut_cache_(backend),
           workspace_(backend),
-          segmented_compute_(manager && manager->segmented_compute_enabled()),
-          segmented_compute_forced_(manager && manager->segmented_compute_forced()),
+          segmented_compute_(manager ? manager->segmented_compute_mode() : SD_SEGMENTED_COMPUTE_AUTO),
           prefetch_enabled_(manager && manager->prefetch_enabled()) {
         GGML_ASSERT(backend_ != nullptr);
     }
