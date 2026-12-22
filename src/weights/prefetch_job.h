@@ -2,6 +2,7 @@
 #define __SD_WEIGHTS_PREFETCH_JOB_H__
 
 #include <functional>
+#include <list>
 
 #include "weights/file_read_queue.h"
 #include "weights/prefetch_reservations.h"
@@ -37,6 +38,7 @@ namespace sd::weights {
         PrefetchPublication file_publication = PrefetchPublication::ReadAheadOnly;
         size_t file_scratch = 0;
         bool reclaim_host = false;
+        bool recycle_host = false;
         ggml_backend_buffer_type_t reusable_type = nullptr;
         size_t reusable_bytes = 0;
     };
@@ -65,6 +67,7 @@ namespace sd::weights {
         const std::vector<ggml_tensor*>& tensors;
         const std::vector<ggml_tensor*>& protected_params;
         const std::vector<std::vector<ggml_tensor*>>& eviction_order;
+        bool file_upload = false;
     };
 
     class PrefetchPolicy {
@@ -84,12 +87,23 @@ namespace sd::weights {
         size_t queued = 0;
     };
 
+    struct PrefetchHostBuffer {
+        PrefetchReservations::Reservation memory;
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
+        HostPin pin;
+
+        size_t bytes() const { return buffer ? ggml_backend_buffer_get_size(buffer.get()) : 0; }
+    };
+
+    using PrefetchHostPool = std::list<PrefetchHostBuffer>;
+
     struct PrefetchResources {
         PrefetchReservations& reservations;
         WeightTransfer& transfers;
         WeightTransfer& file_transfers;
         FileReadQueue& reader;
         ModelReadPlan* model = nullptr;
+        PrefetchHostPool* pool = nullptr;
     };
 
     // After enqueue, the reader releases reading_memory and submits File groups under upload_mutex_, reading only File entries.
@@ -100,7 +114,7 @@ namespace sd::weights {
         PrefetchJob();
         ~PrefetchJob();
         void read_ahead(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan);
-        std::vector<ggml_tensor*> file_uploads(const PrefetchPolicy& policy) const;
+        std::vector<ggml_tensor*> file_uploads(const PrefetchPolicy& policy, PrefetchBuffer* reuse) const;
         void prepare_uploads(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer, bool upload_file);
         void defer_release(PrefetchReservations& reservations, ggml_backend_t backend, PrefetchBuffer& buffer);
         bool has_uploads() const { return !uploads_.empty(); }
@@ -112,6 +126,7 @@ namespace sd::weights {
         bool drop_host_staging();
 
         bool empty() const { return entries_.empty() && !deferred_release_; }
+        bool recycles_host() const;
         bool has_file() const { return host_ != nullptr; }
         bool has_completed_host_read() const;
         bool has_queued_host_read() const;

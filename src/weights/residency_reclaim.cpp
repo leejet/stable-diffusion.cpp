@@ -362,8 +362,12 @@ namespace sd::weights {
                     })) {
                     size_t available = 0;
                     const auto reserve = std::min(MAX_WEIGHT_BLOCK_BYTES, max_ram_bytes_ / 2);
-                    if (!fits_host_capacity(bytes, true, 0, available) || available - bytes < reserve)
-                        return false;
+                    // Retaining this layer avoids a file read on every later step.
+                    // Drop speculative model reads first, without waiting on I/O.
+                    while (!fits_host_capacity(bytes, true, 0, available) || available - bytes < reserve) {
+                        if (!prefetcher_.reclaim_model())
+                            return false;
+                    }
                 }
                 const PriorityLimit limit{next_use, last_use};
                 fits = ensure_host_capacity(bytes, protected_list, true, 0, HostCapacityPolicy::Optional, &limit);
@@ -526,7 +530,21 @@ namespace sd::weights {
                     plan.positions.insert_or_assign(reinterpret_cast<WeightId>(found->second), index);
             }
         }
-        return reclaim_candidates(request.compute_backend, plan);
+        auto candidates = reclaim_candidates(request.compute_backend, plan);
+        // A repeated graph's opening segments have little compute to hide a
+        // registered upload or a pageable copy. Keep them as fallback victims.
+        constexpr size_t startup_segments = 4;
+        if (buffer && preferred_eviction_order.size() > startup_segments &&
+            (sd_backend_is(request.compute_backend, "ROCm") ||
+             sd_backend_is_amd_vulkan(ggml_backend_get_device(request.compute_backend)))) {
+            std::unordered_set<ggml_tensor*> startup;
+            for (auto it = preferred_eviction_order.rbegin(); it != preferred_eviction_order.rbegin() + startup_segments; ++it)
+                startup.insert(it->begin(), it->end());
+            std::stable_partition(candidates.begin(), candidates.end(), [&](const auto& block) {
+                return std::none_of(block.tensors.begin(), block.tensors.end(), [&](auto* tensor) { return startup.count(tensor); });
+            });
+        }
+        return candidates;
     }
 
     bool Residency::evict_compute_backend_block(const WeightResidencyBlock& block, PrefetchBuffer* prefetch_buffer, const std::vector<ggml_tensor*>* protected_params) {

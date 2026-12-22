@@ -206,6 +206,8 @@ namespace sd::weights {
                                std::any_of(candidates.begin(), candidates.end(), [](const auto& candidate) {
                                    return candidate.entry.early_upload;
                                });
+        if (streaming)
+            file_budget += std::min(prefetcher_.spare_host_bytes(), MAX_WEIGHT_BLOCK_BYTES - file_budget);
         if (files_only && streaming && file_budget < MAX_WEIGHT_BLOCK_BYTES)
             return {};
         const bool host_upload = streaming && std::any_of(candidates.begin(), candidates.end(), [](const auto& candidate) {
@@ -217,6 +219,16 @@ namespace sd::weights {
         const auto limit = (!streaming || host_upload) && sd_backend_uses_host_registration(compute_backend) ? HOST_WEIGHT_BLOCK_BYTES : SIZE_MAX;
         auto info = plan_prefetch_batch(candidates, file_budget, limit);
         info.reclaim_host = reclaim_host && info.file_publication == PrefetchPublication::HostStorage;
+        if (streaming && max_ram_bytes_ && max_vram_bytes(compute_backend)) {
+            const auto file = std::find_if(info.entries.begin(), info.entries.end(), [](const auto& entry) {
+                return entry.source == PrefetchSource::File;
+            });
+            if (file != info.entries.end() && !file->state->resource->has_loras_ &&
+                std::all_of(file, info.entries.end(), [](const auto& entry) {
+                    return entry.source == PrefetchSource::Resident || entry.early_upload;
+                }))
+                info.recycle_host = component_exceeds_budget(store_, *file->state, max_ram_bytes_, max_vram_bytes(compute_backend));
+        }
         // Fragmented Vulkan allocations can serialize later uploads when no
         // exact-size staging block can be handed off. Other queues can overlap
         // those copies without delaying the first upload.
@@ -261,9 +273,23 @@ namespace sd::weights {
     }
 
     void Residency::prefetch_next_model() {
-        const auto& target = prefetch_target_;
+        auto& target = prefetch_target_;
         if (!target.resource || prefetcher_.planned(target.phase, target.resource))
             return;
+        // Reading a later model can consume the current component's entire
+        // read-ahead window, leaving just one synchronous file batch per segment.
+        if (max_ram_bytes_ && !planned_next_use_.empty()) {
+            for (const auto& state : store_.tensor_states()) {
+                if (!state->compute_backend || next_weight_use(*state) >= target.phase || state->component == ModelComponent::LoRA)
+                    continue;
+                if (is_ordered_discrete_gpu(state->compute_backend) &&
+                    component_exceeds_budget(store_, *state, max_ram_bytes_, max_vram_bytes(state->compute_backend))) {
+                    target = {};
+                    return;
+                }
+                break;
+            }
+        }
         try {
             size_t available = 0;
             if (!fits_host_capacity(0, true, 0, available) || available == SIZE_MAX || !available)
@@ -306,7 +332,11 @@ namespace sd::weights {
         if (protected_states)
             return ensure_host_capacity(bytes, *protected_states, bytes != 0, device_commit, HostCapacityPolicy::Optional);
         size_t available = 0;
-        return fits_host_capacity(bytes, true, device_commit, available);
+        while (!fits_host_capacity(bytes, true, device_commit, available)) {
+            if (!prefetcher_.release_spare_host())
+                return false;
+        }
+        return true;
     }
 
     bool Residency::admit_device(const DeviceAdmission& device) {
@@ -314,14 +344,19 @@ namespace sd::weights {
         // runs, so a rejected upload leaves the weights' home locations unchanged.
         auto request = device.request;
         auto* buffer = request.prefetch_buffer;
-        // Small auxiliary tensors can otherwise force a synchronous CUDA free and
-        // allocation when handing a large staging block to the next layer.
+        // A partially resident layer can force a synchronous CUDA free and allocation.
+        // Allow more padding for a full-sized block already in the staging set.
         std::vector<TensorState*> states;
-        if (buffer && sd_backend_is(request.compute_backend, "CUDA") && resolve(device.protected_params, states)) {
+        if (buffer && !device.file_upload && sd_backend_is(request.compute_backend, "CUDA") && resolve(device.protected_params, states)) {
             const size_t padded = compute_backend_alloc_size(states, false);
             const size_t extra  = padded - std::min(padded, buffer->bytes);
-            if (extra && extra <= buffer->bytes / 64 && extra <= SIZE_MAX - request.pending_allocation_bytes &&
-                padded <= std::min(MAX_WEIGHT_BLOCK_BYTES, ggml_backend_buft_get_max_size(buffer->type))) {
+            const auto& blocks = store_.compute_blocks();
+            if (extra && extra <= padded / 4 && extra <= SIZE_MAX - request.pending_allocation_bytes &&
+                padded <= std::min(MAX_WEIGHT_BLOCK_BYTES, ggml_backend_buft_get_max_size(buffer->type)) &&
+                (extra <= buffer->bytes / 64 || std::any_of(blocks.begin(), blocks.end(), [&](const auto& block) {
+                    return block->buffer && ggml_backend_buffer_get_type(block->buffer) == buffer->type &&
+                           ggml_backend_buffer_get_size(block->buffer) == padded;
+                }))) {
                 request.pending_allocation_bytes += extra;
                 buffer->bytes = padded;
             }

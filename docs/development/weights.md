@@ -220,6 +220,13 @@ release. The allocator also checks the decrease in tracked residency
 against the free space measured before reclaim. It subtracts growth of
 the idle buffer pool and still enforces the configured VRAM budget.
 
+New allocations normally leave 512 MiB free. For CUDA and Vulkan on
+Windows and AMD Vulkan on Linux, discrete GPUs reporting at least 8 GiB
+of total memory leave room for a full 1 GiB staging block. The threshold
+uses device capacity, independent of the configured
+VRAM limit. A split allocation uses the larger margin only if every
+participating device qualifies. Fully reused buffers need no extra space.
+
 RAM order: merged caches oldest first, then weights needed later, then shared
 compute copies, then least recently used.
 
@@ -231,7 +238,10 @@ upload has a device destination, then registers the source before publishing
 the upload to the reader. This keeps distant read-ahead batches pageable.
 On Linux with the bundled HIP backend, registered weights are copied by a
 kernel on the upload stream. This avoids stale SDMA reads observed when
-registered pages migrated during a transfer. Aligned prefetch copies start
+registered pages migrated during a transfer. For resident registered
+weights, the scheduler submits the current segment's compute before
+launching the next segment's copy kernels on the upload stream.
+Aligned prefetch copies start
 with one workgroup to limit interference with concurrent attention. Each
 device times three pairs of transfers of at least 16 MiB, alternating
 one and two workgroups. It switches to two if throughput improves by more
@@ -307,11 +317,14 @@ It marks a target as planned only after queuing the first batch, so a later
 attempt can retry if no batch fit. Batches share detached loaders within a plan.
 Only the execution thread changes phase records and job lists. Planning
 charges the managed weight budget for buffers and conversion scratch.
-The single file reader checks system memory and converts that charge into
+The model reader checks system memory and converts that charge into
 a reservation for pending pages under the same lock used for foreground
 capacity checks. It then allocates the batch and reads into it. A failed
 allocation or read releases its reservations. Completing the ticket publishes
-the result to the execution thread.
+the result to the execution thread. A model batch destined for non-AMD
+Vulkan host storage can be read directly into that buffer.
+This avoids copying the same weights into temporary host staging slots
+on every denoising step. Allocation can fall back to pageable RAM.
 
 Queued reads can continue across graph teardown. When the first segment
 of the target phase starts, it cancels batches still waiting in the queue.
@@ -329,7 +342,7 @@ stalling on unrelated I/O. Only required allocations can wait for a
 running model read. Phase advancement discards unused batches after their
 target phase and run teardown clears all remaining model jobs.
 
-The reader takes queued segment batches before model batches
+Each reader takes queued segment batches before model batches
 and preserves FIFO order within each priority. It uses snapshots
 of source metadata. Each read batch can use up to 1 GiB including reader
 scratch and up to four configured loader threads. Read-ahead can overlap
@@ -360,6 +373,35 @@ can reuse after eviction. If the component's raw weights alone exceed the
 combined explicit RAM and VRAM limits, early file uploads take priority.
 This check only guides scheduling. Actual allocations still go through the
 normal memory budget checks.
+
+When a component exceeds both limits together, reading the next model
+can starve the current segment queue. In that case the scheduler skips
+the next model's speculative reads. For fully uploadable batches without
+LoRA, it can alternate detached reads between two queues. Reads that share
+a model loader stay on one queue. Detached segment reads can use a
+temporary read-only mapping. On Linux these mappings ignore
+`SD_MMAP_FLAGS` so that reading one segment does not preload or evict
+the entire file. A failed mapping falls back to ordinary file reads.
+
+After a successful streaming upload, the segment keeps the device copy
+and returns the host buffer and its registration to a pool. Idle buffers
+still count against the RAM limit and can be reclaimed before active
+prefetches. The pool is cleared at phase changes and teardown. An upload
+can also reuse an evicted device block after its last reader finishes.
+If the next segment already has a streaming upload and the following
+batch is ready, the scheduler can reserve a second upload. This lets
+a slow copy span two compute windows without canceling the first upload.
+Quantized file uploads use fresh device blocks because binding a tensor
+can initialize its padding before the upload starts. On AMD Vulkan, CPU
+parameters normally stay pageable to limit GTT use. Streaming uploads
+from those buffers use the transfer queue's bounded host staging slots.
+
+When a device weight can move to RAM, a cancelable model read can give up
+its reservation to make room for both the weight and the file upload
+reserve. During speculative buffer handoff on HIP and AMD Vulkan, blocks
+used by the first four segments are fallback eviction candidates. The
+opening segments of a repeated graph have little preceding compute to
+hide an upload. Required allocations can still reclaim these blocks.
 
 When a batch reaches the next segment, the execution thread can allocate
 its device destination if the upload path supports the host buffer and capacity permits.
@@ -447,8 +489,9 @@ On devices with separate host and device buffer types, an evicted compute
 copy can hand its buffer and any last-reader event to a pending upload of
 the same size and buffer type. When a CUDA upload needs almost the entire
 segment, the planner reserves the full segment size if the extra space is
-at most 1/64 of the upload. This lets layers reuse the same buffer even
-when different small tensors are already resident. The device budget and
+at most 1/64 of the upload. If an existing staging block matches the
+full segment size and type, up to a quarter of that block can be padding.
+This lets partially resident layers reuse full-sized blocks. The device budget and
 the Windows host commit check include the padding. Only missing weights
 are transferred.
 

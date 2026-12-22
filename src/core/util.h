@@ -58,7 +58,10 @@ sd::Tensor<float> clip_preprocess(const sd::Tensor<float>& image, int target_wid
 
 class MmapWrapper {
 public:
-    static std::unique_ptr<MmapWrapper> create(const std::string& filename, bool writable = false);
+    enum class Mode { ReadOnly,
+                      CopyOnWrite,
+                      OnDemand };
+    static std::unique_ptr<MmapWrapper> create(const std::string& filename, Mode mode = Mode::ReadOnly);
 
     virtual ~MmapWrapper() = default;
 

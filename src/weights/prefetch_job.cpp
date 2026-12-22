@@ -97,13 +97,11 @@ namespace sd::weights {
         ~UploadGroup() { WeightTransfer::wait(transfer); }
     };
 
-    struct PrefetchJob::HostBatch {
+    struct PrefetchJob::HostBatch : PrefetchHostBuffer {
+        PrefetchHostPool* pool = nullptr;
         std::unique_ptr<ggml_context, decltype(&ggml_free)> context{nullptr, ggml_free};
-        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
-        HostPin pin;
         std::unique_ptr<ggml_context, decltype(&ggml_free)> read_ahead_context{nullptr, ggml_free};
         std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> read_ahead_buffer{nullptr, ggml_backend_buffer_free};
-        PrefetchReservations::Reservation memory;
         PrefetchReservations::Reservation read_ahead_memory;
         PrefetchReservations::Reservation reading_memory;
         PrefetchReservations::Reservation planned;
@@ -115,6 +113,7 @@ namespace sd::weights {
         bool ready = false;
         bool read_succeeded = false;
 
+        bool reuse(ggml_backend_buffer_type_t type, ggml_backend_t backend, size_t bytes);
         bool allocate(ggml_backend_buffer_type_t type);
         void reset_buffers();
         bool read_model(PrefetchReservations& reservations, ggml_backend_buffer_type_t preferred,
@@ -182,6 +181,33 @@ namespace sd::weights {
             tensor->data = nullptr;
             tensor->extra = nullptr;
         }
+    }
+
+    bool PrefetchJob::recycles_host() const {
+        return host_ && host_->pool;
+    }
+
+    bool PrefetchJob::HostBatch::reuse(ggml_backend_buffer_type_t type, ggml_backend_t backend, size_t bytes) {
+        for (auto it = pool->begin(); it != pool->end(); ++it) {
+            const auto capacity = it->bytes();
+            if (capacity < bytes || capacity - bytes > ggml_backend_buft_get_alignment(type) ||
+                ggml_backend_buffer_get_type(it->buffer.get()) != type ||
+                (sd_backend_uses_host_registration(backend) && !it->pin.registered_for(backend)))
+                continue;
+            auto allocator = ggml_tallocr_new(it->buffer.get());
+            for (auto* tensor = ggml_get_first_tensor(context.get()); tensor; tensor = ggml_get_next_tensor(context.get(), tensor)) {
+                if (ggml_tallocr_alloc(&allocator, tensor) != GGML_STATUS_SUCCESS) {
+                    unbind_tensors(context.get());
+                    return false;
+                }
+            }
+            buffer = std::move(it->buffer);
+            pin = std::move(it->pin);
+            pool->erase(it);
+            LOG_DEBUG("weight prefetch reused %.2f MiB of host storage", bytes / (1024.0 * 1024.0));
+            return true;
+        }
+        return false;
     }
 
     bool PrefetchJob::HostBatch::allocate(ggml_backend_buffer_type_t type) {
@@ -350,8 +376,14 @@ namespace sd::weights {
                 auto* pin = state->host_pin(entry.merged.get());
                 if (pin)
                     policy.pin_host(*state, source.buffer, *pin);
-                if (WeightTransfer::needs_host_staging(source, pinned, pin && pin->registered_for(backend)))
+                const bool registered = pin && pin->registered_for(backend);
+                if (WeightTransfer::needs_host_staging(source, pinned, registered))
                     group->phase = UploadPhase::AfterCompute;
+#ifdef SD_HIP_HOST_UPLOAD
+                // Submit compute before its stream can be delayed by the next layer's copy kernels.
+                if (registered && sd_backend_is(backend, "ROCm"))
+                    group->phase = UploadPhase::AfterCompute;
+#endif
             }
         }
         uploads_.push_back(std::move(group));
@@ -406,8 +438,10 @@ namespace sd::weights {
         const auto separate_bytes = context_bytes(cpu, host->read_ahead_context.get());
 
         if (resources.model) {
-            // Use backend host allocation on the reader only for verified backends.
-            const auto preferred = use_pinned && sd_backend_is(backend, "CUDA") ? pinned : cpu;
+            // Read directly into Vulkan host storage to avoid restaging each layer on every step.
+            const bool backend_host = sd_backend_is(backend, "CUDA") ||
+                                      (sd_backend_is(backend, "Vulkan") && !sd_backend_is_amd_vulkan(ggml_backend_get_device(backend)));
+            const auto preferred = use_pinned && backend_host ? pinned : cpu;
             const auto main = std::max(context_bytes(preferred, host->context.get()), context_bytes(cpu, host->context.get()));
             const auto limit = std::min(resources.model->remaining, MAX_WEIGHT_BLOCK_BYTES);
             if (main > limit || separate_bytes > limit - main || scratch > limit - main - separate_bytes) {
@@ -430,12 +464,16 @@ namespace sd::weights {
         }
 
         std::vector<TensorState*> protected_states;
+        if (plan.recycle_host)
+            host->pool = resources.pool;
         if (plan.reclaim_host) {
             for (const auto& entry : plan.entries)
                 protected_states.push_back(entry.state);
         }
         auto allocate_host = [&](ggml_backend_buffer_type_t type) {
             const auto main = context_bytes(type, host->context.get());
+            if (host->pool && (!scratch || policy.admit_host(scratch, 0)) && host->reuse(type, backend, main))
+                return true;
             const auto bytes = main + std::min(separate_bytes, SIZE_MAX - main);
             return scratch <= MAX_WEIGHT_BLOCK_BYTES && bytes <= MAX_WEIGHT_BLOCK_BYTES - scratch &&
                    policy.admit_host(bytes + scratch, 0, plan.reclaim_host ? &protected_states : nullptr) && host->allocate(type);
@@ -461,7 +499,10 @@ namespace sd::weights {
         if (host->read_ahead_buffer)
             host->read_ahead_memory = resources.reservations.reserve_host(ggml_backend_buffer_get_size(host->read_ahead_buffer.get()));
         host->reading_memory = resources.reservations.reserve_read(scratch, pageable);
-        if (!dynamic_pin && ggml_backend_buffer_get_type(host->buffer.get()) != pinned)
+        // AMD Vulkan keeps CPU parameters pageable to conserve GTT. Streaming
+        // uploads can use the transfer queue's bounded pair of staging slots.
+        const bool staged = host->pool && sd_backend_is_amd_vulkan(ggml_backend_get_device(backend));
+        if (!dynamic_pin && !staged && ggml_backend_buffer_get_type(host->buffer.get()) != pinned)
             upload.clear();
 
         host_ = std::move(host);
@@ -480,6 +521,9 @@ namespace sd::weights {
                 host_->ready = true;
                 for (const auto& group : uploads_) {
                     if (group->source == PrefetchSource::File) {
+                        for (const auto& staging : group->buffers)
+                            if (staging.previous_read)
+                                ggml_backend_event_synchronize(staging.previous_read.get());
                         uploader.submit(group->transfer, upload_copies(*group));
                         for (const auto& staging : group->buffers)
                             submitted += staging.block->staged_tensors.size();
@@ -492,13 +536,23 @@ namespace sd::weights {
         });
     }
 
-    std::vector<ggml_tensor*> PrefetchJob::file_uploads(const PrefetchPolicy& policy) const {
+    std::vector<ggml_tensor*> PrefetchJob::file_uploads(const PrefetchPolicy& policy, PrefetchBuffer* reuse) const {
         std::vector<ggml_tensor*> tensors;
         if (host_ && host_->read) {
             for (auto* state : host_->upload) {
                 if (!policy.still_current(*state, entries_.at(state).expected))
                     return {};
                 tensors.push_back(state->tensor);
+            }
+            // Quantized allocations may initialize padding before the previous reader finishes.
+            if (reuse && host_->pool && !tensors.empty() &&
+                std::none_of(tensors.begin(), tensors.end(), [](auto* t) { return ggml_is_quantized(t->type); })) {
+                const auto type = ggml_backend_get_default_buffer_type(host_->upload.front()->compute_backend);
+                const auto bytes = allocation_bytes(type, tensors.begin(), tensors.end(), [](auto* tensor) { return tensor; });
+                if (bytes && bytes <= std::min(MAX_WEIGHT_BLOCK_BYTES, ggml_backend_buft_get_max_size(type))) {
+                    reuse->type = type;
+                    reuse->bytes = bytes;
+                }
             }
         }
         return tensors;
@@ -517,15 +571,15 @@ namespace sd::weights {
             const auto& upload = host_->upload;
             const auto backend = upload.front()->compute_backend;
             const auto type = ggml_backend_get_default_buffer_type(backend);
-            const auto commit = device_commit(backend, allocation_bytes(type, upload.begin(), upload.end(),
-                                                                         [](auto* state) { return state->tensor; }));
+            const auto bytes = allocation_bytes(type, upload.begin(), upload.end(), [](auto* state) { return state->tensor; });
+            const auto commit = buffer.buffer ? 0 : device_commit(backend, bytes);
             if (!policy.admit_host(0, commit))
                 return;
             auto queue = resources.file_transfers.queue_for(backend);
             if (!queue)
                 return;
             auto group = std::make_unique<UploadGroup>(PrefetchSource::File, backend, queue);
-            auto staging = allocate_staging(resources.reservations, backend, upload);
+            auto staging = allocate_staging(resources.reservations, backend, upload, &buffer);
             if (!staging.block)
                 return;
             group->buffers.push_back(std::move(staging));
@@ -539,7 +593,10 @@ namespace sd::weights {
             // Keep the lock inside the callback so drop_host() can join the reader on failure.
             std::lock_guard<std::mutex> lock(upload_mutex_);
             if (host_->ready) {
-                group->ready_file = sd_backend_is(backend, "Vulkan");
+                group->ready_file = recycles_host() || sd_backend_is(backend, "Vulkan");
+                if (group->buffers.front().previous_read ||
+                    (recycles_host() && sd_backend_is_amd_vulkan(ggml_backend_get_device(backend))))
+                    group->phase = UploadPhase::AfterCompute;
                 if (!group->ready_file)
                     resources.file_transfers.submit(group->transfer, upload_copies(*group));
             }
@@ -673,7 +730,7 @@ namespace sd::weights {
     }
 
     bool PrefetchJob::promote_host(WeightStore& store, const PrefetchPolicy& policy) {
-        if (!host_ || host_->publication != PrefetchPublication::HostStorage || !uploads_.empty() ||
+        if (!host_ || host_->pool || host_->publication != PrefetchPublication::HostStorage || !uploads_.empty() ||
             !has_completed_host_read() || !wait_host() ||
             !adopt_storage(store, policy, host_->buffer.get(), file_tensors()))
             return false;
@@ -738,12 +795,14 @@ namespace sd::weights {
         });
         const bool file_current = file != uploads_.end() && current(**file);
         const auto publication = host_ ? host_->publication : PrefetchPublication::ReadAheadOnly;
+        // Streaming batches keep their device copy and return the registered host buffer to the pool.
+        const bool recycle = file_current && recycles_host();
         // Keep host originals bound before publishing compute copies, which swap tensor bindings.
-        const bool host_bound = publication == PrefetchPublication::HostStorage &&
+        const bool host_bound = !recycle && publication == PrefetchPublication::HostStorage &&
                                 adopt_storage(store, policy, host_->buffer.get(), file_tensors());
         if (host_bound)
             release_adopted_buffer();
-        const bool publish_file = file_current && (publication != PrefetchPublication::HostStorage || host_bound);
+        const bool publish_file = file_current && (recycle || publication != PrefetchPublication::HostStorage || host_bound);
 
         for (auto& group : uploads_) {
             const bool from_file = group->source == PrefetchSource::File;
@@ -753,7 +812,7 @@ namespace sd::weights {
             for (auto& staging : group->buffers) {
                 auto& block = staging.block;
                 const auto& tensors = block->staged_tensors;
-                if (from_file && publication == PrefetchPublication::DeviceStorage) {
+                if (from_file && !recycle && publication == PrefetchPublication::DeviceStorage) {
                     if (!adopt_storage(store, policy, block->buffer, tensors))
                         continue;
                     LOG_DEBUG("weight prefetch activated %.2f MiB of prefetched params on %s",
@@ -780,6 +839,8 @@ namespace sd::weights {
         }
         uploads_.clear();
         erase_entries(PrefetchSource::Resident);
+        if (recycle && entries_.empty())
+            host_->pool->push_back(std::move(*host_));
         if (host_bound)
             retire_adopted_host();
         else if (entries_.empty())
