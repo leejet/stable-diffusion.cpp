@@ -802,13 +802,17 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     float scale = (1.0f / sqrt((float)d_head));
 
 #ifndef SD_USE_UPSTREAM_GGML
-    if (attn_type != SDAttentionType::DEFAULT && attn_type != SDAttentionType::FLASH) {
+    auto try_cuda_attention = [&](ggml_tensor* pk, ggml_tensor* pv) -> ggml_tensor* {
+        if (attn_type == SDAttentionType::DEFAULT || attn_type == SDAttentionType::FLASH) {
+            return nullptr;
+        }
         auto out = ggml_ext_cuda_attention(runner_ctx, q, k, v, mask, skip_reshape, attn_type,
                                            n_head, n_kv_head, d_head, L_q, L_k, N, scale, kv_scale,
-                                           sparse_exact_prefix, prefix_k, prefix_v);
-        if (out != nullptr) {
-            return ggml_reshape_3d(ctx, out, d_head * n_head, L_q, N);  // [N, L_q, C]
-        }
+                                           sparse_exact_prefix, pk, pv);
+        return out != nullptr ? ggml_reshape_3d(ctx, out, d_head * n_head, L_q, N) : nullptr;  // [N, L_q, C]
+    };
+    if (auto out = try_cuda_attention(prefix_k, prefix_v); out != nullptr) {
+        return out;
     }
 #else
     (void)sparse_exact_prefix;
@@ -824,6 +828,11 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         k   = ggml_concat(ctx, prefix_k, k, 1);
         v   = ggml_concat(ctx, prefix_v, v, skip_reshape ? 2 : 1);
         L_k = k->ne[1];
+#ifndef SD_USE_UPSTREAM_GGML
+        if (auto out = try_cuda_attention(nullptr, nullptr); out != nullptr) {
+            return out;
+        }
+#endif
     }
 
     if (!skip_reshape) {
