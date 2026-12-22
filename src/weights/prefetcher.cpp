@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "weights/device_residency_manager.h"
 
@@ -56,6 +57,9 @@ namespace sd::weights {
         current_[session] = current;
 
         std::unordered_set<ggml_tensor*> seen(segments[current].begin(), segments[current].end());
+        const bool prime_readers = current == 0 && !host_pool_.empty() && memory.compute_backend &&
+                                   sd_backend_is_amd_vulkan(ggml_backend_get_device(memory.compute_backend));
+        size_t streaming_reads = 0;
         bool next = true;
         for (size_t segment = current + 1; segment < segments.size(); ++segment) {
             if (segments[segment].empty())
@@ -67,6 +71,13 @@ namespace sd::weights {
             }
             if (!tensors.empty())
                 schedule_segment({session, segment}, memory, tensors, segments, next);
+            // Start both readers from the warm pool. Allocating the rest of the
+            // Vulkan host buffers here can stall submission after a short prelude.
+            if (prime_readers && !next) {
+                const auto job = jobs_.find({session, segment});
+                if (job != jobs_.end() && job->second->streams_file() && ++streaming_reads == 2)
+                    break;
+            }
             // Even a fully resident segment provides a compute window for the following upload.
             next = false;
         }
