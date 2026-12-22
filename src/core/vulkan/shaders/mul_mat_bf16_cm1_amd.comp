@@ -28,6 +28,8 @@ layout(binding = 2, std430) writeonly buffer Output {
 // Each uvec4 holds eight BF16 values. Pad the LDS rows by one vector so
 // neighboring rows of a cooperative load hit different banks.
 layout(constant_id = 0) const uint VECTORS = 4;
+layout(constant_id = 1) const bool SWIGLU  = false;
+const uint TILE_COLS                       = SWIGLU ? 64 : 128;
 const uint PITCH                           = VECTORS + 1;
 const uint LOADS                           = VECTORS / 2;
 shared uvec4 tile_a[128 * PITCH];
@@ -40,9 +42,9 @@ void main() {
     const uint count    = min(8u, gl_NumWorkGroups.y - first);
     const uint index    = gl_WorkGroupID.y % 8 * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     const uint row_base = (first + index % count) * 128;
-    const uint col_base = index / count * 128;
+    const uint col_base = index / count * TILE_COLS;
     const uint wave_row = gl_SubgroupID / 2 * 64;
-    const uint wave_col = gl_SubgroupID % 2 * 64;
+    const uint wave_col = gl_SubgroupID % 2 * (TILE_COLS / 2);
 
     const uint stride = p.k / 8;
     const uint vec    = gl_LocalInvocationIndex % VECTORS;
@@ -53,7 +55,8 @@ void main() {
     [[unroll]] for (uint i = 0; i < LOADS; ++i) {
         const uint row = line + i * (256 / VECTORS);
         offset_a[i]    = min(row_base + row, p.rows - 1) * stride + vec;
-        offset_w[i]    = (col_base + row) * stride + vec;
+        const uint col = SWIGLU ? row % 64 + row / 64 * p.cols : row;
+        offset_w[i]    = (col_base + col) * stride + vec;
         next_a[i]      = activations[offset_a[i]];
         next_w[i]      = weights[offset_w[i]];
     }
@@ -82,7 +85,9 @@ void main() {
             coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[4];
             [[unroll]] for (uint i = 0; i < 4; ++i) {
                 coopMatLoad(a[i], tile_a, (wave_row + i * 16) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(b[i], tile_w, (wave_col + i * 16) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                // Pair each wave's gate columns with the same columns in the up projection.
+                const uint col = SWIGLU ? i % 2 * 16 + i / 2 * 64 : i * 16;
+                coopMatLoad(b[i], tile_w, (wave_col + col) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
             }
             [[unroll]] for (uint m = 0; m < 4; ++m) {
                 [[unroll]] for (uint n = 0; n < 4; ++n) {
@@ -94,8 +99,14 @@ void main() {
 
     [[unroll]] for (uint m = 0; m < 4; ++m) {
         const uint row = row_base + wave_row + m * 16;
-        [[unroll]] for (uint n = 0; n < 4; ++n) {
+        [[unroll]] for (uint n = 0; n < TILE_COLS / 32; ++n) {
             const uint col = col_base + wave_col + n * 16;
+            if (SWIGLU) {
+                [[unroll]] for (int i = 0; i < sums[m * 4 + n].length(); ++i) {
+                    const float gate   = sums[m * 4 + n][i];
+                    sums[m * 4 + n][i] = gate / (1.0 + exp(-gate)) * sums[m * 4 + n + 2][i];
+                }
+            }
             if (row + 16 <= p.rows) {
                 coopMatStore(sums[m * 4 + n], result, row * p.cols + col, p.cols, gl_CooperativeMatrixLayoutRowMajor);
             } else if (row < p.rows) {

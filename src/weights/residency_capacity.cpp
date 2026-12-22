@@ -51,8 +51,20 @@ namespace sd::weights {
                                    sd_backend_is(request.compute_backend, "Vulkan") &&
                                    ggml_backend_dev_type(initial.pools.front().device) == GGML_BACKEND_DEVICE_TYPE_GPU;
         for (const auto& block : candidates) {
-            if (!evict_compute_backend_block(block, prefetch_buffer, &protected_weights))
+            // Storage blocks are freed through the backend, unlike staging blocks
+            // which can hand off their buffer directly. Reclaim the exact allocation
+            // before the next capacity check trims the pool.
+            const bool reuse = track_release && block.action != ReclaimAction::Drop && prefetch_buffer &&
+                               !prefetch_buffer->buffer && prefetch_buffer->bytes == block.bytes;
+            if (reuse)
+                sd_backend_set_buffer_cache_limit(initial.pools.front().device, block.bytes);
+            if (!evict_compute_backend_block(block, prefetch_buffer, &protected_weights)) {
+                if (reuse)
+                    trim_buffer_pool(request, required_params);
                 continue;
+            }
+            if (reuse && !prefetch_buffer->buffer)
+                prefetch_buffer->buffer.reset(sd_backend_try_alloc_buffer_from_cache(prefetch_buffer->type, block.bytes));
             const auto current = capacity();
             if (current.fits(true))
                 return AllocStatus::Success;
@@ -571,6 +583,15 @@ namespace sd::weights {
 
         // A split allocation uses one margin across all participating devices.
         demand.safety_margin = reserve_block && !snapshots.empty() ? MAX_WEIGHT_BLOCK_BYTES : 512ULL * 1024 * 1024;
+        // Two large uploads can be in flight on AMD Vulkan even when the next
+        // buffer is handed off in place and skips the allocation margin.
+        if (reserve_block && snapshots.size() == 1 && request.prefetch_buffer &&
+            request.prefetch_buffer->bytes > MAX_WEIGHT_BLOCK_BYTES / 2 &&
+            sd_backend_is_amd_vulkan(snapshots.front().device)) {
+            auto& device       = snapshots.front();
+            const size_t limit = device.total_bytes - 2 * std::min(request.prefetch_buffer->bytes, MAX_WEIGHT_BLOCK_BYTES);
+            device.limit       = device.limit ? std::min(device.limit, limit) : limit;
+        }
         auto result = evaluate_capacity(demand, snapshots);
         for (const auto& item : snapshots) {
             if (log_details) {
