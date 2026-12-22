@@ -90,6 +90,7 @@ namespace sd::weights {
         PendingTransfer transfer;
         bool wait_on_device = false;
         bool ready_file = false;
+        std::mutex reader_wait;
         std::vector<StagedBuffer> buffers;
 
         UploadGroup(PrefetchSource source, ggml_backend_t backend, ggml_backend_t queue)
@@ -519,25 +520,38 @@ namespace sd::weights {
             if (!ok)
                 return false;
             const auto read_us = ggml_time_us() - start;
-            size_t submitted = 0;
-            {
-                std::lock_guard<std::mutex> lock(upload_mutex_);
-                host_->ready = true;
-                for (const auto& group : uploads_) {
-                    if (group->source == PrefetchSource::File) {
-                        for (const auto& staging : group->buffers)
-                            if (staging.previous_read)
-                                ggml_backend_event_synchronize(staging.previous_read.get());
-                        uploader.submit(group->transfer, upload_copies(*group));
-                        for (const auto& staging : group->buffers)
-                            submitted += staging.block->staged_tensors.size();
-                    }
-                }
-            }
+            const auto submitted = submit_file_upload(uploader);
             LOG_DEBUG("weight prefetch prefetched %.2f MiB from model files in %.2f ms (%zu tensors, %zu early uploads)",
                       bytes / (1024.0 * 1024.0), read_us / 1000.0, size_t(count), submitted);
             return true;
         });
+    }
+
+    size_t PrefetchJob::submit_file_upload(WeightTransfer& uploader) {
+        std::unique_lock<std::mutex> lock(upload_mutex_);
+        host_->ready = true;
+        const auto file = std::find_if(uploads_.begin(), uploads_.end(), [](const auto& group) {
+            return group->source == PrefetchSource::File;
+        });
+        if (file == uploads_.end())
+            return 0;
+
+        // prepare_uploads creates one destination for the entire file batch.
+        auto* group = file->get();
+        auto& staging = group->buffers.front();
+        if (staging.previous_read) {
+            // A revocation can detach this group during the wait. Only its
+            // destruction must wait for the reader to stop using the buffer.
+            std::lock_guard<std::mutex> wait(group->reader_wait);
+            lock.unlock();
+            ggml_backend_event_synchronize(staging.previous_read.get());
+            staging.previous_read.reset();
+            lock.lock();
+            if (std::none_of(uploads_.begin(), uploads_.end(), [group](const auto& item) { return item.get() == group; }))
+                return 0;
+        }
+        uploader.submit(group->transfer, upload_copies(*group));
+        return staging.block->staged_tensors.size();
     }
 
     std::vector<ggml_tensor*> PrefetchJob::file_uploads(const PrefetchPolicy& policy, PrefetchBuffer* reuse) const {
@@ -911,20 +925,30 @@ namespace sd::weights {
     }
 
     bool PrefetchJob::drop_uploads(const std::function<bool(const UploadGroup&)>& matches) {
-        std::lock_guard<std::mutex> lock(upload_mutex_);
-        bool released = false;
-        for (auto it = uploads_.begin(); it != uploads_.end();) {
-            if (!matches(**it)) {
-                ++it;
-                continue;
+        std::unique_ptr<UploadGroup> file, resident;
+        {
+            std::lock_guard<std::mutex> lock(upload_mutex_);
+            for (auto it = uploads_.begin(); it != uploads_.end();) {
+                if (!matches(**it)) {
+                    ++it;
+                    continue;
+                }
+                auto& removed = (*it)->source == PrefetchSource::File ? file : resident;
+                removed = std::move(*it);
+                it = uploads_.erase(it);
             }
-            const bool resident = (*it)->source == PrefetchSource::Resident;
-            it = uploads_.erase(it);
-            if (resident)
-                erase_entries(PrefetchSource::Resident);
-            released = true;
         }
-        return released;
+        if (resident) {
+            // The transfer may still be reading merged weights held by entries_.
+            WeightTransfer::wait(resident->transfer);
+            std::lock_guard<std::mutex> lock(upload_mutex_);
+            erase_entries(PrefetchSource::Resident);
+        }
+        if (file) {
+            // Join only the reader of the detached destination, outside upload_mutex_.
+            std::lock_guard<std::mutex> wait(file->reader_wait);
+        }
+        return file || resident;
     }
 
     bool PrefetchJob::has_completed_host_read() const { return host_ && !host_->read.pending(); }

@@ -154,6 +154,7 @@ namespace sd::weights {
 
         bool prepare_resident(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan, PrefetchBuffer& buffer);
         void prepare_file(PrefetchPolicy& policy, PrefetchResources resources, const PrefetchPlan& plan);
+        size_t submit_file_upload(WeightTransfer& uploader);
         std::vector<WeightTransfer::Copy> upload_copies(const UploadGroup& group);
         bool wait_host();
         bool adopt_storage(WeightStore& store, const PrefetchPolicy& policy, ggml_backend_buffer_t buffer, const LoadedTensors& tensors);
