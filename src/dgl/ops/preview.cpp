@@ -21,8 +21,7 @@ namespace sd::dgl::ops {
         auto shape = latents.shape();
         shape[0]   = std::max<int64_t>(1, shape[0] / factor);
         shape[1]   = std::max<int64_t>(1, shape[1] / factor);
-        // Plain bilinear reads two samples per axis, which covers every input only up to a factor of 2.
-        return sd::ops::interpolate(latents, std::move(shape), sd::ops::InterpolateMode::Bilinear, false, factor > 2);
+        return sd::ops::interpolate(latents, std::move(shape), sd::ops::InterpolateMode::Bilinear, false, true);
     }
 
     static void preview_image(int step, const Tensor<float>& latents, SDVersion version, preview_t preview_mode, models::VAE* decoder, int downsample, RunEvents& events, bool is_noisy) {
@@ -129,6 +128,10 @@ namespace sd::dgl::ops {
 
         if (decoder && (preview_mode == PREVIEW_VAE || preview_mode == PREVIEW_TAE)) {
             auto vae_latents = decoder->dit_to_vae_latents(_latents);
+            if (vae_latents.empty()) {
+                LOG_ERROR("preview latent conversion failed at step %d", step);
+                return;
+            }
             if (downsample > 1)
                 vae_latents = downsample_preview_latent(vae_latents, downsample);
             auto decoded = decoder->first_stage_model->decode(decoder->n_threads, vae_latents, decoder->vae_tiling_params, is_video,
