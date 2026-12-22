@@ -72,6 +72,8 @@ public:
     size_t size() const { return size_; }
     bool copy_data(void* buf, size_t n, size_t offset) const;
 
+    static size_t page_size();
+
 protected:
     MmapWrapper(void* data, size_t size)
         : data_(data), size_(size) {}
