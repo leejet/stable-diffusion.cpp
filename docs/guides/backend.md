@@ -187,10 +187,11 @@ accepted, subject to the byte checks and configured budgets. Other backends use
 the cap instead of treating such reports as zero free memory. These estimates
 can trigger segmentation, buffer reclamation, or a switch to synchronous loading.
 Multi-GPU layer splitting can plan using the devices' total capacities when
-their current free memory does not leave room for the layout. Required
-allocations within the configured VRAM limit are attempted if the
-estimate still falls short. The warning includes the estimated budget and the
-tracked weight and runtime allocations.
+their current free memory does not leave room for the layout. If the estimate
+still falls short after reclamation, LoRA merging retries with fewer targets
+per graph or fewer weights held on the device. For ordinary weight loads and
+the final attempt to merge a single target and its optional scale, the runtime
+logs a warning and tries the allocation if it fits the configured VRAM limit.
 With `--mmap`, device-backed mappings count toward these budgets at their full
 mapped-file size, once per device buffer even when multiple parameter blocks
 share it. Mappings retained in the loader cache continue to count.

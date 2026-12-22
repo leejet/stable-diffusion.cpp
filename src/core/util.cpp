@@ -148,6 +148,12 @@ private:
     HANDLE hmapping_;
 };
 
+size_t MmapWrapper::page_size() {
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+}
+
 std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, Mode mode) {
     const bool writable = mode == Mode::CopyOnWrite;
     void* mapped_data   = nullptr;
@@ -270,6 +276,10 @@ private:
     int fd_;
     bool drop_cache_;
 };
+
+size_t MmapWrapper::page_size() {
+    return static_cast<size_t>(sysconf(_SC_PAGESIZE));
+}
 
 std::unique_ptr<MmapWrapper> MmapWrapper::create(const std::string& filename, Mode mode) {
     int file_descriptor = open(filename.c_str(), O_RDONLY);
