@@ -53,15 +53,6 @@ namespace SeedVR2 {
                 for (int i = 1; i < kt; ++i)
                     spatial = ggml_add(c, spatial, ggml_ext_slice(ctx, w, 1, i, i + 1, false));
                 w = ggml_cast(c, ggml_reshape_4d(c, spatial, kw, kh, 1, in_channels * out_channels), GGML_TYPE_F16);
-                if (ctx->conv2d_direct_enabled) {
-                    w = ggml_reshape_4d(c, w, kw, kh, in_channels, out_channels);
-                    x = ggml_reshape_4d(c, ggml_ext_cont(ctx, x), x->ne[0], x->ne[1], in_channels, 1);
-                    x = ggml_ext_conv_2d(ctx, x, w, bias ? params["bias"] : nullptr,
-                                         std::get<2>(stride), std::get<1>(stride),
-                                         std::get<2>(padding), std::get<1>(padding),
-                                         std::get<2>(dilation), std::get<1>(dilation), true);
-                    return ggml_reshape_4d(c, x, x->ne[0], x->ne[1], 1, out_channels);
-                }
                 return ggml_ext_conv_3d(ctx, x, w, bias ? params["bias"] : nullptr, in_channels,
                                         std::get<2>(stride), std::get<1>(stride), std::get<0>(stride),
                                         std::get<2>(padding), std::get<1>(padding), 0,

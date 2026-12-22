@@ -483,6 +483,26 @@ ggml_tensor* ggml_ext_conv_2d(GGMLRunnerContext* runner_ctx,
     return x;
 }
 
+// True if the backend supports every node of the graph that produces root. The walk stops at x and w.
+static bool ggml_ext_graph_supported(ggml_backend_t backend, ggml_tensor* root, ggml_tensor* x, ggml_tensor* w) {
+    std::vector<ggml_tensor*> nodes{root};
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        auto node = nodes[i];
+        if (node == x || node == w) {
+            continue;
+        }
+        if (!ggml_backend_supports_op(backend, node)) {
+            return false;
+        }
+        for (auto source : node->src) {
+            if (source != nullptr) {
+                nodes.push_back(source);
+            }
+        }
+    }
+    return true;
+}
+
 ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
                               ggml_tensor* x,
                               ggml_tensor* w,
@@ -507,7 +527,10 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
         auto x2 = ggml_reshape_4d(ctx, ggml_ext_cont(runner_ctx, x), x->ne[0], x->ne[1], IC, 1);
         auto w2 = ggml_reshape_4d(ctx, w, w->ne[0], w->ne[1], IC, w->ne[3] / IC);
         x2      = ggml_ext_conv_2d(runner_ctx, x2, w2, b, s0, s1, p0, p1, d0, d1, runner_ctx->conv2d_direct_enabled, false, false, scale);
-        return ggml_reshape_4d(ctx, x2, x2->ne[0], x2->ne[1], 1, w->ne[3] / IC);
+        // Take the full-frame 2D convolution only if the backend supports the whole graph.
+        if (backend == nullptr || ggml_ext_graph_supported(backend, x2, x, w)) {
+            return ggml_reshape_4d(ctx, x2, x2->ne[0], x2->ne[1], 1, w->ne[3] / IC);
+        }
     }
     if (scale != 1.f) {
         x = ggml_ext_scale(runner_ctx, x, scale);
@@ -534,21 +557,7 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
         auto convolution = ggml_conv_3d(ctx, w, x, IC, s0, s1, s2, p0, p1, p2, d0, d1, d2);
         if (backend != nullptr) {
             // im2col can support large buffers that its reshape/GEMM consumers cannot.
-            std::vector<ggml_tensor*> nodes{convolution};
-            bool supported = true;
-            for (size_t i = 0; i < nodes.size() && supported; ++i) {
-                auto node = nodes[i];
-                if (node == x || node == w) {
-                    continue;
-                }
-                supported = ggml_backend_supports_op(backend, node);
-                for (auto source : node->src) {
-                    if (source != nullptr) {
-                        nodes.push_back(source);
-                    }
-                }
-            }
-            if (!supported) {
+            if (!ggml_ext_graph_supported(backend, convolution, x, w)) {
                 int64_t OC    = w->ne[3] / IC;
                 int64_t N     = x->ne[3] / IC;
                 auto fallback = ggml_conv_3d_direct(ctx, w, x, s0, s1, s2, p0, p1, p2, d0, d1, d2, (int)IC, (int)N, (int)OC);
