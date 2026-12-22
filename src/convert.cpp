@@ -491,13 +491,18 @@ static bool stream_tensor_data(ModelLoader& model_loader,
                 }
 
                 std::string write_error;
-                const bool written = job.info.is_int8()
-                                         ? write_int8_export(writer, output_file, job, &write_error)
-                                         : writer.write_tensor(output_file,
-                                                               job.info.plan_index,
-                                                               job.data.empty() ? nullptr : job.data.data(),
-                                                               job.data.size(),
-                                                               &write_error);
+                bool written = false;
+                try {
+                    written = job.info.is_int8()
+                                  ? write_int8_export(writer, output_file, job, &write_error)
+                                  : writer.write_tensor(output_file,
+                                                        job.info.plan_index,
+                                                        job.data.empty() ? nullptr : job.data.data(),
+                                                        job.data.size(),
+                                                        &write_error);
+                } catch (const std::exception& e) {
+                    write_error = e.what();
+                }
                 if (!written) {
                     release_memory(tensor_bytes);
                     fail(write_error.empty() ? "streaming conversion write failed" : write_error);
@@ -579,7 +584,8 @@ static bool export_loaded_model(ModelLoader& model_loader,
     bool success = collect_tensors_for_export(model_loader, type, type_rules, tensors);
     std::string error;
     if (success && !output_is_safetensors &&
-        std::any_of(tensors.begin(), tensors.end(), [](const TensorExportInfo& info) { return info.is_int8(); })) {
+        (type == GGML_TYPE_I8 ||
+         std::any_of(tensors.begin(), tensors.end(), [](const TensorExportInfo& info) { return info.is_int8(); }))) {
         error   = "INT8 ConvRot (--type i8) is a safetensors format: give an output path ending in .safetensors";
         success = false;
     }
