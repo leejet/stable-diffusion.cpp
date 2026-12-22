@@ -22,6 +22,7 @@ namespace sd::dgl::models {
         bool eager_load                = false;
         bool disable_prefetch          = false;
         bool disable_segmented_compute = false;
+        bool force_segmented_compute   = false;
         std::shared_ptr<BackendProbeCache> backend_probes;
         std::shared_ptr<FamilyProbeCache> family_probes;
         bool defer_initialization = false;

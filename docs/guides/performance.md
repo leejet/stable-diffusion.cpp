@@ -253,7 +253,7 @@ copy. The runner queues the current segment's computation before filling the
 slots for the next segment. If it cannot allocate staging memory, uploads
 from pageable RAM may block.
 
-When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom, it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute. On devices that support asynchronous transfer, the runner can upload weights for the next segment with parameters while the current segment computes. No opt-in streaming flag is required.
+When a graph has cut markers and its missing weights plus incremental compute workspace exceed the available device headroom — or when `--force-segmented-compute` is set — it runs its fixed segment list in order. An existing monolithic workspace can be reused without a new allocation. An explicit `--max-vram` budget includes resident managed weights, compute and cache buffers registered by runners sharing the device, and ggml's idle buffer pool. The current segment's weights are pinned during compute. On devices that support asynchronous transfer, the runner can upload weights for the next segment with parameters while the current segment computes. No opt-in streaming flag is required.
 
 During segmented execution, `Weights ready` shows how far the graph can run
 in order with weights already prepared or available for compute. Each graph
@@ -291,6 +291,7 @@ weights and workspace still checks the managed budget.
 - `--max-ram <GiB>` caps host memory used by managed weight buffers in `sd-cli` and `sd-server`, including DGL runs. Use a nonnegative value. `0` disables the explicit cap. Temporary compute buffers are outside this budget.
 - `--disable-prefetch` disables asynchronous weight prefetch while retaining synchronous loading, eviction, and segmented execution.
 - `--disable-segmented-compute` forces monolithic graph execution for diagnostics or compatibility, even when the automatic memory check would select segments.
+- `--force-segmented-compute` runs graphs with cut markers segment by segment even when the whole graph fits in memory. Each segment is a separate GPU submission, which keeps long-running jobs (for example multi-megapixel diffusion steps on AMD Vulkan) under driver watchdog timeouts; it can be slower than monolithic execution. The two flags cannot be combined. It applies to single-backend GPU execution; CPU and multi-device layer-split runs already have their own submission boundaries.
 
 Single-device monolithic execution also reclaims unpinned weight replicas before
 loading weights or allocating compute workspace, including graphs without cut

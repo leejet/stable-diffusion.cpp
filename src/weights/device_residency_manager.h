@@ -169,6 +169,7 @@ public:
     virtual sd::weights::Residency& residency() = 0;
 
     virtual bool segmented_compute_enabled() const = 0;
+    virtual bool segmented_compute_forced() const { return false; }
     virtual bool prefetch_enabled() const          = 0;
     virtual size_t context_vram_limit(ggml_backend_t) const { return 0; }
 };

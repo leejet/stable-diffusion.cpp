@@ -576,6 +576,10 @@ ArgOptions SDContextParams::get_options() {
          "force monolithic graph execution even when automatic graph cutting is needed (defaults to false)",
          true, &disable_segmented_compute},
         {"",
+         "--force-segmented-compute",
+         "run graphs with cut markers segment by segment even when the whole graph fits; useful for long-running GPU jobs that can hit driver watchdog timeouts (defaults to false)",
+         true, &force_segmented_compute},
+        {"",
          "--eager-load",
          "read weights at model load as capacity allows; sd-server loads the startup model before listening (defaults to false)",
          true, &eager_load},
@@ -903,6 +907,11 @@ bool SDContextParams::validate(SDMode mode) {
         }
     }
 
+    if (disable_segmented_compute.value_or(false) && force_segmented_compute.value_or(false)) {
+        LOG_ERROR("error: --disable-segmented-compute and --force-segmented-compute cannot both be enabled\n");
+        return false;
+    }
+
     if (!to_context_opt()) {
         LOG_ERROR("%s", sd_get_last_error());
         return false;
@@ -990,6 +999,7 @@ std::string SDContextParams::to_string() const {
         << "  max_ram: \"" << max_ram << "\",\n"
         << "  disable_prefetch: " << disable_prefetch << ",\n"
         << "  disable_segmented_compute: " << disable_segmented_compute << ",\n"
+        << "  force_segmented_compute: " << force_segmented_compute << ",\n"
         << "  batched_cfg: " << batched_cfg << ",\n"
         << "  eager_load: " << eager_load << ",\n"
         << "  backend: \"" << backend << "\",\n"
@@ -1030,7 +1040,8 @@ bool SDContextParams::configure_dgl(sd_dgl_ctx_t* ctx) const {
            set("enable_mmap", enable_mmap) &&
            set("eager_load", eager_load) &&
            set("disable_prefetch", disable_prefetch) &&
-           set("disable_segmented_compute", disable_segmented_compute);
+           set("disable_segmented_compute", disable_segmented_compute) &&
+           set("force_segmented_compute", force_segmented_compute);
 }
 
 SDOptPtr SDContextParams::to_context_opt() {
@@ -1094,6 +1105,7 @@ SDOptPtr SDContextParams::to_context_opt() {
     opt.set_string("max_ram", max_ram);
     opt.set_bool("disable_prefetch", disable_prefetch);
     opt.set_bool("disable_segmented_compute", disable_segmented_compute);
+    opt.set_bool("force_segmented_compute", force_segmented_compute);
     opt.set_bool("batched_cfg", batched_cfg);
     opt.set_bool("eager_load", eager_load);
     opt.set_bool("run_once", run_once);

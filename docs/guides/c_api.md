@@ -499,6 +499,7 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `flash_attn` | `bool` | context |
 | `flash_attn_mode` | `string` | context |
 | `force_sdxl_vae_conv_scale` | `bool` | context |
+| `force_segmented_compute` | `bool` | context |
 | `fps` | `int` | video |
 | `height` | `int` | image, video |
 | `high_noise_diffusion_model_path` | `string` | context |

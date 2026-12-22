@@ -304,6 +304,9 @@ namespace sd::api {
         const auto apg               = sd::guidance::parse_adaptive_projected_guidance_args(image.sample_params.extra_sample_args);
         const bool use_apg           = sd::guidance::is_adaptive_projected_guidance_enabled(apg);
         const auto guidance_schedule = sd::guidance::parse_guidance_schedule(image.sample_params.extra_sample_args);
+        if (definition.version == VERSION_MINIMAX_H3_IMAGE &&
+            (use_apg || std::any_of(guidance_schedule.begin(), guidance_schedule.end(), [](float scale) { return scale != 1.f; })))
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "MiniMax-H3-Image requires CFG scale 1.0 and does not support APG or guidance schedules");
         auto guidance_options        = nlohmann::json::object();
         if (!guidance_schedule.empty())
             guidance_options["schedule"] = guidance_schedule;

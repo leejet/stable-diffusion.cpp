@@ -304,6 +304,7 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.boolean("diffusion_flash_attn", &sd::ContextConfig::diffusion_flash_attn);
     ctx.boolean("disable_prefetch", &sd::ContextConfig::disable_prefetch);
     ctx.boolean("disable_segmented_compute", &sd::ContextConfig::disable_segmented_compute);
+    ctx.boolean("force_segmented_compute", &sd::ContextConfig::force_segmented_compute);
     ctx.boolean("eager_load", &sd::ContextConfig::eager_load);
     ctx.array("embeddings", &sd::ContextConfig::embeddings, &sd::ContextConfig::embedding_count);
     ctx.string("embeddings_connectors_path", &sd::ContextConfig::embeddings_connectors_path);
@@ -893,6 +894,8 @@ sd_status_t sd::api::resolve(const sd_opt_t* params, Operation operation, OptCon
             return error(SD_STATUS_UNSUPPORTED, entry.first.c_str(), "parameter does not apply to this operation");
         spec->apply(entry.second, config);
     }
+    if (config.context.disable_segmented_compute && config.context.force_segmented_compute)
+        return error(SD_STATUS_INVALID_ARGUMENT, "force_segmented_compute", "disable_segmented_compute and force_segmented_compute cannot both be enabled");
     const auto& cache = operation == Video ? config.video.cache : config.image.cache;
     if ((operation == Image || operation == Video) && cache.mode != SD_CACHE_DISABLED && cache.start_percent >= cache.end_percent)
         return error(SD_STATUS_INVALID_ARGUMENT, "cache", "start_percent must precede end_percent");

@@ -1869,6 +1869,7 @@ argument for each selected module.
 | `eager_load` | `--eager-load` | Off |
 | `disable_prefetch` | `--disable-prefetch` | Off |
 | `disable_segmented_compute` | `--disable-segmented-compute` | Off |
+| `force_segmented_compute` | `--force-segmented-compute` | Off |
 | `linear_type` | `--linear-type` with `auto\|i8\|raw` or module assignments such as `dit=i8` | `auto` (currently equivalent to `raw`) |
 
 The context accepts a thread count from 1 to 4096 and boolean strings such as

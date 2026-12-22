@@ -56,6 +56,7 @@ namespace sd {
         max_vram                  = nullptr;
         disable_prefetch          = false;
         disable_segmented_compute = false;
+        force_segmented_compute   = false;
         batched_cfg               = true;
         eager_load                = false;
         enable_mmap               = false;

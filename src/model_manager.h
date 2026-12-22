@@ -59,6 +59,7 @@ private:
         std::set<ModelLoader::FileId> lora_sources_;
         SDVersion lora_version_          = VERSION_COUNT;
         bool segmented_compute_disabled_ = false;
+        bool segmented_compute_forced_   = false;
         bool prefetch_disabled_          = false;
         bool layer_split_                = false;
         // Devices a layer split spans; tensors move to them only when the first graph is built.
@@ -160,6 +161,9 @@ public:
     void set_segmented_compute_disabled(bool disabled) {
         default_resource_.segmented_compute_disabled_ = disabled;
     }
+    void set_segmented_compute_forced(bool forced) {
+        default_resource_.segmented_compute_forced_ = forced;
+    }
     void set_prefetch_disabled(bool disabled) { default_resource_.prefetch_disabled_ = disabled; }
     void set_enable_mmap(bool enable_mmap) { default_resource_.enable_mmap_ = enable_mmap; }
     void set_writable_mmap(bool writable_mmap) { default_resource_.writable_mmap_ = writable_mmap; }
@@ -230,6 +234,7 @@ public:
 
     Residency& residency() override { return residency_; }
     bool segmented_compute_enabled() const override { return !default_resource_.segmented_compute_disabled_; }
+    bool segmented_compute_forced() const override { return default_resource_.segmented_compute_forced_ && !default_resource_.segmented_compute_disabled_; }
     bool prefetch_enabled() const override { return !default_resource_.prefetch_disabled_; }
 };
 
@@ -283,6 +288,7 @@ public:
     }
     void set_enable_mmap(bool enabled) { resource().enable_mmap_ = enabled; }
     void set_segmented_compute_disabled(bool disabled) { resource().segmented_compute_disabled_ = disabled; }
+    void set_segmented_compute_forced(bool forced) { resource().segmented_compute_forced_ = forced; }
     void set_prefetch_disabled(bool disabled) { resource().prefetch_disabled_ = disabled; }
     void set_shared_weights(std::string key) { manager_->set_shared_weights(resource(), std::move(key)); }
     void set_split_buffer_type(ggml_backend_t backend, ggml_backend_buffer_type_t type, const std::vector<std::pair<ggml_backend_t, size_t>>& limits) {
@@ -312,6 +318,7 @@ public:
     std::shared_ptr<sd::ExecutionEngine> execution_engine() override { return manager_->execution_engine(); }
     Residency& residency() override { return manager_->residency(); }
     bool segmented_compute_enabled() const override { return !resource().segmented_compute_disabled_; }
+    bool segmented_compute_forced() const override { return resource().segmented_compute_forced_ && !resource().segmented_compute_disabled_; }
     bool prefetch_enabled() const override { return !resource().prefetch_disabled_; }
     size_t context_vram_limit(ggml_backend_t backend) const override { return manager_->max_vram_bytes(backend); }
 };
