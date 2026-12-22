@@ -238,6 +238,11 @@ floating-point checkpoint, for example the bf16 safetensors on Hugging Face:
   projections keep their source type. `--tensor-type-rules "<regex>=i8"` quantizes
   further linear weights; a rule with another type keeps a block weight out (the first
   matching rule wins).
+- A weight that the runtime reads as one fused tensor but the checkpoint stores in
+  parts (for example Diffusers `attn.to_q`, `to_k` and `to_v`, which become `qkv.weight`,
+  `qkv.weight.1` and `qkv.weight.2`) keeps its source type, parts and fused weight
+  alike, because the runtime expects one scale for the whole fused weight. This also
+  holds for an explicit `=i8` rule.
 - Weights whose input width is a multiple of 256 get the H256 rotation; others are
   written as plain `int8_tensorwise` without the `convrot` keys.
 - Quantization runs in F32: the rotation is sd.cpp's runtime rotation, the row scale

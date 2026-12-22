@@ -69,10 +69,46 @@ struct TensorExportJob {
     bool success = false;
 };
 
+// `<module>.weight.<n>` is a part of a weight the runtime registers as one fused tensor
+// (qkv from separate to_q, to_k, to_v): returns `<module>.weight`, or "" for any other name.
+static std::string split_weight_base(const std::string& name) {
+    const size_t dot = name.rfind('.');
+    if (dot == std::string::npos || dot + 1 == name.size() ||
+        name.find_first_not_of("0123456789", dot + 1) != std::string::npos) {
+        return "";
+    }
+    const std::string base = name.substr(0, dot);
+    return ends_with(base, ".weight") ? base : "";
+}
+
+// Source names of every weight that the name conversion splits into parts, the first part
+// and all the others. The runtime reads one scale for the whole fused weight, so such a
+// group is not exported as INT8.
+static std::set<std::string> find_split_weights(const String2TensorStorage& storage_map, SDVersion version) {
+    std::set<std::string> bases;
+    std::map<std::string, std::string> converted;
+    for (const auto& kv : storage_map) {
+        const std::string name = convert_tensor_name(kv.first, version);
+        const std::string base = split_weight_base(name);
+        if (!base.empty()) {
+            bases.insert(base);
+        }
+        converted.emplace(kv.first, name);
+    }
+    std::set<std::string> result;
+    for (const auto& kv : converted) {
+        if (bases.count(kv.second) != 0 || !split_weight_base(kv.second).empty()) {
+            result.insert(kv.first);
+        }
+    }
+    return result;
+}
+
 static ggml_type get_export_tensor_type(ModelLoader& model_loader,
                                         const TensorStorage& tensor_storage,
                                         ggml_type type,
-                                        const TensorTypeRules& tensor_type_rules) {
+                                        const TensorTypeRules& tensor_type_rules,
+                                        const std::set<std::string>& split_weights) {
     const std::string& name = tensor_storage.name;
     ggml_type tensor_type   = tensor_storage.type;
     ggml_type dst_type      = type;
@@ -88,6 +124,9 @@ static ggml_type get_export_tensor_type(ModelLoader& model_loader,
     }
 
     if (dst_type == GGML_TYPE_I8) {
+        if (split_weights.count(name) != 0) {
+            return tensor_storage.type;
+        }
         const bool convertible = explicit_rule || model_loader.tensor_should_be_converted(tensor_storage, GGML_TYPE_F16);
         return convertible && int8_export_eligible(tensor_storage, explicit_rule) ? GGML_TYPE_I8 : tensor_storage.type;
     }
@@ -129,11 +168,13 @@ static bool collect_tensors_for_export(ModelLoader& model_loader,
                                        std::vector<TensorExportInfo>& tensors) {
     tensors.clear();
     tensors.reserve(model_loader.get_tensor_storage_map().size());
+    const std::set<std::string> split_weights =
+        find_split_weights(model_loader.get_tensor_storage_map(), model_loader.get_sd_version());
     for (const auto& kv : model_loader.get_tensor_storage_map()) {
         const TensorStorage& tensor_storage = kv.second;
         TensorExportInfo info;
         info.storage = tensor_storage;
-        info.type    = get_export_tensor_type(model_loader, tensor_storage, type, tensor_type_rules);
+        info.type    = get_export_tensor_type(model_loader, tensor_storage, type, tensor_type_rules, split_weights);
         if (info.is_int8() && tensor_storage.ne[0] % INT8_CONVROT_GROUP == 0) {
             info.convrot_group = INT8_CONVROT_GROUP;
         }
@@ -148,6 +189,9 @@ static bool collect_tensors_for_export(ModelLoader& model_loader,
     if (int8_count > 0) {
         LOG_INFO("INT8 tensorwise: %zu linear weights, %zu of them with ConvRot H%d",
                  int8_count, convrot_count, INT8_CONVROT_GROUP);
+        if (!split_weights.empty()) {
+            LOG_INFO("%zu weights are parts of a fused weight and keep their source type", split_weights.size());
+        }
     }
     return true;
 }
@@ -170,6 +214,9 @@ static std::string int8_marker_json(int convrot_group) {
 }
 
 static std::string module_name_of_weight(const std::string& weight_name) {
+    if (!ends_with(weight_name, ".weight")) {
+        return weight_name;
+    }
     return weight_name.substr(0, weight_name.size() - std::string(".weight").size());
 }
 
@@ -547,6 +594,15 @@ static bool write_model_file_streaming(ModelLoader& model_loader,
                                        const std::map<std::string, ggml_tensor*>* mem,
                                        std::string* error) {
     std::vector<TensorWritePlan> plans = tensor_write_plans_from_export_infos(tensors, convert_name, model_loader.get_sd_version());
+    std::set<std::string> output_names;
+    for (const auto& plan : plans) {
+        if (!output_names.insert(plan.name).second) {
+            if (error != nullptr) {
+                *error = "duplicate output tensor name '" + plan.name + "'";
+            }
+            return false;
+        }
+    }
     if (!writer.write_metadata(output_path, plans, error)) {
         return false;
     }
@@ -675,15 +731,16 @@ static bool load_model_into_memory(ModelLoader& model_loader,
         return false;
     }
 
-    const SDVersion version  = model_loader.get_sd_version();
-    ModelLoader merge_loader = model_loader;
+    const SDVersion version                   = model_loader.get_sd_version();
+    const std::set<std::string> split_weights = find_split_weights(storage_map, version);
+    ModelLoader merge_loader                  = model_loader;
     merge_loader.convert_tensors_name();
 
     std::map<ModelComponent, std::map<std::string, ggml_tensor*>> groups;
     size_t total_bytes = 0;
     for (const auto& [name, storage] : storage_map) {
         ggml_type load_type         = storage.type;
-        const ggml_type export_type = get_export_tensor_type(model_loader, storage, output_type, type_rules);
+        const ggml_type export_type = get_export_tensor_type(model_loader, storage, output_type, type_rules, split_weights);
         const bool quant_src        = ggml_is_quantized(storage.type);
         const bool quant_dst        = ggml_is_quantized(export_type);
         const bool half_src         = storage.type == GGML_TYPE_F16 || storage.type == GGML_TYPE_BF16;
