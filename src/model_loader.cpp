@@ -246,11 +246,8 @@ bool ModelLoader::parse_file(const std::string& file_path, const std::string& pr
 }
 
 void ModelLoader::convert_tensors_name(SDVersion version) {
-    if (version_ == VERSION_COUNT && version != VERSION_COUNT) {
+    if (version_ == VERSION_COUNT && version != VERSION_COUNT)
         version_ = version;
-    } else if (version_ == VERSION_COUNT) {
-        version_ = get_sd_version();
-    }
     if (names_converted_) {
         return;
     }
