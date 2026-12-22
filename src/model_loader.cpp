@@ -972,7 +972,7 @@ void ModelLoader::process_model_files(bool enable_mmap, bool writable_mmap) {
         if (enable_mmap && !is_zip) {
             sd::require_file_access(file_path, SD_DGL_FILE_READ_MODEL);
             LOG_VERBOSE("using mmap for I/O");
-            std::unique_ptr<MmapWrapper> mmapped = MmapWrapper::create(file_path, writable_mmap);
+            auto mmapped = MmapWrapper::create(file_path, writable_mmap ? MmapWrapper::Mode::CopyOnWrite : MmapWrapper::Mode::ReadOnly);
             if (mmapped) {
                 uint8_t* mmap_data             = static_cast<uint8_t*>(mmapped->writable_data());
                 ggml_backend_buffer_t buf_mmap = ggml_backend_cpu_buffer_from_ptr(mmap_data, mmapped->size());
@@ -1323,6 +1323,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
         bool is_zip = fdata.is_zip;
 
         std::shared_ptr<MmapWrapper> mmapped = fdata.mmapped;
+        if (!mmapped && enable_mmap && target_tensor_names && !is_zip) {
+            mmapped = MmapWrapper::create(file_path, MmapWrapper::Mode::OnDemand);
+        }
 
         int n_threads = is_zip ? 1 : std::min(num_threads_to_use, (int)tensors_to_process.size());
         if (n_threads < 1) {
