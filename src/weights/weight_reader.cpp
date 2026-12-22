@@ -182,7 +182,9 @@ namespace sd::weights {
             }
             target.loader = source->second.get();
             target.file = 0;
-            target.use_mmap = readers == nullptr;
+            // Interleaved faults on a shared mapping can starve the upload queue.
+            // Give parallel readers independent file streams for read-ahead.
+            target.use_mmap = readers == nullptr && read.threads == 1;
             if (target.sources) {
                 snapshot->sources.push_back(*target.sources);
                 target.sources = &snapshot->sources.back();

@@ -383,8 +383,10 @@ the configured memory limits. Reads that share a model loader stay on one
 queue. With an explicit RAM budget, speculative next-model reads yield
 when the remaining space is at most 2 GiB or the current
 component exceeds its storage budget. CPU-offloaded originals count
-against RAM alone. Detached segment reads can use a temporary read-only
-mapping. On Linux these mappings ignore `SD_MMAP_FLAGS` so that
+against RAM alone. Multithreaded segment reads use a separate file stream
+per worker so the OS can track read-ahead independently. Single-threaded
+segment reads can use a temporary read-only mapping.
+On Linux these mappings ignore `SD_MMAP_FLAGS` so that
 reading one segment does not preload or evict
 the entire file. A failed mapping falls back to ordinary file reads.
 
@@ -397,8 +399,14 @@ their allocations directly to later uploads.
 Unused host buffers return to a pool with their registrations. The pool
 holds at most two full batches' worth of idle buffers. Idle buffers
 still count against the RAM limit and can be reclaimed before active
-prefetches. The pool is cleared at phase changes and teardown. An upload
-can also reuse an evicted device block after its last reader finishes.
+prefetches. The pool is cleared at phase changes and teardown.
+
+On AMD Vulkan, if the host pool has buffers from the previous pass,
+the first segment schedules the next segment as usual and queues up to
+two more streaming reads. The next segment resumes normal read-ahead
+so the CPU can allocate more buffers while the GPU computes.
+
+An upload can also reuse an evicted device block after its last reader finishes.
 If the next segment already has a streaming upload and the following
 batch is ready, the scheduler can reserve a second upload. This lets
 a slow copy span two compute windows without canceling the first upload.
