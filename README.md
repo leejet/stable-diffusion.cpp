@@ -183,7 +183,7 @@ Start the server:
 ./bin/sd-server --model-dir ../models
 ```
 
-Open <http://127.0.0.1:1234/>, choose **SD 1.x** in **Recipe**, select the
+Open <http://127.0.0.1:8368/>, choose **SD 1.x** in **Recipe**, select the
 checkpoint, and click **Load models**. Enter a prompt and click **Generate**.
 See the [Web UI guide](./examples/server/README.md#web-ui) for the full workflow.
 
