@@ -1769,7 +1769,7 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
 
     if (sd_version_uses_flux2_vae(version) && version != VERSION_SEFI_IMAGE &&
         (starts_with(name, "tae.decoder.") || starts_with(name, "tae.encoder."))) {
-        return convert_tiny_flux2_tae_name(name);
+        name = convert_tiny_flux2_tae_name(name);
     }
 
     bool is_lora                             = false;

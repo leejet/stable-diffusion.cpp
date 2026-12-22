@@ -36,10 +36,13 @@ the 32-channel FLUX.2 VAE latent space shared by FLUX.2 and FLUX.3 models.
 the TAEF2 decoder (the encoder is unchanged) for FLUX.3 Klein latents, at
 2.68M parameters versus roughly 84M for the full VAE. Its raw TAESD-format
 tensor names are accepted directly; no conversion is needed. Replace
-`--vae PATH` with `--taesd tiny_klein3_v2.safetensors` in the
+`--vae PATH` with `--taesd ../models/vae/tiny_klein3_v2.safetensors` on
+Linux/macOS, or `--taesd ..\models\vae\tiny_klein3_v2.safetensors` on Windows
+PowerShell, in the
 [FLUX.2 examples](flux2.md) or
 [FLUX.3 examples](flux3.md). Any model that uses the FLUX.2 VAE latent space
-can load these files; output quality is verified for FLUX.2 and FLUX.3. In
+can load these files; model loading and synthetic CPU encode/decode
+round-trips have been checked, but generation quality was not evaluated. In
 DGL, pass the diffusion model's family (for example `flux2_klein` or
 `flux3_klein`):
 
