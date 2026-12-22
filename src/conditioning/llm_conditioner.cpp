@@ -65,14 +65,14 @@ struct LLMEmbedder : public Conditioner {
         : version(version) {
         if (!tokenizers.has(TokenizerConfig::MAIN)) {
             if (sd_version_is_lens(version)) {
-                throw std::runtime_error("Lens requires an external GPT-OSS tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
+                throw std::runtime_error("Lens requires a GPT-OSS tokenizer.json (or a GGUF with embedded tokenizer metadata); pass --tokenizer FILE or set the tokenizer context option");
             }
-            if (sd_version_is_pid(version)) {
-                throw std::runtime_error("PiD requires an external Gemma 2 tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
+            if (sd_version_is_pid(version) && !tokenizers.has_gemma()) {
+                throw std::runtime_error("PiD requires a Gemma 2 tokenizer.json (or a GGUF with embedded tokenizer metadata); pass --tokenizer FILE or set the tokenizer context option");
             }
-            if (version == VERSION_MOSS_IMAGE) {
-                throw std::runtime_error("MOSS-Image requires the official Qwen3.5 tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
-            }
+        }
+        if (version == VERSION_MOSS_IMAGE && !tokenizers.has(TokenizerConfig::MAIN)) {
+            throw std::runtime_error("MOSS-Image requires the official Qwen3.5 tokenizer.json (or a GGUF with embedded tokenizer metadata); pass --tokenizer FILE or set the tokenizer context option");
         }
         LLM::LLMArch arch = LLM::LLMArch::QWEN2_5_VL;
         if (version == VERSION_FLUX2) {
@@ -152,6 +152,9 @@ struct LLMEmbedder : public Conditioner {
             pad_id = 248044;
         }
         tokenizer = tokenizers.create(TokenizerConfig::MAIN, llm->config.vocab_size, pad_id);
+        if (!tokenizer && sd_version_is_pid(version) && tokenizers.has_gemma()) {
+            tokenizer = std::make_shared<GemmaTokenizer>(tokenizers.gemma_merges(), tokenizers.gemma_vocab_json());
+        }
         if (!tokenizer) {
             if (arch == LLM::LLMArch::MISTRAL_SMALL_3_2 || arch == LLM::LLMArch::MINISTRAL_3_3B) {
                 tokenizer = std::make_shared<MistralTokenizer>();
