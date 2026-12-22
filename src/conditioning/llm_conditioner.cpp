@@ -65,14 +65,14 @@ struct LLMEmbedder : public Conditioner {
         : version(version) {
         if (!tokenizers.has(TokenizerConfig::MAIN)) {
             if (sd_version_is_lens(version)) {
-                throw std::runtime_error("Lens requires an external GPT-OSS tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
+                throw std::runtime_error("Lens requires a GPT-OSS tokenizer.json (or a GGUF with embedded tokenizer metadata); pass --tokenizer FILE or set the tokenizer context option");
             }
-            if (sd_version_is_pid(version)) {
-                throw std::runtime_error("PiD requires an external Gemma 2 tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
+            if (sd_version_is_pid(version) && !tokenizers.has_gemma()) {
+                throw std::runtime_error("PiD requires a Gemma 2 tokenizer.json (or a GGUF with embedded tokenizer metadata); pass --tokenizer FILE or set the tokenizer context option");
             }
-            if (version == VERSION_MOSS_IMAGE) {
-                throw std::runtime_error("MOSS-Image requires the official Qwen3.5 tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
-            }
+        }
+        if (version == VERSION_MOSS_IMAGE && !tokenizers.has(TokenizerConfig::MAIN)) {
+            throw std::runtime_error("MOSS-Image requires the official Qwen3.5 tokenizer.json (or a GGUF with embedded tokenizer metadata); pass --tokenizer FILE or set the tokenizer context option");
         }
         LLM::LLMArch arch = LLM::LLMArch::QWEN2_5_VL;
         if (version == VERSION_FLUX2) {
@@ -151,7 +151,49 @@ struct LLMEmbedder : public Conditioner {
         } else if (arch == LLM::LLMArch::QWEN3_5) {
             pad_id = 248044;
         }
-        tokenizer = tokenizers.create(TokenizerConfig::MAIN, llm->config.vocab_size, pad_id);
+        try {
+            tokenizer = tokenizers.create(TokenizerConfig::MAIN, llm->config.vocab_size, pad_id);
+        } catch (const std::exception& error) {
+            if (!tokenizers.paths()[TokenizerConfig::MAIN].empty()) {
+                throw;
+            }
+            // GPT-OSS, Gemma 2 (except PiD, which can use the reconstructed
+            // Gemma vocabulary below) and MOSS-Image have no built-in fallback
+            // appropriate for their embedding tables, so propagate embedded
+            // failures instead of silently using the Qwen2 tokenizer.
+            if (arch == LLM::LLMArch::GPT_OSS_20B || (arch == LLM::LLMArch::GEMMA2_2B && !(sd_version_is_pid(version) && tokenizers.has_gemma())) || version == VERSION_MOSS_IMAGE) {
+                throw;
+            }
+            LOG_WARN("embedded tokenizer is not usable for LLM embedder (%s); using the built-in tokenizer", error.what());
+        }
+        if (!tokenizer && sd_version_is_pid(version) && tokenizers.has_gemma()) {
+            std::shared_ptr<GemmaTokenizer> gemma;
+            try {
+                gemma = std::make_shared<GemmaTokenizer>(tokenizers.gemma_merges(), tokenizers.gemma_vocab_json());
+                // Register special tokens the metadata defines beyond the
+                // built-in Gemma list (e.g. Gemma 2's <2mass> and [@BOS@]).
+                for (const auto& special : tokenizers.gemma_special_tokens()) {
+                    if (!gemma->is_special_token(special)) {
+                        gemma->add_special_token(special);
+                    }
+                }
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string("PiD embedded Gemma tokenizer is not usable: ") + error.what() + "; pass --tokenizer FILE with the Gemma 2 tokenizer.json");
+            }
+            if (gemma->max_token_id() + 1 > llm->config.vocab_size) {
+                throw std::runtime_error(sd_format("PiD embedded Gemma tokenizer has token IDs up to %d, exceeding the %d embedding rows; "
+                                                    "pass --tokenizer FILE with the Gemma 2 tokenizer.json",
+                                                    gemma->max_token_id(),
+                                                    static_cast<int>(llm->config.vocab_size)));
+            } else {
+                // Match the external Gemma path: create() right-pads via
+                // set_padding(id, false), while GemmaTokenizer defaults to left
+                // padding; PiD truncation keeps index 0, so left padding would
+                // drop BOS from the retained sequence.
+                gemma->set_padding(false);
+                tokenizer = std::move(gemma);
+            }
+        }
         if (!tokenizer) {
             if (arch == LLM::LLMArch::MISTRAL_SMALL_3_2 || arch == LLM::LLMArch::MINISTRAL_3_3B) {
                 tokenizer = std::make_shared<MistralTokenizer>();

@@ -20,6 +20,26 @@ namespace sd::dgl::models {
 
     bool TextEncoder::init(TextEncoderLoadParams params) {
         tokenizer_ = std::move(params.tokenizer);
+        // The main text path, the split-encoder T5 path and the split-encoder
+        // clip-l/clip-g paths may each carry embedded tokenizer metadata.
+        tokenizer_gguf_paths_.clear();
+        const std::pair<std::string, TokenizerConfig::Slot> candidates[] = {
+            {params.model.path,    TokenizerConfig::MAIN},
+            {params.t5_path,       TokenizerConfig::MAIN},
+            {params.clip_l_path,   TokenizerConfig::CLIP_L},
+            {params.clip_g_path,   TokenizerConfig::CLIP_G},
+        };
+        for (const auto& candidate : candidates) {
+            if (candidate.first.empty()) {
+                continue;
+            }
+            const bool seen = std::any_of(tokenizer_gguf_paths_.begin(),
+                                          tokenizer_gguf_paths_.end(),
+                                          [&](const auto& existing) { return existing.first == candidate.first && existing.second == candidate.second; });
+            if (!seen) {
+                tokenizer_gguf_paths_.push_back(candidate);
+            }
+        }
         WeightSources sources{
             {params.connectors_path, "embeddings_connectors."},
             {params.vision_path, "text_encoders.llm.visual."},
@@ -39,6 +59,35 @@ namespace sd::dgl::models {
         context.build_conditioner = true;
         context.build_diffusion   = false;
         context.build_auxiliary   = false;
+        // Re-probe on every build: refresh_weights() rebuilds through here
+        // without init(), so stale embedded resources from a replaced GGUF
+        // must be dropped before probing the current files.
+        tokenizer_.clear_embedded();
+        GGUFTokenizer::Profile profile = GGUFTokenizer::Profile::DEFAULT;
+        if (version() == VERSION_MOSS_IMAGE) {
+            profile = GGUFTokenizer::Profile::MOSS_IMAGE;
+        } else if (sd_version_is_ltxav(version())) {
+            profile = GGUFTokenizer::Profile::GEMMA;
+        } else if (sd_version_is_pid(version())) {
+            profile = GGUFTokenizer::Profile::GEMMA;
+        }
+        // SD1/SD2/SDXL share one CLIP conditioner that reads the MAIN slot
+        // (conditioner.hpp:59). A split clip GGUF registered under CLIP_L
+        // would leave MAIN empty and its embedded vocabulary would be
+        // ignored in favor of the built-in tokenizer. Models that consume
+        // the dedicated CLIP_L/CLIP_G slots (SD3 family) are unaffected.
+        const bool shared_clip_slot = sd_version_is_sd1(version()) || sd_version_is_sd2(version()) || sd_version_is_sdxl(version());
+        // The first candidate is the main model file; the remaining GGUFs
+        // supply auxiliary weights (split T5/CLIP) and their embedded
+        // tokenizers replace the main file's copy.
+        const std::string& main_path = tokenizer_gguf_paths_.front().first;
+        for (const auto& path : tokenizer_gguf_paths_) {
+            TokenizerConfig::Slot slot = path.second;
+            if (shared_clip_slot && slot != TokenizerConfig::MAIN) {
+                slot = TokenizerConfig::MAIN;
+            }
+            tokenizer_.add_gguf(path.first, profile, slot, path.first != main_path);
+        }
         sd::model_builders::CoreRunners runners;
         if (!component_builders::build_family_runners(context, runners, tokenizer_) || !runners.conditioner) {
             return false;

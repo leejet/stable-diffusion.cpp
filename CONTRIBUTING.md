@@ -209,7 +209,10 @@ these tables increase the binary size for every user.
 
 The embedded-data allowlist is CLIP, T5/UMT5, Qwen 2/3, Mistral, and Gemma 3/4.
 Models may reuse an existing embedded tokenizer when its vocabulary and behavior
-match their text encoder. Gemma 2 and GPT-OSS require external JSON files.
+match their text encoder. Models outside the allowlist that cannot reuse a
+matching allowlisted embedded tokenizer require an external
+`tokenizer.json`, or a GGUF text encoder carrying compatible embedded tokenizer
+metadata.
 
 Adding to this allowlist requires maintainer approval, supported by the model's
 usage, reuse across models, and measured binary-size cost. Document the matching

@@ -265,6 +265,8 @@ struct HFTokenizer::Impl {
         if ((stage == "normalizer" || stage == "decoder") && step.type == "Replace") {
             step.pattern = std::make_shared<Pattern>(config.at("pattern"));
             step.content = config.at("content").get<std::string>();
+        } else if (stage == "normalizer" && (step.type == "Prepend" || step.type == "ConditionalPrepend")) {
+            step.content = config.value("prepend", " ");
         } else if (stage == "normalizer" && (step.type == "NFC" || step.type == "Lowercase")) {
         } else if (stage == "pre_tokenizer" && step.type == "Split") {
             step.pattern  = std::make_shared<Pattern>(config.at("pattern"));
@@ -292,6 +294,14 @@ struct HFTokenizer::Impl {
                     return false;
                 }
                 text = std::move(replaced);
+            } else if (step.type == "Prepend") {
+                if (!text.empty()) {
+                    text.insert(0, step.content);
+                }
+            } else if (step.type == "ConditionalPrepend") {
+                if (!text.empty() && text.rfind(step.content, 0) != 0) {
+                    text.insert(0, step.content);
+                }
             } else if (step.type == "NFC") {
                 utf8proc_uint8_t* output = nullptr;
                 auto size                = utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(text.data()), text.size(), &output, static_cast<utf8proc_option_t>(UTF8PROC_STABLE | UTF8PROC_COMPOSE));
@@ -494,12 +504,16 @@ struct HFTokenizer::Impl {
     }
 };
 
-HFTokenizer::HFTokenizer(const std::string& path)
+HFTokenizer::HFTokenizer(const std::string& source, bool json)
     : impl_(new Impl) {
-    std::ifstream stream(std::filesystem::u8path(path), std::ios::binary);
-    tokenizer_require(stream.good(), "cannot open " + path);
     TokenizerJSON config;
-    stream >> config;
+    if (json) {
+        config = TokenizerJSON::parse(source);
+    } else {
+        std::ifstream stream(std::filesystem::u8path(source), std::ios::binary);
+        tokenizer_require(stream.good(), "cannot open " + source);
+        stream >> config;
+    }
     tokenizer_require(config.value("version", std::string("1.0")) == "1.0", "unsupported version");
     tokenizer_require(config.value("padding", TokenizerJSON()).is_null(), "JSON padding is unsupported; padding is controlled by the text encoder");
     tokenizer_require(config.value("truncation", TokenizerJSON()).is_null(), "JSON truncation is unsupported; truncation is controlled by the text encoder");
@@ -617,6 +631,14 @@ HFTokenizer::HFTokenizer(const std::string& path)
 }
 
 HFTokenizer::~HFTokenizer() = default;
+
+std::shared_ptr<HFTokenizer> HFTokenizer::from_json(const std::string& json) {
+    return std::shared_ptr<HFTokenizer>(new HFTokenizer(json, true));
+}
+
+std::shared_ptr<HFTokenizer> HFTokenizer::from_file(const std::string& path) {
+    return std::shared_ptr<HFTokenizer>(new HFTokenizer(path, false));
+}
 
 void HFTokenizer::set_padding(int token_id, bool left) {
     PAD_TOKEN_ID = token_id;

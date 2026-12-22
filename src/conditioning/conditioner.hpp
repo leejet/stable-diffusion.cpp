@@ -56,7 +56,14 @@ struct FrozenCLIPEmbedderWithCustomWords : public Conditioner {
                                       const TokenizerConfig& tokenizers                   = {})
         : version(version) {
         const int pad_id = sd_version_is_sd2(version) ? 0 : 49407;
-        tokenizer        = tokenizers.create(TokenizerConfig::MAIN, 49408, pad_id, false, true);
+        try {
+            tokenizer = tokenizers.create(TokenizerConfig::MAIN, 49408, pad_id, false, true);
+        } catch (const std::exception& error) {
+            if (!tokenizers.paths()[TokenizerConfig::MAIN].empty()) {
+                throw;
+            }
+            LOG_WARN("embedded tokenizer is not usable for CLIP (%s); using the built-in CLIP tokenizer", error.what());
+        }
         if (!tokenizer) {
             tokenizer = std::make_shared<CLIPTokenizer>(pad_id);
         }
@@ -533,7 +540,8 @@ struct SD3CLIPEmbedder : public Conditioner {
     SD3CLIPEmbedder(ggml_backend_t backend,
                     const String2TensorStorage& tensor_storage_map      = {},
                     std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
-                    const TokenizerConfig& tokenizers                   = {}) {
+                    const TokenizerConfig& tokenizers                   = {})
+        : t5_tokenizer(false, tokenizers.t5_json()) {
         bool use_clip_l = false;
         bool use_clip_g = false;
         bool use_t5     = false;
@@ -551,14 +559,28 @@ struct SD3CLIPEmbedder : public Conditioner {
             return;
         }
         if (use_clip_l) {
-            clip_l_tokenizer = tokenizers.create(TokenizerConfig::CLIP_L, 49408, 49407, false, true);
+            try {
+                clip_l_tokenizer = tokenizers.create(TokenizerConfig::CLIP_L, 49408, 49407, false, true);
+            } catch (const std::exception& error) {
+                if (!tokenizers.paths()[TokenizerConfig::CLIP_L].empty()) {
+                    throw;
+                }
+                LOG_WARN("embedded tokenizer is not usable for CLIP-L (%s); using the built-in CLIP tokenizer", error.what());
+            }
             if (!clip_l_tokenizer) {
                 clip_l_tokenizer = std::make_shared<CLIPTokenizer>();
             }
             clip_l = std::make_shared<CLIPTextModelRunner>(backend, tensor_storage_map, "text_encoders.clip_l.transformer.text_model", OPENAI_CLIP_VIT_L_14, false, false, weight_manager);
         }
         if (use_clip_g) {
-            clip_g_tokenizer = tokenizers.create(TokenizerConfig::CLIP_G, 49408, 0, false, true);
+            try {
+                clip_g_tokenizer = tokenizers.create(TokenizerConfig::CLIP_G, 49408, 0, false, true);
+            } catch (const std::exception& error) {
+                if (!tokenizers.paths()[TokenizerConfig::CLIP_G].empty()) {
+                    throw;
+                }
+                LOG_WARN("embedded tokenizer is not usable for CLIP-G (%s); using the built-in CLIP tokenizer", error.what());
+            }
             if (!clip_g_tokenizer) {
                 clip_g_tokenizer = std::make_shared<CLIPTokenizer>(0);
             }
@@ -566,6 +588,10 @@ struct SD3CLIPEmbedder : public Conditioner {
         }
         if (use_t5) {
             t5 = std::make_shared<T5Runner>(backend, tensor_storage_map, "text_encoders.t5xxl.transformer", false, weight_manager);
+            if (!tokenizers.t5_json().empty() && !t5_tokenizer.validate_vocab_size(t5->config.vocab_size)) {
+                LOG_WARN("embedded T5 tokenizer does not fit the text encoder embedding table; using the built-in T5 tokenizer");
+                t5_tokenizer = T5UniGramTokenizer(false, "");
+            }
         }
     }
 
@@ -979,7 +1005,8 @@ struct FluxCLIPEmbedder : public Conditioner {
     FluxCLIPEmbedder(ggml_backend_t backend,
                      const String2TensorStorage& tensor_storage_map      = {},
                      std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
-                     const TokenizerConfig& tokenizers                   = {}) {
+                     const TokenizerConfig& tokenizers                   = {})
+        : t5_tokenizer(false, tokenizers.t5_json()) {
         bool use_clip_l = false;
         bool use_t5     = false;
         for (auto pair : tensor_storage_map) {
@@ -996,8 +1023,17 @@ struct FluxCLIPEmbedder : public Conditioner {
         }
 
         if (use_clip_l) {
-            auto slot        = tokenizers.has(TokenizerConfig::CLIP_L) ? TokenizerConfig::CLIP_L : TokenizerConfig::MAIN;
-            clip_l_tokenizer = tokenizers.create(slot, 49408, 49407, false, true);
+            const bool exp_clip_l = !tokenizers.paths()[TokenizerConfig::CLIP_L].empty();
+            const bool exp_main   = !tokenizers.paths()[TokenizerConfig::MAIN].empty();
+            auto slot             = (exp_clip_l || (!exp_main && tokenizers.has(TokenizerConfig::CLIP_L))) ? TokenizerConfig::CLIP_L : TokenizerConfig::MAIN;
+            try {
+                clip_l_tokenizer = tokenizers.create(slot, 49408, 49407, false, true);
+            } catch (const std::exception& error) {
+                if (!tokenizers.paths()[slot].empty()) {
+                    throw;
+                }
+                LOG_WARN("embedded tokenizer is not usable for CLIP-L (%s); using the built-in CLIP tokenizer", error.what());
+            }
             if (!clip_l_tokenizer) {
                 clip_l_tokenizer = std::make_shared<CLIPTokenizer>();
             }
@@ -1007,6 +1043,10 @@ struct FluxCLIPEmbedder : public Conditioner {
         }
         if (use_t5) {
             t5 = std::make_shared<T5Runner>(backend, tensor_storage_map, "text_encoders.t5xxl.transformer", false, weight_manager);
+            if (!tokenizers.t5_json().empty() && !t5_tokenizer.validate_vocab_size(t5->config.vocab_size)) {
+                LOG_WARN("embedded T5 tokenizer does not fit the text encoder embedding table; using the built-in T5 tokenizer");
+                t5_tokenizer = T5UniGramTokenizer(false, "");
+            }
         } else {
             LOG_WARN("t5xxl text encoder not found! Prompt adherence might be degraded.");
         }
@@ -1274,8 +1314,9 @@ struct T5CLIPEmbedder : public Conditioner {
                    int mask_pad                                        = 0,
                    bool is_umt5                                        = false,
                    std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
-                   const char* model_args                              = nullptr)
-        : use_mask(use_mask), mask_pad(mask_pad), t5_tokenizer(is_umt5) {
+                   const char* model_args                              = nullptr,
+                   const TokenizerConfig& tokenizers                   = {})
+        : use_mask(use_mask), mask_pad(mask_pad), t5_tokenizer(is_umt5, tokenizers.t5_json()) {
         for (const auto& [key, value] : parse_key_value_args(model_args, "model arg")) {
             if (key == "chroma_use_t5_mask") {
                 bool parsed = false;
@@ -1306,6 +1347,10 @@ struct T5CLIPEmbedder : public Conditioner {
             return;
         } else {
             t5 = std::make_shared<T5Runner>(backend, tensor_storage_map, "text_encoders.t5xxl.transformer", is_umt5, weight_manager);
+            if (!tokenizers.t5_json().empty() && !t5_tokenizer.validate_vocab_size(t5->config.vocab_size)) {
+                LOG_WARN("embedded T5 tokenizer does not fit the text encoder embedding table; using the built-in T5 tokenizer");
+                t5_tokenizer = T5UniGramTokenizer(is_umt5, "");
+            }
         }
     }
 
@@ -1511,7 +1556,9 @@ struct MiniT2IConditioner : public Conditioner {
 
     MiniT2IConditioner(ggml_backend_t backend,
                        const String2TensorStorage& tensor_storage_map      = {},
-                       std::shared_ptr<RunnerWeightManager> weight_manager = nullptr) {
+                       std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
+                       const TokenizerConfig& tokenizers                   = {})
+        : tokenizer(false, tokenizers.t5_json()) {
         bool use_t5 = false;
         for (const auto& pair : tensor_storage_map) {
             if (pair.first.find("text_encoders.t5xxl") != std::string::npos) {
@@ -1524,6 +1571,10 @@ struct MiniT2IConditioner : public Conditioner {
             return;
         }
         t5 = std::make_shared<T5Runner>(backend, tensor_storage_map, "text_encoders.t5xxl.transformer", false, weight_manager);
+        if (!tokenizers.t5_json().empty() && !tokenizer.validate_vocab_size(t5->config.vocab_size)) {
+            LOG_WARN("embedded T5 tokenizer does not fit the text encoder embedding table; using the built-in T5 tokenizer");
+            tokenizer = T5UniGramTokenizer(false, "");
+        }
     }
 
     void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
@@ -1666,16 +1717,30 @@ struct AnimaConditioner : public Conditioner {
     AnimaConditioner(ggml_backend_t backend,
                      const String2TensorStorage& tensor_storage_map      = {},
                      std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
-                     const TokenizerConfig& tokenizers                   = {}) {
-        llm            = std::make_shared<LLM::LLMRunner>(LLM::LLMArch::QWEN3,
-                                                          backend,
-                                                          tensor_storage_map,
-                                                          "text_encoders.llm",
-                                                          false,
-                                                          weight_manager);
-        qwen_tokenizer = tokenizers.create(TokenizerConfig::MAIN, llm->config.vocab_size, 151643);
+                     const TokenizerConfig& tokenizers                   = {})
+        : t5_tokenizer(false, tokenizers.t5_json()) {
+        llm = std::make_shared<LLM::LLMRunner>(LLM::LLMArch::QWEN3,
+                                               backend,
+                                               tensor_storage_map,
+                                               "text_encoders.llm",
+                                               false,
+                                               weight_manager);
+        try {
+            qwen_tokenizer = tokenizers.create(TokenizerConfig::MAIN, llm->config.vocab_size, 151643);
+        } catch (const std::exception& error) {
+            if (!tokenizers.paths()[TokenizerConfig::MAIN].empty()) {
+                throw;
+            }
+            LOG_WARN("embedded tokenizer is not usable for Anima (%s); using the built-in Qwen2 tokenizer", error.what());
+        }
         if (!qwen_tokenizer) {
             qwen_tokenizer = std::make_shared<Qwen2Tokenizer>();
+        }
+        // Anima feeds T5 IDs into a 32128-row diffusion-side embedding, so
+        // validate the embedded vocabulary against that bound.
+        if (!tokenizers.t5_json().empty() && !t5_tokenizer.validate_vocab_size(32128)) {
+            LOG_WARN("embedded T5 tokenizer does not fit the text encoder embedding table; using the built-in T5 tokenizer");
+            t5_tokenizer = T5UniGramTokenizer(false, "");
         }
     }
 
@@ -2178,15 +2243,50 @@ struct LTXAVEmbedder : public Conditioner {
         : projector_prefix(projector_prefix) {
         LLM::LLMArch arch = detect_gemma_arch(tensor_storage_map, llm_prefix);
         LOG_INFO("ltxav text encoder: %s", arch == LLM::LLMArch::GEMMA4_12B ? "gemma 4" : "gemma 3");
-        llm       = std::make_shared<LLM::LLMRunner>(arch,
-                                                     backend,
-                                                     tensor_storage_map,
-                                                     llm_prefix,
-                                                     false,
-                                                     weight_manager);
-        tokenizer = tokenizers.create(TokenizerConfig::MAIN, llm->config.vocab_size, 0, true);
-        if (!tokenizer) {
-            tokenizer = std::make_shared<GemmaTokenizer>();
+        llm = std::make_shared<LLM::LLMRunner>(arch,
+                                               backend,
+                                               tensor_storage_map,
+                                               llm_prefix,
+                                               false,
+                                               weight_manager);
+        // An explicit --tokenizer wins; otherwise prefer Gemma vocabulary/merges
+        // extracted from the text encoder GGUF over an embedded HF tokenizer JSON.
+        if (tokenizers.paths()[TokenizerConfig::MAIN].empty() && tokenizers.has_gemma()) {
+            std::shared_ptr<GemmaTokenizer> gemma;
+            try {
+                gemma = std::make_shared<GemmaTokenizer>(tokenizers.gemma_merges(), tokenizers.gemma_vocab_json());
+                // Register special tokens the metadata defines beyond the
+                // built-in Gemma list (e.g. Gemma 2's <2mass> and [@BOS@]).
+                for (const auto& special : tokenizers.gemma_special_tokens()) {
+                    if (!gemma->is_special_token(special)) {
+                        gemma->add_special_token(special);
+                    }
+                }
+            } catch (const std::exception& error) {
+                LOG_WARN("embedded Gemma tokenizer is not usable for LTX-2 (%s); using the built-in Gemma tokenizer", error.what());
+            }
+            if (!gemma) {
+                tokenizer = std::make_shared<GemmaTokenizer>();
+            } else if (gemma->max_token_id() + 1 > llm->config.vocab_size) {
+                LOG_WARN("embedded Gemma tokenizer has token IDs up to %d, exceeding the %d embedding rows; using the built-in Gemma tokenizer",
+                         gemma->max_token_id(),
+                         static_cast<int>(llm->config.vocab_size));
+                tokenizer = std::make_shared<GemmaTokenizer>();
+            } else {
+                tokenizer = std::move(gemma);
+            }
+        } else {
+            try {
+                tokenizer = tokenizers.create(TokenizerConfig::MAIN, llm->config.vocab_size, 0, true);
+            } catch (const std::exception& error) {
+                if (!tokenizers.paths()[TokenizerConfig::MAIN].empty()) {
+                    throw;
+                }
+                LOG_WARN("embedded tokenizer is not usable for LTX-2 (%s); using the built-in Gemma tokenizer", error.what());
+            }
+            if (!tokenizer) {
+                tokenizer = std::make_shared<GemmaTokenizer>();
+            }
         }
         dual_projection = tensor_storage_map.find(projector_prefix + ".video_aggregate_embed.weight") != tensor_storage_map.end();
         projector       = std::make_shared<LTXAVTextProjectionRunner>(backend,

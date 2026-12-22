@@ -1,6 +1,8 @@
 #ifndef __SD_DGL_MODELS_TEXT_ENCODER_H__
 #define __SD_DGL_MODELS_TEXT_ENCODER_H__
 
+#include <vector>
+#include <utility>
 #include "core/tensor.hpp"
 #include "dgl/models/fwd.h"
 #include "dgl/models/model_runtime.h"
@@ -25,12 +27,16 @@ namespace sd::dgl::models {
     class TextEncoder final : public Model {
         ModelRuntime runtime_;
         TokenizerConfig tokenizer_;
-
+        // Candidate text-encoder GGUFs probed for embedded tokenizer metadata,
+        // with the slot their embedded HF JSON fills (main/T5 first, then the
+        // split-encoder clip-l/clip-g paths).
+        std::vector<std::pair<std::string, TokenizerConfig::Slot>> tokenizer_gguf_paths_;
         bool refresh_weights() override { return runtime_.refresh_weights(); }
         bool attach_loras() override { return runtime_.attach_loras(); }
         bool build_variant(const Model& source, ModelLoader loader) override {
-            const auto& base = static_cast<const TextEncoder&>(source);
-            tokenizer_       = base.tokenizer_;
+            const auto& base       = static_cast<const TextEncoder&>(source);
+            tokenizer_            = base.tokenizer_;
+            tokenizer_gguf_paths_ = base.tokenizer_gguf_paths_;
             return runtime_.build_variant(base.runtime_, std::move(loader));
         }
 

@@ -487,7 +487,14 @@ namespace HiDreamO1 {
                              std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
                              const TokenizerConfig& tokenizers                   = {})
             : vision_runner(std::make_shared<HiDreamO1VisionRunner>(backend, tensor_storage_map, "model.visual", weight_manager)) {
-            tokenizer = tokenizers.create(TokenizerConfig::MAIN, HiDreamO1Config::detect_from_weights(tensor_storage_map, "").llm.vocab_size, 151643);
+            try {
+                tokenizer = tokenizers.create(TokenizerConfig::MAIN, HiDreamO1Config::detect_from_weights(tensor_storage_map, "").llm.vocab_size, 151643);
+            } catch (const std::exception& error) {
+                if (!tokenizers.paths()[TokenizerConfig::MAIN].empty()) {
+                    throw;
+                }
+                LOG_WARN("embedded tokenizer is not usable for HiDream-O1 (%s); using the built-in Qwen2 tokenizer", error.what());
+            }
             if (!tokenizer) {
                 tokenizer = std::make_shared<Qwen2Tokenizer>();
             }
