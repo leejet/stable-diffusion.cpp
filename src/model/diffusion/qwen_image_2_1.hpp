@@ -209,9 +209,11 @@ namespace Qwen {
                 persist(k, 1, "k");
                 persist(v, 2, "v");
             }
-            auto attend = [&](ggml_tensor* aq, ggml_tensor* ak, ggml_tensor* av, ggml_tensor* mask) {
+            auto attend = [&](ggml_tensor* aq, ggml_tensor* ak, ggml_tensor* av, ggml_tensor* mask,
+                              ggml_tensor* prefix_k = nullptr, ggml_tensor* prefix_v = nullptr) {
                 bool used_flash_attn = false;
-                auto out             = ggml_ext_attention_ext(ctx, aq, ak, av, heads, mask, true, ctx->attn_type, 1.f, &used_flash_attn);
+                auto out             = ggml_ext_attention_ext(ctx, aq, ak, av, heads, mask, true, ctx->attn_type, 1.f,
+                                                              &used_flash_attn, -1, prefix_k, prefix_v);
                 if (cache.flash_attn_used != nullptr) {
                     *cache.flash_attn_used &= used_flash_attn;
                 }
@@ -222,17 +224,15 @@ namespace Qwen {
                 auto prefix_k = ctx->load_cache_tensor(cache.name + ".k");
                 auto prefix_v = ctx->load_cache_tensor(cache.name + ".v");
                 GGML_ASSERT(prefix_k != nullptr && prefix_v != nullptr);
-                if (prefix_k->type != k->type) {
+                if (prefix_k->type != k->type && prefix_k->type != GGML_TYPE_F16) {
                     prefix_k = ggml_cast(ctx->ggml_ctx, prefix_k, k->type);
                 }
-                if (prefix_v->type != v->type) {
+                if (prefix_v->type != v->type && prefix_v->type != GGML_TYPE_F16) {
                     prefix_v = ggml_cast(ctx->ggml_ctx, prefix_v, v->type);
                 }
                 prefix_k = ggml_reshape_4d(ctx->ggml_ctx, prefix_k, dim_head, cache.prefix_length, heads, k->ne[3]);
                 prefix_v = ggml_reshape_4d(ctx->ggml_ctx, prefix_v, dim_head, heads, cache.prefix_length, v->ne[3]);
-                k        = ggml_concat(ctx->ggml_ctx, prefix_k, k, 1);
-                v        = ggml_concat(ctx->ggml_ctx, prefix_v, v, 2);
-                result   = attend(q, k, v, nullptr);
+                result   = attend(q, k, v, nullptr, prefix_k, prefix_v);
             } else {
                 for (size_t i = 0; i < segments.size(); ++i) {
                     const auto& segment = segments[i];

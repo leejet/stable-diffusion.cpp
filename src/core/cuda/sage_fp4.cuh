@@ -60,14 +60,14 @@ namespace sd_cuda::sage {
         __shared__ float tile[16][D + 1];
         const int first    = blockIdx.x * 16;
         const int plane    = blockIdx.y;
-        const size_t base  = plane_offset(input, heads, plane);
+        const InputPlane p = input_plane(input, heads, plane);
         const int d        = threadIdx.x;
         const int mean_row = OP == FP4Operand::Query ? plane * (gridDim.x / 8) + first / 128 : plane;
         const float offset = OP == FP4Operand::Value ? 0.f : mean[mean_row * D + d];
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
             const int t = first + i;
-            tile[i][d]  = t < length && d < dim ? load(input, base + size_t(t) * input.token + d) - offset : 0.f;
+            tile[i][d]  = t < length && d < dim ? load_token(input, p, t, d) - offset : 0.f;
         }
         __syncthreads();
 
@@ -107,13 +107,13 @@ namespace sd_cuda::sage {
         for (int begin = 0; begin < rows;) {
             const int group   = first + row + begin;
             const int kv      = group / groups_per_kv;
-            const int end     = min(rows, begin + groups_per_kv - group % groups_per_kv);
-            const size_t base = plane_offset(p.k, p.hk, kv) + size_t(t) * p.k.token;
+            const int end       = min(rows, begin + groups_per_kv - group % groups_per_kv);
+            const InputPlane kp = input_plane(p.k, p.hk, kv);
             float key[D / 8];
 #pragma unroll
             for (int j = 0; j < D / 8; ++j) {
                 const int d = j * 8 + lane;
-                key[j]      = t < p.lk && d < p.head_dim ? load(p.k, base + d) - km[kv * D + d] : 0.f;
+                key[j]      = t < p.lk && d < p.head_dim ? load_token(p.k, kp, t, d) - km[kv * D + d] : 0.f;
             }
             for (int i = begin; i < end; ++i) {
                 float sum = 0.f;

@@ -597,30 +597,50 @@ static bool sage_mask_valid(const ggml_tensor* mask) {
 }
 
 static bool sage_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
-    if ((count != 3 && count != 5) || !attributes)
+    if (!attributes)
         return false;
     SDSageAttentionParams params;
     std::memcpy(&params, attributes, sizeof(params));
+    const bool has_mask   = (params.flags & SD_SAGE_ATTN_MASK) != 0;
+    const bool has_prefix = (params.flags & SD_SAGE_ATTN_PREFIX) != 0;
+    if ((params.flags & ~(SD_SAGE_ATTN_MASK | SD_SAGE_ATTN_PREFIX)) != 0 ||
+        count != 3 + (has_mask ? 2 : 0) + (has_prefix ? 2 : 0))
+        return false;
     if (!std::isfinite(params.scale) || params.scale <= 0.f || !std::isfinite(params.v_scale) || params.v_scale <= 0.f ||
         params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_3)
         return false;
-    for (int i = 0; i < 3; ++i) {
-        const auto* t = inputs[i];
+    auto valid_input = [](const ggml_tensor* t) {
         if (!t || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) || t->nb[0] != ggml_type_size(t->type) || !sage_shape_valid(t))
             return false;
         for (int d = 1; d < GGML_MAX_DIMS; ++d) {
             if (t->nb[d] % t->nb[0] != 0)
                 return false;
         }
+        return true;
+    };
+    for (int i = 0; i < 3; ++i) {
+        if (!valid_input(inputs[i]))
+            return false;
     }
     const auto* q = inputs[0];
     const auto* k = inputs[1];
     if (q->ne[0] != k->ne[0] || !ggml_are_same_shape(k, inputs[2]) || q->ne[2] % k->ne[2] != 0 || q->ne[3] != k->ne[3])
         return false;
-    if (count == 5) {
+    int64_t total_lk = k->ne[1];
+    if (has_prefix) {
+        const int prefix_idx = has_mask ? 5 : 3;
+        const auto* pk       = inputs[prefix_idx];
+        const auto* pv       = inputs[prefix_idx + 1];
+        if (!valid_input(pk) || !valid_input(pv) || !ggml_are_same_shape(pk, pv) ||
+            pk->ne[0] != k->ne[0] || pk->ne[2] != k->ne[2] || pk->ne[3] != k->ne[3] ||
+            pk->ne[1] > INT64_MAX - k->ne[1])
+            return false;
+        total_lk += pk->ne[1];
+    }
+    if (has_mask) {
         const auto* mask    = inputs[3];
         const auto* classes = inputs[4];
-        if (!sage_mask_valid(mask) || mask->ne[0] != k->ne[1] || (mask->ne[1] != 1 && mask->ne[1] != q->ne[1]) ||
+        if (!sage_mask_valid(mask) || mask->ne[0] != total_lk || (mask->ne[1] != 1 && mask->ne[1] != q->ne[1]) ||
             (q->ne[2] * q->ne[3]) % mask->ne[2] != 0)
             return false;
         if (!classes || classes->type != GGML_TYPE_I8 || !ggml_is_contiguous(classes))
@@ -647,14 +667,22 @@ ggml_ext_op_t sd_ggml_sage_attn_op() {
 bool sd_ggml_sage_attn_describe(const ggml_tensor* node, SDSageAttentionParams* params) {
     if (!node || ggml_ext_op_get(node) != sd_ggml_sage_attn_op() || !ggml_is_contiguous(node))
         return false;
-    const int count = node->src[3] ? 5 : 3;
-    if (count == 5 ? node->src[5] != nullptr : node->src[4] != nullptr)
-        return false;
-    ggml_ext_tensor_desc output;
     const auto* attributes = ggml_ext_op_attributes(node);
+    if (!attributes)
+        return false;
+    SDSageAttentionParams parsed;
+    std::memcpy(&parsed, attributes, sizeof(parsed));
+    if ((parsed.flags & ~(SD_SAGE_ATTN_MASK | SD_SAGE_ATTN_PREFIX)) != 0)
+        return false;
+    const int count = 3 + ((parsed.flags & SD_SAGE_ATTN_MASK) ? 2 : 0) + ((parsed.flags & SD_SAGE_ATTN_PREFIX) ? 2 : 0);
+    for (int i = count; i < GGML_MAX_SRC; ++i) {
+        if (node->src[i] != nullptr)
+            return false;
+    }
+    ggml_ext_tensor_desc output;
     if (!sage_attn_infer(node->src, count, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
         return false;
-    std::memcpy(params, attributes, sizeof(*params));
+    *params = parsed;
     return true;
 }
 

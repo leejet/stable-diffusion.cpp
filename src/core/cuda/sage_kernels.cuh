@@ -31,14 +31,21 @@ namespace sd_cuda::sage {
     };
 
     // FP32 or FP16 [head_dim][len][heads][batch] with element strides for the token, head and
-    // batch dimensions; channels are contiguous.
+    // batch dimensions; channels are contiguous. An optional prefix segment holds tokens
+    // [0, prefix_len) in its own precision and strides while data holds [prefix_len, len).
     struct Input {
-        const void* data = nullptr;
-        bool f16         = false;
-        int64_t token    = 0;
-        int64_t head     = 0;
-        int64_t batch    = 0;
-        const int* order = nullptr;
+        const void* data        = nullptr;
+        bool f16                = false;
+        int64_t token           = 0;
+        int64_t head            = 0;
+        int64_t batch           = 0;
+        const int* order        = nullptr;
+        const void* prefix_data = nullptr;
+        bool prefix_f16         = false;
+        int prefix_len          = 0;
+        int64_t prefix_token    = 0;
+        int64_t prefix_head     = 0;
+        int64_t prefix_batch    = 0;
     };
 
     // q, k and v are read in place. head_dim is the real head dimension; the kernels zero-pad
@@ -177,6 +184,31 @@ namespace sd_cuda::sage {
         return t.f16 ? __half2float(static_cast<const half*>(t.data)[offset]) : static_cast<const float*>(t.data)[offset];
     }
 
+    struct InputPlane {
+        size_t base;
+        size_t prefix_base;
+    };
+
+    static __device__ __forceinline__ InputPlane input_plane(const Input& t, int heads, int plane) {
+        const size_t b = size_t(plane / heads);
+        const size_t h = size_t(plane % heads);
+        return {
+            b * t.batch + h * t.head,
+            t.prefix_len > 0 ? b * t.prefix_batch + h * t.prefix_head : 0,
+        };
+    }
+
+    static __device__ __forceinline__ float load_token(const Input& t, const InputPlane& p, int token, int channel) {
+        if (token < t.prefix_len) {
+            const size_t offset = p.prefix_base + size_t(token) * t.prefix_token + channel;
+            return t.prefix_f16 ? __half2float(static_cast<const half*>(t.prefix_data)[offset])
+                                : static_cast<const float*>(t.prefix_data)[offset];
+        }
+        const size_t offset = p.base + size_t(token - t.prefix_len) * t.token + channel;
+        return t.f16 ? __half2float(static_cast<const half*>(t.data)[offset])
+                     : static_cast<const float*>(t.data)[offset];
+    }
+
     template <bool REORDER>
     static __device__ __forceinline__ int input_token(const Input& input, int plane, int length, int token) {
         if constexpr (REORDER)
@@ -273,14 +305,14 @@ namespace sd_cuda::sage {
         const int end      = min(a.length, begin + per);
         float sum = 0.0f, lo = INFINITY, hi = -INFINITY;
         if (channel < a.head_dim) {
-            const size_t base = plane_offset(in, a.heads, plane) + channel;
-            int token         = begin + row;
+            const InputPlane p = input_plane(in, a.heads, plane);
+            int token          = begin + row;
             // Batches of independent loads keep enough reads in flight.
             for (; token + 7 * ROWS < end; token += 8 * ROWS) {
                 float x[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j)
-                    x[j] = load(in, base + size_t(token + j * ROWS) * in.token);
+                    x[j] = load_token(in, p, token + j * ROWS, channel);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     sum += x[j];
@@ -289,7 +321,7 @@ namespace sd_cuda::sage {
                 }
             }
             for (; token < end; token += ROWS) {
-                const float x = load(in, base + size_t(token) * in.token);
+                const float x = load_token(in, p, token, channel);
                 sum += x;
                 lo = fminf(lo, x);
                 hi = fmaxf(hi, x);
@@ -426,7 +458,7 @@ namespace sd_cuda::sage {
         const int warp       = threadIdx.x / 32;
         const int group      = warp / 2;
         const int lane       = threadIdx.x % 32;
-        const size_t base    = plane_offset(a.k, a.hk, plane);
+        const InputPlane p   = input_plane(a.k, a.hk, plane);
         const float* mean    = a.k_mean + size_t(plane) * D;
         float values[VALUES];
 #pragma unroll
@@ -435,7 +467,7 @@ namespace sd_cuda::sage {
             const int channel = index % D;
             const int row     = warp % 2 * 8 + index / D;
             const int token   = block * 64 + row / 2 * 8 + group * 2 + row % 2;
-            values[i]         = token < a.lk && channel < a.head_dim ? load(a.k, base + size_t(input_token<REORDER>(a.k, plane, a.lk, token)) * a.k.token + channel) - mean[channel] : 0.0f;
+            values[i]         = token < a.lk && channel < a.head_dim ? load_token(a.k, p, input_token<REORDER>(a.k, plane, a.lk, token), channel) - mean[channel] : 0.0f;
         }
         if constexpr (ROTATE) {
 #pragma unroll
@@ -473,7 +505,7 @@ namespace sd_cuda::sage {
     static __device__ __forceinline__ void sage_quantize_value(const QuantArgs& a, int plane, int block) {
         __shared__ uint8_t tile[32][D + 4];
         const int first    = block * 32;
-        const size_t base  = plane_offset(a.v, a.hk, plane);
+        const InputPlane p = input_plane(a.v, a.hk, plane);
         const float* scale = a.v_scale + size_t(plane) * D;
         const float* mean  = a.v_mean + size_t(plane) * D;
 #pragma unroll
@@ -482,7 +514,7 @@ namespace sd_cuda::sage {
             const int channel = i % D;
             float value       = 0.0f;
             if (token < a.lk && channel < a.head_dim) {
-                value = load(a.v, base + size_t(input_token<REORDER>(a.v, plane, a.lk, token)) * a.v.token + channel);
+                value = load_token(a.v, p, input_token<REORDER>(a.v, plane, a.lk, token), channel);
                 if constexpr (VALUE == ValueQuant::Int8)
                     value -= mean[channel];
                 value /= scale[channel];
@@ -526,7 +558,7 @@ namespace sd_cuda::sage {
         constexpr int VALUES = D * TOKENS / 256;
         const int plane      = blockIdx.y;
         const int first      = blockIdx.x * TOKENS;
-        const size_t base    = plane_offset(input, heads, plane);
+        const InputPlane p   = input_plane(input, heads, plane);
         float values[VALUES];
         float amax = 1e-7f;
 #pragma unroll
@@ -536,7 +568,7 @@ namespace sd_cuda::sage {
             const int channel = index % D;
             float value       = 0.0f;
             if (token < length && channel < head_dim) {
-                value = load(input, base + size_t(token) * input.token + channel);
+                value = load_token(input, p, token, channel);
                 if constexpr (SMOOTH)
                     value -= mean[size_t(plane) * D + channel];
             }
@@ -579,7 +611,7 @@ namespace sd_cuda::sage {
         const int plane   = blockIdx.y;
         float value       = 0.0f;
         if (channel < head_dim)
-            value = load(v, plane_offset(v, heads, plane) + size_t(token) * v.token + channel) * scale;
+            value = load_token(v, input_plane(v, heads, plane), token, channel) * scale;
         output[(size_t(plane) * length + token) * D + channel] = __float2half(value);
     }
 

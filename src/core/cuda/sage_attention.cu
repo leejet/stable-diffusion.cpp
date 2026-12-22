@@ -50,28 +50,40 @@ namespace sd_cuda {
         }
     }
 
-    static sage::Input sage_input(const ggml_tensor* t) {
+    static sage::Input sage_input(const ggml_tensor* t, const ggml_tensor* prefix = nullptr) {
         sage::Input input;
         input.data  = t->data;
         input.f16   = t->type == GGML_TYPE_F16;
         input.token = int64_t(t->nb[1] / t->nb[0]);
         input.head  = int64_t(t->nb[2] / t->nb[0]);
         input.batch = int64_t(t->nb[3] / t->nb[0]);
+        if (prefix) {
+            input.prefix_data  = prefix->data;
+            input.prefix_f16   = prefix->type == GGML_TYPE_F16;
+            input.prefix_len   = int(prefix->ne[1]);
+            input.prefix_token = int64_t(prefix->nb[1] / prefix->nb[0]);
+            input.prefix_head  = int64_t(prefix->nb[2] / prefix->nb[0]);
+            input.prefix_batch = int64_t(prefix->nb[3] / prefix->nb[0]);
+        }
         return input;
     }
 
     static sage::Problem sage_problem(const ggml_tensor* dst, const SDSageAttentionParams& params) {
-        const ggml_tensor* q    = dst->src[0];
-        const ggml_tensor* k    = dst->src[1];
-        const ggml_tensor* mask = dst->src[3];
+        const ggml_tensor* q        = dst->src[0];
+        const ggml_tensor* k        = dst->src[1];
+        const bool has_mask         = (params.flags & SD_SAGE_ATTN_MASK) != 0;
+        const bool has_prefix       = (params.flags & SD_SAGE_ATTN_PREFIX) != 0;
+        const ggml_tensor* mask     = has_mask ? dst->src[3] : nullptr;
+        const ggml_tensor* prefix_k = has_prefix ? dst->src[has_mask ? 5 : 3] : nullptr;
+        const ggml_tensor* prefix_v = has_prefix ? dst->src[has_mask ? 6 : 4] : nullptr;
         sage::Problem problem;
         problem.q        = sage_input(q);
-        problem.k        = sage_input(k);
-        problem.v        = sage_input(dst->src[2]);
+        problem.k        = sage_input(k, prefix_k);
+        problem.v        = sage_input(dst->src[2], prefix_v);
         problem.out      = static_cast<float*>(dst->data);
         problem.head_dim = int(q->ne[0]);
         problem.lq       = int(q->ne[1]);
-        problem.lk       = int(k->ne[1]);
+        problem.lk       = int(k->ne[1] + (prefix_k ? prefix_k->ne[1] : 0));
         problem.hq       = int(q->ne[2]);
         problem.hk       = int(k->ne[2]);
         problem.batch    = int(q->ne[3]);
@@ -91,17 +103,22 @@ namespace sd_cuda {
         SDSageAttentionParams params;
         if (!sd_ggml_sage_attn_describe(op, &params))
             return false;
-        const auto mode = sage_mode(device, params.mode);
-        const auto* q   = op->src[0];
-        const auto* k   = op->src[1];
-        const auto* v   = op->src[2];
+        const auto mode       = sage_mode(device, params.mode);
+        const auto* q         = op->src[0];
+        const auto* k         = op->src[1];
+        const auto* v         = op->src[2];
+        const bool has_mask   = (params.flags & SD_SAGE_ATTN_MASK) != 0;
+        const bool has_prefix = (params.flags & SD_SAGE_ATTN_PREFIX) != 0;
+        const auto* mask      = has_mask ? op->src[3] : nullptr;
+        const auto* prefix_k  = has_prefix ? op->src[has_mask ? 5 : 3] : nullptr;
+        const auto* prefix_v  = has_prefix ? op->src[has_mask ? 6 : 4] : nullptr;
         if (mode == GGML_SAGE_ATTN_INT8) {
             // The SM75 path splits each m16n8k32 INT8 MMA into four m8n8k16 instructions.
             // The kernel takes row maxima on raw QK sums, which needs a positive softmax scale.
             if (device.cc < 75 || device.compiled_cc < 75 || q->ne[0] > 256 || !(params.scale > 0.0f))
                 return false;
         } else {
-            if (device.cc < 80 || device.compiled_cc < 80 || op->src[3] || q->ne[0] > 128)
+            if (device.cc < 80 || device.compiled_cc < 80 || mask || q->ne[0] > 128)
                 return false;
             if (mode == GGML_SAGE_ATTN_3 && !device.fp4)
                 return false;
@@ -110,15 +127,16 @@ namespace sd_cuda {
             if (mode == GGML_SAGE_ATTN_2_PLUS_PLUS && (sage_cuda_version < 12080 || device.cc == 90))
                 return false;
         }
-        for (const ggml_tensor* t : std::initializer_list<const ggml_tensor*>{q, k, v, op, op->src[3]}) {
+        for (const ggml_tensor* t : std::initializer_list<const ggml_tensor*>{q, k, v, op, mask, prefix_k, prefix_v}) {
             if (t && ggml_nelements(t) > INT_MAX)
                 return false;
         }
         if ((reinterpret_cast<uintptr_t>(op->data) & 15) || q->ne[2] * q->ne[3] > 65535 || k->ne[2] * k->ne[3] > 65535)
             return false;
-        const int64_t padded = sage::padded_head_dim(int(q->ne[0]));
-        const int64_t tile   = mode == GGML_SAGE_ATTN_3 ? 128 : 64;
-        return padded * GGML_PAD(k->ne[1], tile) * k->ne[2] * k->ne[3] <= INT_MAX && padded * GGML_PAD(q->ne[1], 128) * q->ne[2] * q->ne[3] <= INT_MAX;
+        const int64_t total_lk = k->ne[1] + (prefix_k ? prefix_k->ne[1] : 0);
+        const int64_t padded   = sage::padded_head_dim(int(q->ne[0]));
+        const int64_t tile     = mode == GGML_SAGE_ATTN_3 ? 128 : 64;
+        return padded * GGML_PAD(total_lk, tile) * k->ne[2] * k->ne[3] <= INT_MAX && padded * GGML_PAD(q->ne[1], 128) * q->ne[2] * q->ne[3] <= INT_MAX;
     }
 
     static bool sage_query_supported(ggml_backend_dev_t device, const ggml_tensor* attn, void* user_data) {
@@ -142,9 +160,13 @@ namespace sd_cuda {
             const auto* attn = ggml_graph_node(graph, i);
             if (attn->op != GGML_OP_CUSTOM || !sage_query_supported(device, attn, user_data))
                 continue;
-            int before        = i;
-            bool vector_query = false;
-            for (int input = 0; input < 2; ++input) {
+            SDSageAttentionParams params;
+            if (!sd_ggml_sage_attn_describe(attn, &params))
+                continue;
+            const int max_inputs = (params.flags & SD_SAGE_ATTN_PREFIX) ? 1 : 2;
+            int before           = i;
+            bool vector_query    = false;
+            for (int input = 0; input < max_inputs; ++input) {
                 for (int j = before - 1; j >= 3 && j >= i - 48; --j) {
                     if (ggml_graph_node(graph, j) != attn->src[input])
                         continue;
@@ -184,7 +206,9 @@ namespace sd_cuda {
         };
         if (first + 8 < ggml_graph_n_nodes(g)) {
             const auto* both = nodes[8];
-            if (both->op == GGML_OP_CUSTOM && sage_query_supported(device, both, user_data)) {
+            SDSageAttentionParams params;
+            if (both->op == GGML_OP_CUSTOM && sage_query_supported(device, both, user_data) &&
+                sd_ggml_sage_attn_describe(both, &params) && !(params.flags & SD_SAGE_ATTN_PREFIX)) {
                 const int query = nodes[3] == both->src[0] ? first : first + 4;
                 const int key   = query == first ? first + 4 : first;
                 if (sage_query_chain(g, key, both->src[1]) && ggml_graph_node(g, key + 2)->src[1]->ne[2] == 48 &&
@@ -196,7 +220,11 @@ namespace sd_cuda {
         const auto* attn = nodes[4];
         if (!sage_query_supported(device, attn, user_data) || !sage_query_chain(g, first, attn->src[0]))
             return 0;
-        return eliminated(attn->src[1], 4) || eliminated(attn->src[2], 4) ? 0 : 5;
+        for (int s = 1; s < GGML_MAX_SRC && attn->src[s]; ++s) {
+            if (eliminated(attn->src[s], 4))
+                return 0;
+        }
+        return 5;
     }
 
     static ggml_status sage_prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* workspace, void* user_data) {

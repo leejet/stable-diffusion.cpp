@@ -211,7 +211,9 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     SDAttentionType attn_type   = SDAttentionType::DEFAULT,
                                     float kv_scale              = 1.0f,
                                     bool* used_flash_attn       = nullptr,
-                                    int64_t sparse_exact_prefix = -1);
+                                    int64_t sparse_exact_prefix = -1,
+                                    ggml_tensor* prefix_k       = nullptr,
+                                    ggml_tensor* prefix_v       = nullptr);
 
 struct GGMLAttentionTile {
     ggml_tensor* input;  // contiguous rows of inputs[input_index]
@@ -315,7 +317,9 @@ ggml_tensor* ggml_ext_sage_attn(GGMLRunnerContext* runner_ctx,
                                 ggml_sage_attn_mode mode,
                                 ggml_tensor* mask         = nullptr,
                                 ggml_tensor* mask_classes = nullptr,
-                                float v_scale             = 1.0f);
+                                float v_scale             = 1.0f,
+                                ggml_tensor* prefix_k     = nullptr,
+                                ggml_tensor* prefix_v     = nullptr);
 
 // Block classes of a sage attention mask for query blocks of block_rows rows.
 ggml_tensor* ggml_ext_sage_mask_class(GGMLRunnerContext* runner_ctx, ggml_tensor* mask, int32_t block_rows);

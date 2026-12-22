@@ -170,17 +170,25 @@ enum ggml_sage_attn_mode {
     GGML_SAGE_ATTN_3,
 };
 
+enum SDSageAttentionFlags : uint32_t {
+    SD_SAGE_ATTN_MASK   = 1,
+    SD_SAGE_ATTN_PREFIX = 2,
+};
+
 // scale is the softmax scale. v_scale multiplies V before kernels that need an FP16 copy of
 // it and divides their output; quantized kernels are invariant to it.
 struct SDSageAttentionParams {
     float scale;
     ggml_sage_attn_mode mode;
     float v_scale;
+    uint32_t flags = 0;
 };
 
 // Inputs: q [D, Lq, Hq, N], k [D, Lk, Hk, N] and v shaped like k, each F32 or F16 with
 // contiguous rows and arbitrary higher strides, then optionally an additive F16 mask
-// [Lk, 1 or Lq, P, 1] and its sd.sage_mask_class result; query head h of batch b reads mask
+// [Lk_total, 1 or Lq, P, 1] and its sd.sage_mask_class result (when SD_SAGE_ATTN_MASK is set),
+// then optionally prefix_k [D, Lp, Hk, N] and prefix_v shaped like prefix_k (when
+// SD_SAGE_ATTN_PREFIX is set, making Lk_total = Lp + Lk); query head h of batch b reads mask
 // plane (b * Hq + h) % P. Output: F32 [D, Hq, Lq, N].
 ggml_ext_op_t sd_ggml_sage_attn_op();
 

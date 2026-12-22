@@ -640,24 +640,38 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
                                             int64_t N,
                                             float scale,
                                             float kv_scale,
-                                            int64_t sparse_exact_prefix) {
+                                            int64_t sparse_exact_prefix,
+                                            ggml_tensor* prefix_k = nullptr,
+                                            ggml_tensor* prefix_v = nullptr) {
     auto ctx          = runner_ctx->ggml_ctx;
     const bool int8   = attn_type == SDAttentionType::INT8;
     const bool sol    = attn_type == SDAttentionType::SOL;
     const bool spark  = attn_type == SDAttentionType::SPARK;
     const bool sparse = sol || spark;
+    if ((prefix_k != nullptr) != (prefix_v != nullptr)) {
+        return nullptr;
+    }
+    const bool has_prefix = prefix_k != nullptr;
+    if (has_prefix && sparse) {
+        return nullptr;
+    }
+    const int64_t L_prefix = has_prefix ? prefix_k->ne[1] : 0;
+    if (L_prefix < 0 || L_prefix > INT64_MAX - L_k) {
+        return nullptr;
+    }
+    const int64_t L_total = L_k + L_prefix;
     // The reblocking and Top-K overhead outweighs the savings on short video sequences.
     constexpr int64_t spark_min_video_tokens = 8192;
     if (spark && (sparse_exact_prefix < 0 || L_q - sparse_exact_prefix < spark_min_video_tokens)) {
         return nullptr;
     }
-    if (sparse ? (d_head != 128 || L_q != L_k || n_head != n_kv_head || mask != nullptr)
+    if (sparse ? (d_head != 128 || L_q != L_total || n_head != n_kv_head || mask != nullptr)
                : (d_head <= 0 || d_head > (int8 ? 256 : 128))) {
         return nullptr;
     }
     // INT8 attention takes the additive mask with the broadcast used by the default path:
     // key tokens, then query tokens or 1, then planes repeating over batch * heads.
-    if (mask != nullptr && !(int8 && mask->ne[0] == L_k && (mask->ne[1] == 1 || mask->ne[1] == L_q) && mask->ne[3] == 1 &&
+    if (mask != nullptr && !(int8 && mask->ne[0] == L_total && (mask->ne[1] == 1 || mask->ne[1] == L_q) && mask->ne[3] == 1 &&
                              (N * n_head) % mask->ne[2] == 0)) {
         return nullptr;
     }
@@ -667,16 +681,41 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
     if (!supported_type(q) || !supported_type(k) || !supported_type(v)) {
         return nullptr;
     }
+    if (has_prefix) {
+        if (!supported_type(prefix_k) || !supported_type(prefix_v)) {
+            return nullptr;
+        }
+        if (!skip_reshape) {
+            if (prefix_k->ne[0] != k->ne[0] || prefix_k->ne[2] != N || prefix_k->ne[3] != k->ne[3] ||
+                prefix_v->ne[0] != v->ne[0] || prefix_v->ne[1] != L_prefix || prefix_v->ne[2] != N || prefix_v->ne[3] != v->ne[3]) {
+                return nullptr;
+            }
+        } else {
+            if (prefix_k->ne[0] != d_head || prefix_k->ne[2] != k->ne[2] || prefix_k->ne[3] != k->ne[3] ||
+                prefix_v->ne[0] != d_head || prefix_v->ne[1] != n_kv_head || prefix_v->ne[2] != L_prefix || prefix_v->ne[3] != N) {
+                return nullptr;
+            }
+        }
+    }
     // Views [d_head, tokens, heads, N].
     ggml_tensor *q_in, *k_in, *v_in;
+    ggml_tensor *prefix_k_in = nullptr, *prefix_v_in = nullptr;
     if (!skip_reshape) {
         q_in = ggml_view_4d(ctx, q, d_head, L_q, n_head, N, q->nb[1], d_head * q->nb[0], q->nb[2], 0);
         k_in = ggml_view_4d(ctx, k, d_head, L_k, n_kv_head, N, k->nb[1], d_head * k->nb[0], k->nb[2], 0);
         v_in = ggml_view_4d(ctx, v, d_head, L_k, n_kv_head, N, v->nb[1], d_head * v->nb[0], v->nb[2], 0);
+        if (has_prefix) {
+            prefix_k_in = ggml_view_4d(ctx, prefix_k, d_head, L_prefix, n_kv_head, N, prefix_k->nb[1], d_head * prefix_k->nb[0], prefix_k->nb[2], 0);
+            prefix_v_in = ggml_view_4d(ctx, prefix_v, d_head, L_prefix, n_kv_head, N, prefix_v->nb[1], d_head * prefix_v->nb[0], prefix_v->nb[2], 0);
+        }
     } else {
         q_in = ggml_view_4d(ctx, q, d_head, L_q, n_head, N, q->nb[1], q->nb[2], q->nb[2] * n_head, 0);
         k_in = ggml_view_4d(ctx, k, d_head, L_k, n_kv_head, N, k->nb[1], k->nb[2], k->nb[2] * n_kv_head, 0);
         v_in = ggml_view_4d(ctx, v, d_head, L_k, n_kv_head, N, v->nb[2], v->nb[1], v->nb[3], 0);
+        if (has_prefix) {
+            prefix_k_in = ggml_view_4d(ctx, prefix_k, d_head, L_prefix, n_kv_head, N, prefix_k->nb[1], prefix_k->nb[2], prefix_k->nb[2] * n_kv_head, 0);
+            prefix_v_in = ggml_view_4d(ctx, prefix_v, d_head, L_prefix, n_kv_head, N, prefix_v->nb[2], prefix_v->nb[1], prefix_v->nb[3], 0);
+        }
     }
     if (sparse) {
         ggml_tensor* out;
@@ -708,7 +747,7 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
         }
     }
     auto out = ggml_ext_sage_attn(runner_ctx, q_in, k_in, v_in, scale, sd_sage_attn_mode(attn_type),
-                                  mask_in, classes, kv_scale);
+                                  mask_in, classes, kv_scale, prefix_k_in, prefix_v_in);
     if (out == nullptr || !ggml_backend_supports_op(runner_ctx->backend, out)) {
         return nullptr;
     }
@@ -726,9 +765,12 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     SDAttentionType attn_type,
                                     float kv_scale,
                                     bool* used_flash_attn,
-                                    int64_t sparse_exact_prefix) {
+                                    int64_t sparse_exact_prefix,
+                                    ggml_tensor* prefix_k,
+                                    ggml_tensor* prefix_v) {
     auto ctx     = runner_ctx->ggml_ctx;
     auto backend = runner_ctx->backend;
+    GGML_ASSERT((prefix_k == nullptr) == (prefix_v == nullptr));
     if (runner_ctx->attn_scale > 0.f) {
         kv_scale = runner_ctx->attn_scale;
     }
@@ -762,7 +804,8 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
 #ifndef SD_USE_UPSTREAM_GGML
     if (attn_type != SDAttentionType::DEFAULT && attn_type != SDAttentionType::FLASH) {
         auto out = ggml_ext_cuda_attention(runner_ctx, q, k, v, mask, skip_reshape, attn_type,
-                                           n_head, n_kv_head, d_head, L_q, L_k, N, scale, kv_scale, sparse_exact_prefix);
+                                           n_head, n_kv_head, d_head, L_q, L_k, N, scale, kv_scale,
+                                           sparse_exact_prefix, prefix_k, prefix_v);
         if (out != nullptr) {
             return ggml_reshape_3d(ctx, out, d_head * n_head, L_q, N);  // [N, L_q, C]
         }
@@ -770,6 +813,18 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
 #else
     (void)sparse_exact_prefix;
 #endif
+
+    if (prefix_k != nullptr && prefix_v != nullptr) {
+        if (prefix_k->type != k->type) {
+            prefix_k = ggml_cast(ctx, prefix_k, k->type);
+        }
+        if (prefix_v->type != v->type) {
+            prefix_v = ggml_cast(ctx, prefix_v, v->type);
+        }
+        k   = ggml_concat(ctx, prefix_k, k, 1);
+        v   = ggml_concat(ctx, prefix_v, v, skip_reshape ? 2 : 1);
+        L_k = k->ne[1];
+    }
 
     if (!skip_reshape) {
         q = ggml_reshape_4d(ctx, q, d_head, n_head, L_q, N);              // [N, L_q, n_head, d_head]
@@ -1152,11 +1207,25 @@ ggml_tensor* ggml_ext_sage_attn(GGMLRunnerContext* runner_ctx,
                                 ggml_sage_attn_mode mode,
                                 ggml_tensor* mask,
                                 ggml_tensor* mask_classes,
-                                float v_scale) {
-    auto ctx                           = runner_ctx->ggml_ctx;
-    ggml_tensor* inputs[]              = {q, k, v, mask, mask_classes};
-    const SDSageAttentionParams params = {scale, mode, v_scale};
-    return ggml_ext_op_create(ctx, sd_ggml_sage_attn_op(), inputs, mask ? 5 : 3, &params);
+                                float v_scale,
+                                ggml_tensor* prefix_k,
+                                ggml_tensor* prefix_v) {
+    auto ctx               = runner_ctx->ggml_ctx;
+    ggml_tensor* inputs[7] = {q, k, v};
+    int count              = 3;
+    uint32_t flags         = 0;
+    if (mask != nullptr) {
+        inputs[count++] = mask;
+        inputs[count++] = mask_classes;
+        flags |= SD_SAGE_ATTN_MASK;
+    }
+    if (prefix_k != nullptr || prefix_v != nullptr) {
+        inputs[count++] = prefix_k;
+        inputs[count++] = prefix_v;
+        flags |= SD_SAGE_ATTN_PREFIX;
+    }
+    const SDSageAttentionParams params = {scale, mode, v_scale, flags};
+    return ggml_ext_op_create(ctx, sd_ggml_sage_attn_op(), inputs, count, &params);
 }
 
 ggml_tensor* ggml_ext_sage_mask_class(GGMLRunnerContext* runner_ctx, ggml_tensor* mask, int32_t block_rows) {
