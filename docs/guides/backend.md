@@ -249,7 +249,7 @@ sd-cli -m model.safetensors -p "a cat" --conv-direct off,diffusion=on
 
 
 - `on` requests direct 2D and 3D convolution.
-- `off` uses the existing im2col-based convolution paths.
+- `off` prefers the im2col-based convolution paths.
 - `auto` first checks support for a representative F16-weight/F32-input direct
   convolution graph. Vulkan then benchmarks direct convolution against im2col
   using two small shapes per dimension, with warmup, output validation, and five
@@ -269,9 +269,16 @@ These are backend-level defaults. GGML still chooses the actual kernel based on
 weight type, shape, and hardware; enabling direct convolution does not guarantee
 that every operation uses implicit GEMM. The CUDA-family implicit GEMM paths
 require F16 weights and can use ordinary direct kernels for other cases.
-For 3D convolution, a supported direct kernel is also used as a fallback when
-the im2col decomposition is unsupported for the actual tensor sizes, including
-when an intermediate reshape or matrix multiplication exceeds backend limits.
+For standard 2D and 3D convolutions, the runner checks the full im2col graph,
+including the matrix multiplication, against the backend's limits. If the graph
+is unsupported, it tries a supported direct kernel even with `off` or a failed
+`auto` probe. A 3D im2col path requiring F32 accumulation skips this switch.
+
+If the full convolution is still unsupported, the runner tries smaller strips
+of output rows. Each strip includes the input rows needed by its kernel. This
+keeps normalization and attention on the full feature map. Joining the strips
+can still run on the CPU if the full output exceeds a backend limit. If a strip
+cannot run even at one output row, ggml schedules the original convolution.
 This option does not change the separately created image upscaler context.
 
 Repeating `--conv-direct` replaces the previous assignment string. Existing
