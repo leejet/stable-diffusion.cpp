@@ -548,9 +548,9 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
             for (int64_t y = 0; y < oh; y += rows) {
                 const int64_t end = std::min(oh, y + rows);
                 const int64_t top = y * s1 - p1, bottom = (end - 1) * s1 - p1 + kh_eff;
-                auto strip        = ggml_ext_slice(runner_ctx, x, 1, std::max<int64_t>(0, top), std::min(x->ne[1], bottom), false);
-                strip             = ggml_ext_pad_ext(runner_ctx, strip, 0, 0, int(std::max<int64_t>(0, -top)),
-                                                     int(std::max<int64_t>(0, bottom - x->ne[1])), 0, 0, 0, 0);
+                auto strip = ggml_ext_slice(runner_ctx, x, 1, std::max<int64_t>(0, top), std::min(x->ne[1], bottom), false);
+                strip      = ggml_ext_pad_ext(runner_ctx, strip, 0, 0, int(std::max<int64_t>(0, -top)),
+                                              int(std::max<int64_t>(0, bottom - x->ne[1])), 0, 0, 0, 0);
                 strips.push_back(conv_2d(strip, 0));
             }
             if (backend == nullptr || ggml_ext_graph_supported(backend, strips[0], x, w)) {

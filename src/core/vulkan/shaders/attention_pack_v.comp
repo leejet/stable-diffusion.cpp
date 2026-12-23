@@ -7,8 +7,8 @@ layout(local_size_x = 32, local_size_y = 8) in;
 layout(constant_id = 0) const uint DIM      = 128;
 layout(constant_id = 1) const uint KEYS     = 64;
 layout(constant_id = 2) const bool TILED_KV = false;
-const uint PADDED                       = (DIM + 15) / 16 * 16;
-const uint TILES                        = (DIM + 31) / 32;
+const uint PADDED                           = (DIM + 15) / 16 * 16;
+const uint TILES                            = (DIM + 31) / 32;
 layout(binding = 0, std430) readonly buffer V {
     float16_t v[];
 };
@@ -42,9 +42,9 @@ void main() {
     for (uint i = y; i < 32; i += 8) {
         if (TILED_KV) {
             // Store each 16x16 K and transposed V fragment in one contiguous block.
-            const uint block = base + ((channel + i) / 16 * (KEYS / 16) + (token % KEYS + x) / 16) * 256;
-            packed_v[block + (i % 16) * 16 + x % 16] = tile[x][i];
-            const uint k_block = base + ((channel + x) / 16 * (KEYS / 16) + (token % KEYS + i) / 16) * 256;
+            const uint block                           = base + ((channel + i) / 16 * (KEYS / 16) + (token % KEYS + x) / 16) * 256;
+            packed_v[block + (i % 16) * 16 + x % 16]   = tile[x][i];
+            const uint k_block                         = base + ((channel + x) / 16 * (KEYS / 16) + (token % KEYS + i) / 16) * 256;
             packed_k[k_block + (i % 16) * 16 + x % 16] = token + i < p.keys ? k[(head * p.keys + token + i) * DIM + channel + x] : float16_t(0);
         } else if (channel + i < PADDED)
             packed_v[base + (channel + i) * KEYS + token % KEYS + x] = tile[x][i];

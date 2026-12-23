@@ -1,11 +1,15 @@
+#include "rope.hpp"
 #include "core/ggml_extensions.h"
-#include "ggml-ext-vulkan.h"
 #include "qkv_value_cast.h"
 #include "rms_rope_apply.h"
 #include "rms_rope_cast.h"
 #include "rms_rope_head64.h"
 #include "rms_rope_head64_cast.h"
+#include "rms_rope_sage_k.h"
+#include "rms_rope_sage_q.h"
+#include "rms_rope_sage_sums.h"
 #include "rope_apply.h"
+#include "sage_mean.h"
 
 #include <algorithm>
 #include <climits>
@@ -68,7 +72,7 @@ namespace sd_vulkan_rope {
                bounded(x, info) && bounded(pe, info) && bounded(node, info) && ggml_nelements(node) / 2 <= UINT32_MAX &&
                (uint64_t(ggml_nelements(node) / 2) + 255) / 256 <= uint64_t(info.max_group_count[0]) * info.max_group_count[1];
     }
-    static bool fused_supports(ggml_backend_dev_t device, const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* rope) {
+    bool fused_supports(ggml_backend_dev_t device, const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* rope) {
         ggml_ext_vulkan_device_info info;
         if (!api(device)->device_info(device, &info) || info.fusion_disabled || !info.subgroup_shuffle || !info.full_subgroups ||
             (info.subgroup_size != 32 && !(info.subgroup_size_control && info.subgroup_min_size <= 32 && info.subgroup_max_size >= 32)) ||
@@ -299,7 +303,33 @@ namespace sd_vulkan_rope {
     static bool overlaps(const ggml_ext_vulkan_buffer_info& a, const ggml_ext_vulkan_buffer_info& b) {
         return a.storage == b.storage && a.offset < b.offset + b.size && b.offset < a.offset + a.size;
     }
-    static ggml_status dispatch(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, const ggml_tensor* chunk, ggml_ext_vulkan_binding target, uint32_t start, uint32_t total) {
+    struct SageBuffers {
+        ggml_ext_vulkan_binding scales, mean, partial;
+    };
+
+    static ggml_status dispatch_key(const ggml_ext_execution_context* execution, const ggml_ext_vulkan_api* service, const ggml_ext_vulkan_binding* bindings, const SageBuffers& sage, FusedParameters params, uint32_t planes) {
+        params.dst_tokens                      = GGML_PAD(params.rope.tokens, 64);
+        const ggml_ext_vulkan_pipeline sums    = {"sd.rms_rope_sage_sums.vulkan", sd_vulkan_shaders::rms_rope_sage_sums,
+                                                  sizeof(sd_vulkan_shaders::rms_rope_sage_sums), 4, sizeof(params), nullptr, 0, 32, true};
+        const ggml_ext_vulkan_binding inputs[] = {bindings[0], bindings[1], sage.partial, bindings[3]};
+        const uint32_t tiles[]                 = {8, planes, 1};
+        auto status                            = service->dispatch(execution->backend, &sums, inputs, &params, tiles);
+        if (status != GGML_STATUS_SUCCESS)
+            return status;
+        const ggml_ext_vulkan_pipeline reduce = {"sd.sage_mean.vulkan", sd_vulkan_shaders::sage_mean, sizeof(sd_vulkan_shaders::sage_mean),
+                                                 2, sizeof(params.rope.tokens), nullptr, 0, 32, true};
+        const ggml_ext_vulkan_binding stats[] = {sage.partial, sage.mean};
+        const uint32_t grid[]                 = {1, planes, 1};
+        status                                = service->dispatch(execution->backend, &reduce, stats, &params.rope.tokens, grid);
+        if (status != GGML_STATUS_SUCCESS)
+            return status;
+        const ggml_ext_vulkan_pipeline pack = {"sd.rms_rope_sage_k.vulkan", sd_vulkan_shaders::rms_rope_sage_k,
+                                               sizeof(sd_vulkan_shaders::rms_rope_sage_k), 6, sizeof(params), nullptr, 0, 32, true};
+        const uint32_t blocks[]             = {params.dst_tokens / 8, planes, 1};
+        return service->dispatch(execution->backend, &pack, bindings, &params, blocks);
+    }
+
+    static ggml_status dispatch(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, const ggml_tensor* chunk, ggml_ext_vulkan_binding target, uint32_t start, uint32_t total, SageBuffers sage = {}) {
         auto device         = ggml_backend_get_device(execution->backend);
         const auto* service = api(device);
         ggml_ext_vulkan_device_info info;
@@ -323,6 +353,7 @@ namespace sd_vulkan_rope {
             const uint32_t groups[]                 = {uint32_t(chunk->ne[1]), std::min(pc.tokens, info.max_group_count[1]), 1};
             return service->dispatch(execution->backend, &pipeline, io, &pc, groups);
         }
+        const bool pack                    = sage.scales.buffer != nullptr;
         const bool head64                  = count > 1 && is_rope(nodes[1]);
         const auto* rope                   = nodes[count == 1 ? 0 : head64 ? 1
                                                                            : 2];
@@ -330,14 +361,15 @@ namespace sd_vulkan_rope {
                                                                           : nodes[0]->src[0];
         const auto* pe                     = rope->src[1];
         const auto* output                 = nodes[count - 1];
-        ggml_ext_vulkan_binding bindings[] = {{x}, {pe}, target, {count == 1 || head64 ? nullptr : nodes[1]->src[1]}};
-        ggml_ext_vulkan_buffer_info buffers[4];
-        const int n_buffers = count == 1 || head64 ? 3 : 4;
+        ggml_ext_vulkan_binding bindings[] = {{x}, {pe}, target, {count == 1 || head64 ? nullptr : nodes[1]->src[1]}, sage.scales, sage.mean};
+        ggml_ext_vulkan_buffer_info buffers[6];
+        const int n_buffers = count == 1 || head64 ? 3 : sage.partial.buffer ? 6
+                                                     : pack                  ? 5
+                                                                             : 4;
         for (int i = 0; i < n_buffers; ++i)
             if (!service->buffer_info(execution->backend, bindings + i, buffers + i))
                 return GGML_STATUS_FAILED;
-        bool alias             = !chunked && (overlaps(buffers[2], buffers[0]) || overlaps(buffers[2], buffers[1]) ||
-                                              (n_buffers == 4 && overlaps(buffers[2], buffers[3])));
+        bool alias             = !pack && !chunked && (overlaps(buffers[2], buffers[0]) || overlaps(buffers[2], buffers[1]) || (n_buffers == 4 && overlaps(buffers[2], buffers[3])));
         const auto destination = bindings[2];
         if (alias) {
             bindings[2] = {nullptr, execution->workspace, 0, ggml_nbytes(output)};
@@ -388,7 +420,12 @@ namespace sd_vulkan_rope {
             pipeline.name       = count > 3 ? "sd.rms_rope_cast.vulkan" : "sd.rms_rope_apply.vulkan";
             pipeline.spirv      = count > 3 ? sd_vulkan_shaders::rms_rope_cast : sd_vulkan_shaders::rms_rope_apply;
             pipeline.spirv_size = count > 3 ? sizeof(sd_vulkan_shaders::rms_rope_cast) : sizeof(sd_vulkan_shaders::rms_rope_apply);
-            if (count > 3) {
+            if (pack && !sage.partial.buffer) {
+                pipeline.name       = "sd.rms_rope_sage_q.vulkan";
+                pipeline.spirv      = sd_vulkan_shaders::rms_rope_sage_q;
+                pipeline.spirv_size = sizeof(sd_vulkan_shaders::rms_rope_sage_q);
+                params.dst_tokens   = GGML_PAD(pc.tokens, 16);
+            } else if (count > 3) {
                 pipeline.constants      = &apply_output_scale;
                 pipeline.constant_count = 1;
             }
@@ -398,15 +435,25 @@ namespace sd_vulkan_rope {
             params.eps                      = param(nodes[0], 0);
             params.w_offset                 = buffers[3].shader_offset / 4;
             params.output_scale             = count == 5 ? param(nodes[3], 0) : 1.f;
-            groups[0]                       = (pc.heads + 3) / 4;
-            groups[1]                       = std::min(pc.tokens, info.max_group_count[1]);
-            groups[2]                       = std::min(uint32_t(x->ne[3]), info.max_group_count[2]);
+            if (sage.partial.buffer)
+                return dispatch_key(execution, service, bindings, sage, params, uint32_t(x->ne[1] * x->ne[3]));
+            groups[0] = (pc.heads + 3) / 4;
+            groups[1] = std::min(pc.tokens, info.max_group_count[1]);
+            groups[2] = std::min(uint32_t(x->ne[3]), info.max_group_count[2]);
         }
         auto status = service->dispatch(execution->backend, &pipeline, bindings, &params, groups);
         if (status == GGML_STATUS_SUCCESS && alias)
             status = service->copy(execution->backend, bindings + 2, &destination);
         return status;
     }
+    ggml_status pack_query(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, ggml_ext_vulkan_binding query, ggml_ext_vulkan_binding scales) {
+        return dispatch(execution, nodes, 3, nullptr, query, 0, 0, {scales, {}, {}});
+    }
+
+    ggml_status pack_key(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, ggml_ext_vulkan_binding key, ggml_ext_vulkan_binding scales, ggml_ext_vulkan_binding mean, ggml_ext_vulkan_binding partial) {
+        return dispatch(execution, nodes, 3, nullptr, key, 0, 0, {scales, mean, partial});
+    }
+
     static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void*, void*) {
         return dispatch(execution, nodes, count, nullptr, {nodes[count - 1]}, 0, 0);
     }

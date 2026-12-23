@@ -293,9 +293,9 @@ to `auto`:
 | --- | --- |
 | `auto` | Flash attention when the backend supports it (see probing below), otherwise ordinary attention. Never selects quantized attention. |
 | `flash` | Request flash attention. Unsupported attention operations still fall back to ordinary attention. |
-| `sage` | Automatically select the highest supported [SageAttention](sage_attention.md) version per CUDA or HIP diffusion device. |
+| `sage` | Automatically select the highest natively accelerated [SageAttention](sage_attention.md) version per CUDA, HIP or Vulkan diffusion device. |
 | `sage1`, `sage2`, `sage2++`, `sage3` | Require a specific [SageAttention version](sage_attention.md) on every diffusion device. |
-| `int8` (alias `i8`) | CUDA or HIP [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
+| `int8` (alias `i8`) | CUDA, HIP or Vulkan [INT8 attention](sage_attention.md#int8-attention) in the diffusion model. |
 | `sol` | CUDA Sol-Attn for compatible diffusion attention layers, with flash attention fallback. |
 | `spark` | CUDA [Spark-Attn](performance.md#spark-attn) for long video sequences. |
 | `off` | Ordinary attention. |
@@ -317,7 +317,7 @@ last setting for the same module or default wins. All SageAttention modes, `int8
 diffusion-only settings. A bare default applies to the diffusion model,
 including the high-noise model, and other modules use `auto`. Assignments such
 as `te=sol` are rejected. Layers that SageAttention or `int8` cannot handle use flash
-attention. Both require a supported CUDA or HIP device. The local window attention of the RelayVSR
+attention. Both require a supported CUDA, HIP or Vulkan device. The local window attention of the RelayVSR
 diffusion model keeps its dedicated CUDA window kernel under all SageAttention modes and `int8`,
 because it is faster than quantized attention over gathered, masked tiles. Context creation does not load models, so it
 succeeds even if the selected quantized attention is unavailable on the device

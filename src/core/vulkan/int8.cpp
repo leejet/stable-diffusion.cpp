@@ -14,6 +14,7 @@
 #include "modulate_convrot.h"
 #include "mul_mat_i8_residual_cm1_amd.h"
 #include "mul_mat_i8_residual_cm2.h"
+#include "mul_mat_i8_residual_pair_cm2.h"
 #include "mul_mat_i8_swiglu_cm1_amd.h"
 #include "mul_mat_i8_swiglu_split_cm1_amd.h"
 #include "mul_mat_i8_swiglu_split_cm2.h"
@@ -499,15 +500,18 @@ namespace sd_vulkan_i8 {
         }
         const auto* mat = node(graph, i);
         const auto* dst = node(graph, i + 1);
-        if (!device.cm2 && use_cm1_amd(device, ggml_nrows(mat), mat->ne[0]) &&
+        if ((device.cm2 || use_cm1_amd(device, ggml_nrows(mat), mat->ne[0])) &&
             ggml_ext_op_get(dst) == sd_ggml_indexed_modulation_op(true) && dst->src[0] == mat) {
             const auto* gate = dst->src[1];
             SDI8Operation op;
             if (!sd_ggml_i8_describe(mat, &op) || op.bias || op.codebook || !can_matmul(device, mat) ||
                 !bounded(device, dst) || !bounded(device, gate) || !bounded(device, dst->src[2]) ||
                 !bounded(device, dst->src[3]) || gate->nb[1] / sizeof(float) > UINT32_MAX ||
-                gate->ne[1] <= 0 || gate->ne[1] > UINT32_MAX)
+                gate->ne[1] <= 0 || gate->ne[1] > UINT32_MAX || gate == dst->src[2])
                 return 0;
+            for (int j = 1; j <= 3; ++j)
+                if (dst->src[j] == mat || dst->src[j]->view_src == mat)
+                    return 0;
             return 2;
         }
         if (i + 2 >= count_nodes(graph))
@@ -759,10 +763,10 @@ namespace sd_vulkan_i8 {
                 }
             auto pipeline = rms ? SD_VK_PIPELINE(rms_modulate_convrot, 6, ModulateParameters) : SD_VK_PIPELINE(modulate_convrot, 5, ModulateParameters);
             if (ids) {
-                pc.table_stride         = uint32_t(mod->nb[1] / 4);
-                pc.table_rows           = uint32_t(mod->ne[1]);
+                pc.table_stride = uint32_t(mod->nb[1] / 4);
+                pc.table_rows   = uint32_t(mod->ne[1]);
                 bindings.push_back({ids});
-                pipeline                = SD_VK_PIPELINE(indexed_rms_convrot, 7, ModulateParameters);
+                pipeline = SD_VK_PIPELINE(indexed_rms_convrot, 7, ModulateParameters);
             }
             pipeline.full_subgroups    = rms;
             const uint32_t constants[] = {k, uint32_t(affine), uint32_t(shift != nullptr), uint32_t(group == 256)};
@@ -803,12 +807,12 @@ namespace sd_vulkan_i8 {
         }
         return finish(e, d, output, dst, alias, status);
     }
-    static uint32_t group_columns(uint32_t cols, uint32_t k, uint32_t tile_cols, bool swiglu) {
+    static uint32_t group_columns(uint32_t cols, uint32_t k, uint32_t tile_cols, bool swiglu, bool residual) {
         if (!cols || !k || !tile_cols)
             return 1;
         const uint64_t col_tiles         = (uint64_t(cols) + tile_cols - 1) / tile_cols;
         const uint64_t weight_tile_bytes = uint64_t(tile_cols) * k * (swiglu ? 2 : 1);
-        const uint64_t growth            = std::clamp(uint64_t(k) / cols, uint64_t(1), uint64_t(2));
+        const uint64_t growth            = residual ? 2 : std::clamp(uint64_t(k) / cols, uint64_t(1), uint64_t(2));
         return uint32_t(std::clamp(uint64_t(8) * 1024 * 1024 * growth / weight_tile_bytes, uint64_t(1), std::min(col_tiles, uint64_t(32))));
     }
     static ggml_status multiply(const ggml_ext_execution_context* e, const Device& d, ggml_tensor* const* nodes, int count) {
@@ -819,7 +823,7 @@ namespace sd_vulkan_i8 {
         const auto* mat         = glu ? glu->src[0] : tail;
         const ggml_tensor *gate = nullptr, *residual = nullptr;
         float output_scale = 1.f;
-        const auto* ids = ggml_ext_op_get(tail) == sd_ggml_indexed_modulation_op(true) ? tail->src[3] : nullptr;
+        const auto* ids    = ggml_ext_op_get(tail) == sd_ggml_indexed_modulation_op(true) ? tail->src[3] : nullptr;
         if (ids) {
             mat      = tail->src[0];
             gate     = tail->src[1];
@@ -872,36 +876,39 @@ namespace sd_vulkan_i8 {
         ggml_ext_vulkan_binding bindings[] = {{op.weight}, {op.input, nullptr, 0, scale_offset}, {op.weight_scale}, {op.input, nullptr, scale_offset, size_t(rows) * 4}, {op.bias ? op.bias : op.weight_scale}, destination, {up_mat ? up.weight : gate}, {up_mat ? up.weight_scale : residual}};
         if (ids)
             bindings[4] = {ids};
-        auto multiply_chunk                = [&](uint32_t first, uint32_t cols) {
+        auto multiply_chunk = [&](uint32_t first, uint32_t cols) {
             const uint32_t output_cols = glu ? uint32_t(glu->ne[0]) : cols;
             auto dispatch              = [&](ggml_ext_vulkan_pipeline pipeline, uint32_t tile_cols, uint32_t tile_rows,
                                              std::initializer_list<uint32_t> constants, uint32_t row_offset, uint32_t dispatch_rows) {
                 if (!dispatch_rows)
                     return GGML_STATUS_SUCCESS;
                 MatParameters pc        = {cols * (up_mat ? 2u : 1u), rows, k, op.bias ? 1u : 0u, row_offset, output_scale,
-                                           group_columns(output_cols, k, tile_cols, glu != nullptr), output_stride, first};
+                                           group_columns(output_cols, k, tile_cols, glu != nullptr, d.cm2 && residual && tile_rows == 128), output_stride, first};
                 pipeline.constants      = constants.begin();
                 pipeline.constant_count = uint32_t(constants.size());
                 const uint32_t groups[] = {(output_cols + tile_cols - 1) / tile_cols, (dispatch_rows + tile_rows - 1) / tile_rows, 1};
                 return d.api->dispatch(e->backend, &pipeline, bindings, &pc, groups);
             };
-            ggml_status status = GGML_STATUS_SUCCESS;
+            ggml_status status         = GGML_STATUS_SUCCESS;
+            const uint32_t gate_stride = ids ? uint32_t(gate->nb[1] / sizeof(float)) : 0u;
+            const uint32_t gate_rows   = ids ? uint32_t(gate->ne[1]) : 0u;
             if (d.cm2) {
-                const bool large_k = k % 4096 == 0 || (rows >= cols && k >= cols);
                 // The aligned store uses a row stride rounded down to 128 columns.
                 const bool aligned_output = cols % 128 == 0 && output_stride % 128 == 0;
                 const uint32_t full_rows  = (glu || aligned_output) ? rows / 128 * 128 : 0;
                 auto pipeline             = residual ? SD_VK_PIPELINE(mul_mat_i8_residual_cm2, 8, MatParameters) : up_mat ? SD_VK_PIPELINE(mul_mat_i8_swiglu_split_cm2, 8, MatParameters)
                                                                                                                           : SD_VK_PIPELINE(mul_mat_i8_tensorwise_cm2, 6, MatParameters);
                 const uint32_t tile_cols  = glu ? 64 : 128;
-                const uint32_t full_k     = (glu || large_k) && k % 128 == 0 ? 128u : 64u;
-                status                    = dispatch(pipeline, tile_cols, 128, {128, 1, glu ? 1u : 0u, tile_cols, full_k}, 0, full_rows);
+                const uint32_t full_k     = k % 128 == 0 ? 128u : 64u;
+                const bool paired         = residual && k % (2 * full_k) == 0;
+                const auto full_pipeline  = paired ? SD_VK_PIPELINE(mul_mat_i8_residual_pair_cm2, 8, MatParameters) : pipeline;
+                status                    = dispatch(full_pipeline, tile_cols, 128, {128, 1, glu ? 1u : 0u, tile_cols, full_k, gate_stride, gate_rows}, 0, full_rows);
                 if (status == GGML_STATUS_SUCCESS) {
                     const bool small         = d.cm2_small && (glu || aligned_output) && rows - full_rows <= 32;
                     const uint32_t tail_cols = small || glu ? 64 : 128, tail_rows = small ? 32 : glu ? 128
                                                                                                      : 64;
                     const uint32_t tail_k = small && k % 256 == 0 ? 256u : 64u;
-                    status                = dispatch(pipeline, tail_cols, tail_rows, {tail_rows, small ? 2u : 0u, glu ? 1u : 0u, tail_cols, tail_k}, full_rows, rows - full_rows);
+                    status                = dispatch(pipeline, tail_cols, tail_rows, {tail_rows, small ? 2u : 0u, glu ? 1u : 0u, tail_cols, tail_k, gate_stride, gate_rows}, full_rows, rows - full_rows);
                 }
             } else if (use_cm1_amd(d, rows, cols)) {
                 const bool deep_k = k >= 16384 && k % 128 == 0 && d.compute.shared_memory >= i8_cm1_amd_shared(8, glu != nullptr);
@@ -913,18 +920,17 @@ namespace sd_vulkan_i8 {
                 }
                 pipeline.full_subgroups         = true;
                 pipeline.required_subgroup_size = 64;
-                constexpr uint32_t large_tile = 256;
-                const bool wide               = rows >= 2048 && !deep_k;
-                const bool large              = wide && !residual && !op.bias &&
-                                                output_cols % (glu ? large_tile / 2 : large_tile) == 0 &&
-                                                d.info.max_group_size[0] >= 2 * large_tile && d.info.max_group_invocations >= 2 * large_tile &&
-                                                d.compute.shared_memory >= i8_cm1_amd_shared(4, glu != nullptr, large_tile);
-                const uint32_t tile           = large ? large_tile : 128;
-                const uint32_t row_tiles      = wide && !large ? 8u : 4u;
-                const uint32_t interleave     = !wide ? 1u : (large || k % 2048 == 0 ? 16u : 2u);
-                status = dispatch(pipeline, glu ? tile / 2 : tile, tile,
-                                  {deep_k ? 8u : 4u, row_tiles, interleave, ids ? uint32_t(gate->nb[1] / sizeof(float)) : 0u,
-                                   ids ? uint32_t(gate->ne[1]) : 0u, 2 * tile}, 0, rows);
+                constexpr uint32_t large_tile   = 256;
+                const bool wide                 = rows >= 2048 && !deep_k;
+                const bool large                = wide && !residual && !op.bias &&
+                                                  output_cols % (glu ? large_tile / 2 : large_tile) == 0 &&
+                                                  d.info.max_group_size[0] >= 2 * large_tile && d.info.max_group_invocations >= 2 * large_tile &&
+                                                  d.compute.shared_memory >= i8_cm1_amd_shared(4, glu != nullptr, large_tile);
+                const uint32_t tile             = large ? large_tile : 128;
+                const uint32_t row_tiles        = wide && !large ? 8u : 4u;
+                const uint32_t interleave       = !wide ? 1u : (large || k % 2048 == 0 ? 16u : 2u);
+                status                          = dispatch(pipeline, glu ? tile / 2 : tile, tile,
+                                                           {deep_k ? 8u : 4u, row_tiles, interleave, gate_stride, gate_rows, 2 * tile}, 0, rows);
             } else {
                 uint32_t coop_rows = 0;
                 if (d.cm_m && k % d.cm_k == 0 && cols % (4 * d.cm_n) == 0 &&
