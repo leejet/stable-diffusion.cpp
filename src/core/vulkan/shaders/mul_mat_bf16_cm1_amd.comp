@@ -6,7 +6,7 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 
-layout(local_size_x = 256) in;
+layout(local_size_x = 256, local_size_x_id = 5) in;
 
 layout(push_constant) uniform Parameters {
     uint cols;
@@ -24,51 +24,85 @@ layout(binding = 1, std430) readonly buffer Activations {
 layout(binding = 2, std430) writeonly buffer Output {
     float result[];
 };
+layout(binding = 2, std430) writeonly buffer PackedResult {
+    uvec2 packed_result[];
+};
+
+layout(binding = 2, std430) writeonly buffer VectorOutput {
+    vec4 out4[];
+};
+layout(binding = 3, std430) readonly buffer Gate {
+    vec4 gate[];
+};
+layout(binding = 4, std430) readonly buffer Residual {
+    vec4 residual[];
+};
+layout(binding = 5, std430) readonly buffer Indices {
+    uint ids[];
+};
 
 // Each uvec4 holds eight BF16 values. Pad the LDS rows by one vector so
 // neighboring rows of a cooperative load hit different banks.
-layout(constant_id = 0) const uint VECTORS = 4;
-layout(constant_id = 1) const bool SWIGLU  = false;
-const uint TILE_COLS                       = SWIGLU ? 64 : 128;
-const uint PITCH                           = VECTORS + 1;
-const uint LOADS                           = VECTORS / 2;
-shared uvec4 tile_a[128 * PITCH];
-shared uvec4 tile_w[128 * PITCH];
-shared float tail[4 * 256];
+layout(constant_id = 0) const uint VECTORS      = 4;
+layout(constant_id = 1) const bool SWIGLU       = false;
+layout(constant_id = 2) const bool PACK         = false;
+layout(constant_id = 3) const uint TABLE_STRIDE = 0;
+layout(constant_id = 4) const uint TABLE_ROWS   = 0;
+const uint THREADS                              = gl_WorkGroupSize.x;
+const uint WAVES                                = THREADS / 64;
+const uint TILE                                 = WAVES / 2 * 64;
+const uint ROW_BLOCKS                           = TILE / 2 / 16;
+const uint TILE_COLS                            = SWIGLU ? TILE / 2 : TILE;
+const uint WAVE_COLS                            = SWIGLU ? 32 : 64;
+const uint ROW_TILES                            = 1024 / TILE;
+const uint PITCH                                = VECTORS + 1;
+const uint LOADS                                = VECTORS / 2;
+shared uvec4 tile_a[TILE * PITCH];
+shared uvec4 tile_w[TILE * PITCH];
+shared float tail[WAVES * 256];
+
+uvec2 pack_bf16(vec4 input_value) {
+    const uvec4 a       = floatBitsToUint(input_value);
+    const bvec4 is_nan  = greaterThan(a & 0x7fffffffu, uvec4(0x7f800000u));
+    const uvec4 rounded = a + 0x7fffu + ((a >> 16) & 1u);
+    // Keep the sign and high payload bits of NaNs and force the quiet bit.
+    const uvec4 b = mix(rounded, a | 0x00400000u, is_nan);
+    return (b.xz >> 16) | (b.yw & 0xffff0000u);
+}
 
 void main() {
-    // Reuse a weight tile across eight neighboring groups of activation rows.
-    const uint first    = gl_WorkGroupID.y / 8 * 8;
-    const uint count    = min(8u, gl_NumWorkGroups.y - first);
-    const uint index    = gl_WorkGroupID.y % 8 * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    const uint row_base = (first + index % count) * 128;
+    // Reuse a weight tile across neighboring groups of activation rows.
+    const uint first    = gl_WorkGroupID.y / ROW_TILES * ROW_TILES;
+    const uint count    = min(ROW_TILES, gl_NumWorkGroups.y - first);
+    const uint index    = gl_WorkGroupID.y % ROW_TILES * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint row_base = (first + index % count) * TILE;
     const uint col_base = index / count * TILE_COLS;
-    const uint wave_row = gl_SubgroupID / 2 * 64;
-    const uint wave_col = gl_SubgroupID % 2 * (TILE_COLS / 2);
+    const uint wave_row = gl_SubgroupID / (WAVES / 2) * (TILE / 2);
+    const uint wave_col = gl_SubgroupID % (WAVES / 2) * WAVE_COLS;
 
     const uint stride = p.k / 8;
     const uint vec    = gl_LocalInvocationIndex % VECTORS;
     const uint seq    = gl_LocalInvocationIndex / VECTORS;
-    const uint line   = seq % 4 * (64 / VECTORS) + seq / 4;
+    const uint line   = seq % 4 * (THREADS / 4 / VECTORS) + seq / 4;
     uint offset_a[LOADS], offset_w[LOADS];
     uvec4 next_a[LOADS], next_w[LOADS];
     [[unroll]] for (uint i = 0; i < LOADS; ++i) {
-        const uint row = line + i * (256 / VECTORS);
+        const uint row = line + i * (THREADS / VECTORS);
         offset_a[i]    = min(row_base + row, p.rows - 1) * stride + vec;
-        const uint col = SWIGLU ? row % 64 + row / 64 * p.cols : row;
+        const uint col = SWIGLU ? row % (TILE / 2) + row / (TILE / 2) * p.cols : row;
         offset_w[i]    = (col_base + col) * stride + vec;
         next_a[i]      = activations[offset_a[i]];
         next_w[i]      = weights[offset_w[i]];
     }
 
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sums[16];
-    [[unroll]] for (uint i = 0; i < 16; ++i) {
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sums[ROW_BLOCKS * 4];
+    [[unroll]] for (uint i = 0; i < ROW_BLOCKS * 4; ++i) {
         sums[i] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
     }
     for (uint k = 0; k < stride; k += VECTORS) {
         barrier();
         [[unroll]] for (uint i = 0; i < LOADS; ++i) {
-            const uint row            = line + i * (256 / VECTORS);
+            const uint row            = line + i * (THREADS / VECTORS);
             tile_a[row * PITCH + vec] = next_a[i];
             tile_w[row * PITCH + vec] = next_w[i];
         }
@@ -81,15 +115,17 @@ void main() {
             next_w[i] = weights[offset_w[i] + next];
         }
         [[unroll]] for (uint j = 0; j < VECTORS; j += 2) {
-            coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[4];
+            coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[ROW_BLOCKS];
             coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[4];
-            [[unroll]] for (uint i = 0; i < 4; ++i) {
+            [[unroll]] for (uint i = 0; i < ROW_BLOCKS; ++i) {
                 coopMatLoad(a[i], tile_a, (wave_row + i * 16) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            [[unroll]] for (uint i = 0; i < 4; ++i) {
                 // Pair each wave's gate columns with the same columns in the up projection.
-                const uint col = SWIGLU ? i % 2 * 16 + i / 2 * 64 : i * 16;
+                const uint col = SWIGLU ? i % 2 * 16 + i / 2 * (TILE / 2) : i * 16;
                 coopMatLoad(b[i], tile_w, (wave_col + col) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
             }
-            [[unroll]] for (uint m = 0; m < 4; ++m) {
+            [[unroll]] for (uint m = 0; m < ROW_BLOCKS; ++m) {
                 [[unroll]] for (uint n = 0; n < 4; ++n) {
                     sums[m * 4 + n] = coopMatMulAdd(a[m], b[n], sums[m * 4 + n]);
                 }
@@ -97,9 +133,9 @@ void main() {
         }
     }
 
-    [[unroll]] for (uint m = 0; m < 4; ++m) {
+    [[unroll]] for (uint m = 0; m < ROW_BLOCKS; ++m) {
         const uint row = row_base + wave_row + m * 16;
-        [[unroll]] for (uint n = 0; n < TILE_COLS / 32; ++n) {
+        [[unroll]] for (uint n = 0; n < WAVE_COLS / 16; ++n) {
             const uint col = col_base + wave_col + n * 16;
             if (SWIGLU) {
                 [[unroll]] for (int i = 0; i < sums[m * 4 + n].length(); ++i) {
@@ -107,17 +143,34 @@ void main() {
                     sums[m * 4 + n][i] = gate / (1.0 + exp(-gate)) * sums[m * 4 + n + 2][i];
                 }
             }
-            if (row + 16 <= p.rows) {
+            if (!PACK && TABLE_ROWS == 0 && row + 16 <= p.rows) {
                 coopMatStore(sums[m * 4 + n], result, row * p.cols + col, p.cols, gl_CooperativeMatrixLayoutRowMajor);
             } else if (row < p.rows) {
-                // Only the final partial matrix needs a masked store.
+                // Use the same row-major scratch for BF16 packing and partial FP32 stores.
                 const uint base = gl_SubgroupID * 256;
                 coopMatStore(sums[m * 4 + n], tail, base, 16, gl_CooperativeMatrixLayoutRowMajor);
                 subgroupMemoryBarrierShared();
                 subgroupBarrier();
-                for (uint i = gl_SubgroupInvocationID; i < 256; i += 64) {
-                    if (row + i / 16 < p.rows) {
-                        result[(row + i / 16) * p.cols + col + i % 16] = tail[base + i];
+                if (PACK || TABLE_ROWS > 0) {
+                    const uint i = gl_SubgroupInvocationID;
+                    if (row + i / 4 < p.rows) {
+                        const uint j   = base + i * 4;
+                        const vec4 v   = vec4(tail[j], tail[j + 1], tail[j + 2], tail[j + 3]);
+                        const uint r   = row + i / 4;
+                        const uint c   = col / 4 + i % 4;
+                        const uint idx = r * (p.cols / 4) + c;
+                        if (PACK)
+                            packed_result[idx] = pack_bf16(v);
+                        else {
+                            const uint id        = min(ids[r], TABLE_ROWS - 1);
+                            precise vec4 product = v * gate[id * (TABLE_STRIDE / 4) + c];
+                            out4[idx]            = residual[idx] + product;
+                        }
+                    }
+                } else {
+                    for (uint i = gl_SubgroupInvocationID; i < 256; i += 64) {
+                        if (row + i / 16 < p.rows)
+                            result[(row + i / 16) * p.cols + col + i % 16] = tail[base + i];
                     }
                 }
                 subgroupBarrier();

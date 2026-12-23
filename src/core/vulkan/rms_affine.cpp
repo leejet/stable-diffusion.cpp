@@ -6,6 +6,7 @@
 #include "ggml-ext-vulkan.h"
 #include "rms_modulate.h"
 #include "rms_modulate_subgroup.h"
+#include "shaders/rms_limits.h"
 
 namespace sd_vulkan_rms_affine {
     struct Parameters {
@@ -20,16 +21,19 @@ namespace sd_vulkan_rms_affine {
             ggml_backend_dev_backend_reg(device), "ggml_ext_vulkan_v1"));
         return query ? query() : nullptr;
     }
-    static bool supported_width(ggml_backend_dev_t device, const ggml_ext_vulkan_device_info& info, int64_t width) {
-        if (width == 3072)
-            return true;
-        if (width != 5376 || !info.full_subgroups || (info.subgroup_size != 32 && info.subgroup_size != 64))
+    static bool use_subgroups(ggml_backend_dev_t device, const ggml_ext_vulkan_device_info& info) {
+        if (!info.full_subgroups || (info.subgroup_size != 32 && info.subgroup_size != 64))
             return false;
         auto query          = reinterpret_cast<ggml_ext_vulkan_compute_api_fn>(ggml_backend_reg_get_proc_address(
             ggml_backend_dev_backend_reg(device), "ggml_ext_vulkan_compute_v1"));
         const auto* compute = query ? query() : nullptr;
         ggml_ext_vulkan_compute_info properties;
         return compute && compute->properties(device, &properties) && properties.subgroup_arithmetic;
+    }
+    static bool supported_width(const ggml_ext_vulkan_device_info& info, int64_t width) {
+        // Native RMSNorm uses smaller reductions for rows of at most 256 elements.
+        return width > SD_RMS_THREADS / 2 && width <= SD_RMS_THREADS * SD_RMS_ITERATIONS &&
+               info.max_group_size[0] >= SD_RMS_THREADS && info.max_group_invocations >= SD_RMS_THREADS;
     }
     static bool bounded(const ggml_tensor* t, const ggml_ext_vulkan_device_info& info) {
         if (!t || t->type != GGML_TYPE_F32 || t->nb[0] != 4 || ggml_nbytes(t) > info.max_buffer_range - (info.buffer_alignment - 1))
@@ -82,9 +86,8 @@ namespace sd_vulkan_rms_affine {
         if (nodes[0]->op != GGML_OP_RMS_NORM || nodes[1]->op != GGML_OP_MUL)
             return 0;
         const auto* x = nodes[0]->src[0];
-        if (!bounded(x, info) || !supported_width(device, info, x->ne[0]) || available < 3 || !ggml_is_contiguous(x) ||
-            x->ne[1] <= 1 || x->ne[1] > info.max_group_count[0] || x->ne[2] != 1 || x->ne[3] != 1 ||
-            info.max_group_size[0] < 512 || info.max_group_invocations < 512)
+        if (!bounded(x, info) || !supported_width(info, x->ne[0]) || available < 3 || !ggml_is_contiguous(x) ||
+            x->ne[1] <= 1 || x->ne[1] > info.max_group_count[0] || x->ne[2] != 1 || x->ne[3] != 1)
             return 0;
         int count;
         const bool indexed = ggml_ext_op_get(nodes[2]) == sd_ggml_indexed_modulation_op(false);
@@ -126,7 +129,7 @@ namespace sd_vulkan_rms_affine {
                 continue;
             const auto* weighted = node->src[0];
             if (!weighted || weighted->op != GGML_OP_MUL || !weighted->src[0] ||
-                weighted->src[0]->op != GGML_OP_RMS_NORM || !supported_width(device, info, weighted->ne[0]))
+                weighted->src[0]->op != GGML_OP_RMS_NORM || !supported_width(info, weighted->ne[0]))
                 continue;
             for (int j = i - 2; j >= std::max(0, i - 32); --j) {
                 if (ggml_graph_node(graph, j) == weighted->src[0] && ggml_graph_node(graph, j + 1) == weighted) {
@@ -185,7 +188,7 @@ namespace sd_vulkan_rms_affine {
         pipeline.name                     = "sd.rms_modulate.vulkan";
         pipeline.spirv                    = sd_vulkan_shaders::rms_modulate;
         pipeline.spirv_size               = sizeof(sd_vulkan_shaders::rms_modulate);
-        if (p.ne[0] == 5376) {
+        if (use_subgroups(device, info)) {
             pipeline.name           = "sd.rms_modulate_subgroup.vulkan";
             pipeline.spirv          = sd_vulkan_shaders::rms_modulate_subgroup;
             pipeline.spirv_size     = sizeof(sd_vulkan_shaders::rms_modulate_subgroup);
