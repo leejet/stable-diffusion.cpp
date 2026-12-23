@@ -48,6 +48,7 @@ namespace sd {
         std::weak_ptr<DeviceResidencyManager> residency_manager_;
         RunnerCache cache_;
         GraphCutTensorCache cut_cache_;
+        size_t deferred_cut_bytes_ = 0;
         ComputeWorkspace workspace_;
         std::unordered_set<ggml_tensor*> params_;
         std::vector<ggml_backend_t> extra_backends_;

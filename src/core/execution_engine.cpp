@@ -649,17 +649,20 @@ namespace sd {
             GraphExecution& runner;
             SegmentWeightPipeline& weights;
             SegmentProgressScope& progress;
+            std::function<void(CachedTensors)> release_cuts;
             GraphContext context{nullptr, ggml_free};
 #ifndef SD_USE_UPSTREAM_GGML
             struct Pending {
                 std::shared_ptr<ggml_backend_submission> submission;
                 std::vector<ggml_tensor*> leases;
+                CachedTensors unused_cuts;
+                size_t unused_cut_bytes = 0;
                 GraphContext context{nullptr, ggml_free};
                 size_t completed = 0;
             };
             std::deque<Pending> pending;
 
-            bool defer(size_t completed) {
+            bool defer(size_t completed, CachedTensors& unused) {
                 pending.emplace_back();
                 auto& item      = pending.back();
                 auto& workspace = runner.session_.workspace_;
@@ -673,6 +676,21 @@ namespace sd {
                 item.leases = weights.take_leases();
                 if (runner.manager_ && runner.manager_->residency().release_after(item.leases, runner.session_.backend_, event))
                     item.leases.clear();
+                item.unused_cuts = std::move(unused);
+                if (!item.unused_cuts.empty()) {
+                    const auto device = ggml_backend_get_device(runner.session_.backend_);
+                    for (const auto& entry : item.unused_cuts) {
+                        if (entry.second != nullptr && entry.second->buffer != nullptr &&
+                            !ggml_backend_buffer_is_host(entry.second->buffer) &&
+                            ggml_backend_buft_get_device(ggml_backend_buffer_get_type(entry.second->buffer)) == device) {
+                            item.unused_cut_bytes = add_bytes(item.unused_cut_bytes, ggml_backend_buffer_get_size(entry.second->buffer));
+                        }
+                    }
+                    if (item.unused_cut_bytes != 0) {
+                        runner.session_.deferred_cut_bytes_ = add_bytes(runner.session_.deferred_cut_bytes_, item.unused_cut_bytes);
+                        runner.sync_runtime_residency();
+                    }
+                }
                 item.context   = std::move(context);
                 item.completed = completed;
                 // The next LoRA merge may need to reclaim this segment's
@@ -684,10 +702,21 @@ namespace sd {
 
             void retire() {
                 auto& item = pending.front();
-                // A queued upload can still own an alias to the submission event.
-                if (item.submission.use_count() > 1 && !ggml_backend_submission_ready(item.submission.get()))
+                // A queued upload can still own an alias to the submission event,
+                // and deferred cuts must stay alive until their last reader finishes.
+                if ((item.submission.use_count() > 1 || !item.unused_cuts.empty()) &&
+                    !ggml_backend_submission_ready(item.submission.get()))
                     ggml_backend_event_synchronize(ggml_backend_submission_event(item.submission.get()));
                 item.submission.reset();
+                auto cuts             = std::move(item.unused_cuts);
+                const auto cut_bytes  = item.unused_cut_bytes;
+                item.unused_cut_bytes = 0;
+                if (cut_bytes != 0) {
+                    runner.session_.deferred_cut_bytes_ -= std::min(runner.session_.deferred_cut_bytes_, cut_bytes);
+                    runner.sync_runtime_residency();
+                }
+                if (!cuts.empty())
+                    release_cuts(std::move(cuts));
                 if (runner.manager_)
                     runner.manager_->residency().release(item.leases);
                 const auto completed = item.completed;
@@ -700,7 +729,7 @@ namespace sd {
                     retire();
             }
 #else
-            bool defer(size_t) { return false; }
+            bool defer(size_t, CachedTensors&) { return false; }
             void collect(bool = false) {}
 #endif
 
@@ -720,7 +749,7 @@ namespace sd {
                     runner.failure_             = AllocStatus::Failed;
                 }
             }
-        } active{*this, weights, segment_progress};
+        } active{*this, weights, segment_progress, release_cuts};
 
         for (size_t index = 0; index < plan.segments.size(); ++index) {
             const auto& segment = plan.segments[index];
@@ -771,7 +800,7 @@ namespace sd {
                     host_input = task_.inputs.count(ggml_graph_cut::leaf_tensor(segment_graph, i)) != 0;
                 for (int i = 0; !host_input && i < ggml_graph_n_nodes(segment_graph); ++i)
                     host_input = task_.inputs.count(ggml_graph_node(segment_graph, i)) != 0;
-                if (!host_input && unused_cut_outputs.empty() && active.defer(index)) {
+                if (!host_input && active.defer(index, unused_cut_outputs)) {
                     active.collect();
                 } else {
                     if (!active.finish()) {
@@ -808,11 +837,15 @@ namespace sd {
             const size_t cut_bytes = last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment);
             size_t new_cache_bytes = add_bytes(cut_bytes, session_.cache_.pending_bytes(segment_graph));
             auto ensure_capacity   = [&]() {
+                auto build_requests = [&]() {
+                    auto built = memory_requests(measurement.buffers, new_cache_bytes);
+                    if (scratch && !session_.workspace_.active()) {
+                        built.front().reused_buffer_bytes = primary.scratch_bytes;
+                    }
+                    return built;
+                };
                 sync_runtime_residency();
-                auto requests = memory_requests(measurement.buffers, new_cache_bytes);
-                if (scratch && !session_.workspace_.active()) {
-                    requests.front().reused_buffer_bytes = primary.scratch_bytes;
-                }
+                auto requests = build_requests();
                 if (manager != nullptr) {
                     for (const auto& request : requests) {
                         manager->residency().trim_buffer_pool(request, weights.params(index));
@@ -831,14 +864,22 @@ namespace sd {
                 }
 #ifndef SD_USE_UPSTREAM_GGML
                 while (!active.pending.empty()) {
+                    const size_t before = session_.deferred_cut_bytes_;
                     active.retire();
+                    if (session_.deferred_cut_bytes_ != before) {
+                        requests       = build_requests();
+                        quiet_requests = requests;
+                        for (auto& request : quiet_requests) {
+                            request.quiet = true;
+                        }
+                    }
                     if (weights.ensure_segment_capacity(index, quiet_requests, nullptr) == AllocStatus::Success)
                         return AllocStatus::Success;
                 }
 #endif
                 if (session_.workspace_.release_excess(measurement)) {
                     sync_runtime_residency();
-                    requests = memory_requests(measurement.buffers, new_cache_bytes);
+                    requests = build_requests();
                 }
                 return weights.ensure_segment_capacity(index, requests, &device_memory_error_);
             };
@@ -1000,8 +1041,10 @@ namespace sd {
         size_t bytes = workspace_.bytes(backend);
         if (backend == backend_) {
             const auto add = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
-            bytes          = add(bytes, cache_.resident_bytes(ggml_backend_get_device(backend)));
-            bytes          = add(bytes, cut_cache_.resident_bytes(ggml_backend_get_device(backend)));
+            const auto device = ggml_backend_get_device(backend);
+            bytes             = add(bytes, cache_.resident_bytes(device));
+            bytes             = add(bytes, cut_cache_.resident_bytes(device));
+            bytes             = add(bytes, deferred_cut_bytes_);
         }
         return bytes;
     }
@@ -1079,6 +1122,7 @@ namespace sd {
         session.workspace_.release();
         session.cache_.clear();
         session.cut_cache_.clear();
+        session.deferred_cut_bytes_ = 0;
         session.logged_compute_bytes_.clear();
         session.logged_segment_count_ = 0;
         if (auto manager = session.residency_manager_.lock()) {
@@ -1138,6 +1182,7 @@ namespace sd {
         GGML_ASSERT(!session.executing_);
         session.cache_.graph_end(false);
         session.cut_cache_.clear();
+        session.deferred_cut_bytes_ = 0;
         session.workspace_.release();
         sync_residency(session);
     }
@@ -1173,6 +1218,7 @@ namespace sd {
         const bool success = result.status == GGML_STATUS_SUCCESS;
         session.cache_.graph_end(success);
         session.cut_cache_.clear();
+        session.deferred_cut_bytes_ = 0;
         if (!success) {
             result.output = {};
             session.workspace_.release();
