@@ -181,11 +181,11 @@ namespace Flux3 {
                 clean_vec     = ggml_add(gc, clean_vec, ref_vec);
             }
             mark_prelude(image_vec, "image_vec");
-            // Materialize the shared RoPE leaf once so later segments do not keep
+            // Wrap the shared RoPE leaf in a same-shape view so later segments do not keep
             // a host input dependency that disables deferred synchronization.
             if (ctx->backend && !sd_backend_is_cpu(ctx->backend) && pe != nullptr && pe->buffer == nullptr) {
                 if (pe->op == GGML_OP_NONE) {
-                    pe = ggml_dup(gc, pe);
+                    pe = ggml_reshape_4d(gc, pe, pe->ne[0], pe->ne[1], pe->ne[2], pe->ne[3]);
                 }
                 mark_prelude(pe, "pe");
             }
