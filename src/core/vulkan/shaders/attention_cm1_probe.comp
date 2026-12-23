@@ -34,10 +34,10 @@ void main() {
     const uint start = (lane % 16) * 16 + 1;
     if (gl_SubgroupSize == 64) {
         const uint first = start + (lane / 16 % 2) * 8 + lane / 32 * 4;
-        bool matches = a.length() == 4 && b.length() == 4 && c.length() == 4;
+        bool matches     = a.length() == 4 && b.length() == 4 && c.length() == 4;
         for (int i = 0; i < 4 && matches; ++i) {
             const float expected = float(first + i);
-            matches = float(a[i]) == expected && float(b[i]) == expected && c[i] == expected;
+            matches              = float(a[i]) == expected && float(b[i]) == expected && c[i] == expected;
         }
         layout_bits[lane] = matches ? 64u : 0u;
         return;

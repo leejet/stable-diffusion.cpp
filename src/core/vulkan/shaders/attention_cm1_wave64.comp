@@ -63,11 +63,11 @@ void main() {
     C result[2][CHANNEL_TILES];
     float maximum[2], sum[2];
     [[unroll]] for (uint r = 0; r < 2; ++r) {
-        maximum[r] = -1.0 / 0.0;
-        sum[r]     = 0.0;
+        maximum[r]       = -1.0 / 0.0;
+        sum[r]           = 0.0;
         const uint qbase = (head * p.queries + min(row0 + r * 16, p.queries - 1)) * (DIM / 4);
         [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
-            result[r][d] = C(0);
+            result[r][d]    = C(0);
             const vec4 data = q[qbase + d * 4 + part];
             [[unroll]] for (int i = 0; i < 4; ++i)
                 query[r][d][i] = float16_t(data[i]);
@@ -75,7 +75,7 @@ void main() {
     }
 
     for (uint base = 0; base < p.keys; base += KEYS) {
-        const uint tile   = kv * ((p.keys + KEYS - 1) / KEYS) + base / KEYS;
+        const uint tile = kv * ((p.keys + KEYS - 1) / KEYS) + base / KEYS;
         // Add the high lane bit last to keep the packed K/V address calculation cheap on RADV.
         const uint offset = tile * (CHANNEL_TILES * KEY_TILES * 64) + lane % 16 * 4 + half_tile + lane / 32;
         C scores[2][KEY_TILES];
@@ -124,8 +124,8 @@ void main() {
                 subtotal = subgroupShuffle(subtotal, lane ^ 32);
                 float prob[4];
                 [[unroll]] for (uint i = 0; i < 4; ++i) {
-                    prob[i]                = exp2(scores[r][t][i] - maximum[r]);
-                    subtotal              += prob[i];
+                    prob[i] = exp2(scores[r][t][i] - maximum[r]);
+                    subtotal += prob[i];
                     probabilities[r][t][i] = float16_t(prob[i]);
                 }
                 subtotal = subgroupShuffle(subtotal, lane ^ 32);
@@ -133,7 +133,7 @@ void main() {
                     subtotal += prob[i];
             }
             subtotal += subgroupShuffle(subtotal, lane ^ 16);
-            sum[r]    = fma(sum[r], rescale[r], subtotal);
+            sum[r] = fma(sum[r], rescale[r], subtotal);
         }
         [[unroll]] for (uint r = 0; r < 2; ++r) {
             if (subgroupMax(uint(rescale[r] != 1.0)) != 0) {

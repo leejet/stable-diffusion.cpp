@@ -529,8 +529,8 @@ Vulkan dispatch, buffer, copy, and workspace services without private backend
 headers. Vulkan currently handles packed group-256 activations with separate
 weight scales; unsupported custom nodes fall back to CPU.
 
-On AMD CM1 devices, BF16 and bias-free INT8 projections can apply the
-indexed gate and add the residual as they write the result. The gate
+AMD CM1 supports indexed residuals for BF16 and bias-free INT8 projections.
+NV cooperative matrix 2 supports them for bias-free INT8 projections. The gate
 comes from the token's row in the strided modulation table. The product
 rounds before the residual addition, matching the standalone operator.
 
@@ -633,6 +633,40 @@ output with a local CUDA kernel. It retains the SM80 compatibility path and the
 SageAttention2/2++ toolkit and architecture requirements; the INT8 mode needs
 SM75. Capability checks use
 the application's compiled CUDA target as well as the physical device.
+
+The Vulkan adapter in `src/core/vulkan/attention.cpp` probes the INT32 and
+FP32 accumulator layouts before registering SageAttention and INT8 attention.
+`sage_pack.comp` packs strided inputs into scheduler workspace. When a
+contiguous query view follows a fusible RMSNorm, multiply and RoPE chain,
+the RoPE shader writes INT8 queries and their scales directly into that
+workspace. Other graphs keep the separate query pack. `sage_cm1.comp`
+computes online softmax over 64 keys at a time. For INT8 PV it quantizes
+probabilities relative to each tile's maximum and subtracts 128 to use signed
+cooperative matrices. Adding 128 times the tile's quantized V column sums
+restores the unsigned product before rescaling and accumulating in FP32.
+
+SageAttention2 and 2++ use E4M3 PV with FP32 and FP16 partial sums respectively.
+The ggml Vulkan backend exposes E4M3 matrices through `matrix_properties`
+only when both shader float8 and float8 cooperative matrices are enabled.
+A second probe checks the lane layouts of FP8 probabilities, INT8 keys
+and FP8 values. Matching 16×16×16 matrices can reuse the accumulator
+order for probabilities. For SageAttention2 the packers combine two
+eight-byte K or V fragments per lane into one 16-byte load. The kernel
+reads K directly and shares V across subgroups while computing QK.
+When every lane retains its running maximum, the subgroup adds the
+partial result without rescaling. Unrecognized layouts use standard
+cooperative loads through shared memory.
+
+Matching 16×16×32 matrices need a permutation within each 16-key tile
+to pass probabilities in registers. Other layouts stage probabilities
+through shared memory. For SageAttention2 and 2++, the probe also checks
+the INT8 and FP8 B operands. With matching layouts and at least 8,192 tokens
+in each sequence, the packers arrange K and V in lane order for direct
+register loads. Eight independent subgroups process 16 queries each and
+prefetch V before masking the final key tile. A subgroup with no queries
+can exit early because this path has no workgroup barriers.
+The threshold comes from operator timings on an RTX 4090. Shorter
+sequences keep the shared-memory path. Both paths use the same workspace.
 
 The HIP adapter in `src/core/cuda/hip_sage_attention.cu` registers the same
 operator for wave32 RDNA3, RDNA3.5 and RDNA4 devices. It checks the compiled

@@ -10,10 +10,10 @@
 layout(local_size_x = 256, local_size_x_id = 5) in;
 
 // Two wave rows cover a square tile. Each wave computes 64 projection columns.
-const uint THREADS     = gl_WorkGroupSize.x;
-const uint WAVES       = THREADS / 64;
-const uint TILE        = WAVES / 2 * 64;
-const uint ROW_BLOCKS  = TILE / 2 / 16;
+const uint THREADS    = gl_WorkGroupSize.x;
+const uint WAVES      = THREADS / 64;
+const uint TILE       = WAVES / 2 * 64;
+const uint ROW_BLOCKS = TILE / 2 / 16;
 
 layout(push_constant) uniform parameter {
     uint n;
@@ -229,7 +229,7 @@ void main() {
                     precise float v = float(sums[m * 4 + n][j]) * intBitsToFloat(activation_scale[j]) * intBitsToFloat(weight_scale[j]);
 #ifdef SWIGLU
                     precise float u = float(sums[m * 4 + n + 2][j]) * intBitsToFloat(activation_scale[j]) * intBitsToFloat(up_scale[j]);
-                    v = v / (1.0 + exp(-v)) * u;
+                    v               = v / (1.0 + exp(-v)) * u;
 #endif
                     value[j] = floatBitsToInt(v);
                 }

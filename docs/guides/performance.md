@@ -41,8 +41,11 @@ These modes require patched GGML and kernels compiled for your GPU. CUDA
 requires Toolkit 12 or newer. HIP supports `sage` and `int8` on RDNA3, RDNA3.5
 and RDNA4 for unmasked attention with head dimensions up to 128. See the
 [HIP support table](sage_attention.md#hip) for version requirements.
+[Vulkan](sage_attention.md#vulkan) supports `sage`, `sage1`, `sage2`, `sage2++` and `int8` for the
+same layer shapes on devices with compatible INT8 and FP16 cooperative matrices.
+`sage2` and `sage2++` additionally require native FP8 matrix operations.
 
-| CLI option | Minimum NVIDIA GPU | When to try it |
+| CLI option | Minimum CUDA GPU | When to try it |
 | --- | --- | --- |
 | `--attn-type sage` or `--sage-attn` | SM80 | Unmasked attention with head dimensions up to 128. Selects the highest supported [SageAttention version](sage_attention.md). |
 | `--attn-type int8` or `--attn-type i8` | SM75 | Head dimensions up to 256, including layers with supported additive masks |
@@ -62,7 +65,7 @@ fallback path.
 
 Attention quantization is independent of weight quantization. Use `sage1`,
 `sage2`, `sage2++` or `sage3` to force a version. SageAttention3 uses NVFP4
-for both matrix products on supported Blackwell GPUs. Earlier versions use
+for both matrix products on supported CUDA Blackwell GPUs. Earlier versions use
 INT8 queries and keys with FP16 or FP8 probabilities and values.
 INT8 attention uses 8-bit probabilities and values with INT32 accumulation.
 On CUDA it can skip fully masked blocks of 64 keys. See the

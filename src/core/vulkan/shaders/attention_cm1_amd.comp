@@ -59,7 +59,7 @@ shared uvec4 key_tile[TILED_KV ? 1 : KEYS * STRIDE];
 
 void load_fragment(out A fragment, uvec4 data) {
     [[unroll]] for (int i = 0; i < 4; ++i) {
-        const f16vec2 pair = unpackFloat2x16(data[i]);
+        const f16vec2 pair  = unpackFloat2x16(data[i]);
         fragment[2 * i]     = pair.x;
         fragment[2 * i + 1] = pair.y;
     }
@@ -82,8 +82,8 @@ void main() {
         result[d] = C(0);
         if (TILED_KV) {
             // Keep pairs packed across the key loop instead of rebuilding the WMMA operand per tile.
-            const vec4 lo = q[qbase + d * 4 + part * 2];
-            const vec4 hi = q[qbase + d * 4 + part * 2 + 1];
+            const vec4 lo    = q[qbase + d * 4 + part * 2];
+            const vec4 hi    = q[qbase + d * 4 + part * 2 + 1];
             const uvec4 data = uvec4(packFloat2x16(f16vec2(lo.xy)), packFloat2x16(f16vec2(lo.zw)),
                                      packFloat2x16(f16vec2(hi.xy)), packFloat2x16(f16vec2(hi.zw)));
             [[unroll]] for (int i = 0; i < 4; ++i) {
@@ -106,7 +106,7 @@ void main() {
     float maximum = MASKED ? -3.402823466e38 : -1.0 / 0.0;
     float sum     = 0.0;
     for (uint base = 0; base < p.keys; base += KEYS) {
-        const uint vbase = (kv * ((p.keys + KEYS - 1) / KEYS) + base / KEYS) * (CHANNEL_TILES * 2 * KEYS);
+        const uint vbase         = (kv * ((p.keys + KEYS - 1) / KEYS) + base / KEYS) * (CHANNEL_TILES * 2 * KEYS);
         const uint fragment_base = vbase + lane % 16 * 2 + part;
         if (!TILED_KV) {
             barrier();

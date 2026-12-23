@@ -4,13 +4,34 @@
 #include "attention_pack_v.h"
 #include "core/console_output.h"
 #include "core/ggml_extend_backend.h"
+#include "core/ggml_extensions.h"
 #include "ggml-cpp.h"
 #include "ggml-ext-vulkan.h"
+#include "rope.hpp"
+#include "sage_cm1_k16.h"
+#include "sage_cm1_k16_fp8.h"
+#include "sage_cm1_k16_fp8_half.h"
+#include "sage_cm1_k16_int8.h"
+#include "sage_cm1_k32.h"
+#include "sage_cm1_k32_fp8.h"
+#include "sage_cm1_k32_fp8_direct.h"
+#include "sage_cm1_k32_fp8_half.h"
+#include "sage_cm1_k32_fp8_half_direct.h"
+#include "sage_cm1_k32_int8.h"
+#include "sage_cm1_probe.h"
+#include "sage_fp8_probe_k16.h"
+#include "sage_fp8_probe_k32.h"
+#include "sage_pack_qk.h"
+#include "sage_pack_v.h"
+#include "sage_pack_v_fp8.h"
+#include "sage_stats.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <map>
 
 namespace sd_vulkan_attention {
     struct Parameters {
@@ -79,8 +100,10 @@ namespace sd_vulkan_attention {
         bool wave64      = false;
     };
 
-    static uint32_t probe_wave(ggml_backend_t backend, uint32_t wave) {
-        using namespace sd_vulkan_shaders;
+    static uint32_t probe(ggml_backend_t backend, const ggml_ext_vulkan_pipeline& pipeline) {
+        const uint32_t wave = pipeline.required_subgroup_size;
+        if (wave != 32 && wave != 64)
+            return 0;
         const auto* service = api(ggml_backend_get_device(backend));
         ggml_context_ptr ctx(ggml_init({ggml_tensor_overhead(), nullptr, true}));
         if (!ctx)
@@ -90,10 +113,8 @@ namespace sd_vulkan_attention {
         if (!buffer)
             return 0;
 
-        const ggml_ext_vulkan_binding binding   = {result};
-        const ggml_ext_vulkan_pipeline pipeline = {"sd.attention_cm1_probe.vulkan", attention_cm1_probe,
-                                                   sizeof(attention_cm1_probe), 1, 0, &wave, 1, wave, true};
-        const uint32_t groups[]                 = {1, 1, 1};
+        const ggml_ext_vulkan_binding binding = {result};
+        const uint32_t groups[]               = {1, 1, 1};
         if (service->dispatch(backend, &pipeline, &binding, nullptr, groups) != GGML_STATUS_SUCCESS)
             return 0;
         ggml_backend_synchronize(backend);
@@ -103,6 +124,12 @@ namespace sd_vulkan_attention {
             if (lanes[i] != lanes[0])
                 return 0;
         return lanes[0];
+    }
+
+    static uint32_t probe_wave(ggml_backend_t backend, uint32_t wave) {
+        using namespace sd_vulkan_shaders;
+        return probe(backend, {"sd.attention_cm1_probe.vulkan", attention_cm1_probe,
+                               sizeof(attention_cm1_probe), 1, 0, &wave, 1, wave, true});
     }
 
     static Layout* probe_layout(ggml_backend_t backend) {
@@ -244,17 +271,387 @@ namespace sd_vulkan_attention {
 
         const ggml_ext_vulkan_binding bindings[] = {{q}, keys, packed, {nodes[count - 1]}, {mask ? mask : k}};
         const ggml_ext_vulkan_pipeline pipeline  = tiled && layout.wave64
-            ? ggml_ext_vulkan_pipeline{"sd.attention_cm1_wave64.vulkan", attention_cm1_wave64, sizeof(attention_cm1_wave64),
-                                       4, sizeof(pc), constants, 2, 64, true}
-            : ggml_ext_vulkan_pipeline{"sd.attention_cm1_amd.vulkan", attention_cm1_amd, sizeof(attention_cm1_amd),
-                                       5, sizeof(pc), constants, 6, 32, true};
+                                                       ? ggml_ext_vulkan_pipeline{"sd.attention_cm1_wave64.vulkan", attention_cm1_wave64, sizeof(attention_cm1_wave64),
+                                                                                  4, sizeof(pc), constants, 2, 64, true}
+                                                       : ggml_ext_vulkan_pipeline{"sd.attention_cm1_amd.vulkan", attention_cm1_amd, sizeof(attention_cm1_amd),
+                                                                                  5, sizeof(pc), constants, 6, 32, true};
         const uint32_t groups[]                  = {(pc.queries + 127) / 128, uint32_t(q->ne[2]), 1};
         return service->dispatch(e->backend, &pipeline, bindings, &pc, groups);
+    }
+
+    namespace sage {
+        static uint32_t padded_dim(int64_t dim) {
+            // A subgroup packs 32 channels and each workgroup copies 128 vectors per pass.
+            return uint32_t(GGML_PAD(dim, 32));
+        }
+
+        struct Kernel {
+            uint32_t depth;
+            bool interleaved, fp8, fp8_half, register_p, register_kv;
+
+            ggml_sage_attn_mode select(ggml_sage_attn_mode mode) const {
+                if (mode != GGML_SAGE_ATTN_AUTO)
+                    return mode;
+                return fp8_half ? GGML_SAGE_ATTN_2_PLUS_PLUS : fp8 ? GGML_SAGE_ATTN_2
+                                                                   : GGML_SAGE_ATTN_1;
+            }
+
+            bool supports(ggml_sage_attn_mode mode) const {
+                switch (mode) {
+                    case GGML_SAGE_ATTN_AUTO:
+                    case GGML_SAGE_ATTN_1:
+                    case GGML_SAGE_ATTN_INT8:
+                        return true;
+                    case GGML_SAGE_ATTN_2:
+                        return fp8;
+                    case GGML_SAGE_ATTN_2_PLUS_PLUS:
+                        return fp8_half;
+                    default:
+                        return false;
+                }
+            }
+        };
+
+        struct Workspace {
+            ggml_ext_vulkan_binding q, k, v, qs, ks, km, vs, correction;
+            size_t bytes = 0;
+
+            Workspace(const ggml_tensor* dst, const Kernel& kernel, ggml_sage_attn_mode mode, ggml_backend_buffer_t buffer = nullptr) {
+                mode               = kernel.select(mode);
+                const bool int8    = mode == GGML_SAGE_ATTN_INT8;
+                const bool quant_v = int8 || mode == GGML_SAGE_ATTN_2 || mode == GGML_SAGE_ATTN_2_PLUS_PLUS;
+                const auto* query  = dst->src[0];
+                const auto* key    = dst->src[1];
+                const size_t dim   = padded_dim(query->ne[0]);
+                const size_t nq    = GGML_PAD(query->ne[1], 16) * query->ne[2] * query->ne[3];
+                const size_t nk    = GGML_PAD(key->ne[1], 64) * key->ne[2] * key->ne[3];
+                const size_t nc    = dim * key->ne[2] * key->ne[3];
+                auto reserve       = [&](size_t size) {
+                    ggml_ext_vulkan_binding binding = {nullptr, buffer, bytes, size};
+                    bytes += GGML_PAD(size, 256);
+                    return binding;
+                };
+                q          = reserve(nq * dim);
+                k          = reserve(nk * dim);
+                v          = reserve(nk * dim * (quant_v ? 1 : 2));
+                qs         = reserve(nq * sizeof(float));
+                ks         = reserve(nk * sizeof(float));
+                km         = reserve(nc * sizeof(float));
+                vs         = quant_v ? reserve(2 * nc * sizeof(float)) : km;
+                correction = int8 ? reserve(nk / 64 * dim * sizeof(int32_t)) : km;
+            }
+        };
+
+        static bool supports(ggml_backend_dev_t dev, const ggml_tensor* dst, void* data) {
+            const auto& kernel = *static_cast<const Kernel*>(data);
+            SDSageAttentionParams params;
+            if (!sd_ggml_sage_attn_describe(dst, &params) || dst->src[3] || dst->view_src || dst->ne[0] > 128 ||
+                !kernel.supports(params.mode))
+                return false;
+            ggml_ext_vulkan_device_info info;
+            if (!api(dev)->device_info(dev, &info) || ggml_nbytes(dst) > info.max_buffer_range)
+                return false;
+            for (int i = 0; i < 3; ++i) {
+                const auto* t = dst->src[i];
+                if (t->view_offs % t->nb[0] || ggml_nbytes(t) > info.max_buffer_range - (info.buffer_alignment - 1) ||
+                    t->ne[2] * t->ne[3] > info.max_group_count[1])
+                    return false;
+            }
+            const auto* q = dst->src[0];
+            const auto* k = dst->src[1];
+            // Packing handles eight tokens per group, or 64 tokens and 16 channels for V.
+            if (GGML_PAD(q->ne[1], 16) / 8 > info.max_group_count[0] ||
+                GGML_PAD(k->ne[1], 64) / 8 > info.max_group_count[0])
+                return false;
+            return Workspace(dst, kernel, params.mode).bytes <= info.max_buffer_range;
+        }
+
+        static bool rope_chain(ggml_backend_dev_t dev, ggml_tensor* const* nodes, const ggml_tensor* input) {
+            const auto* rope = nodes[2];
+            return nodes[3] == input && input->op == GGML_OP_VIEW && input->src[0] == rope && input->type == rope->type &&
+                   !input->view_offs && ggml_is_contiguous(input) && input->ne[0] == rope->ne[0] && input->ne[1] == rope->ne[1] &&
+                   ggml_nelements(input) == ggml_nelements(rope) && sd_vulkan_rope::fused_supports(dev, nodes[0], nodes[1], rope);
+        }
+
+        static bool use_direct_kv(const Kernel& kernel, const ggml_tensor* dst, ggml_sage_attn_mode mode) {
+            // Packing B fragments for direct loads only pays off on long attention sequences.
+            return kernel.depth == 32 && kernel.register_kv && (mode == GGML_SAGE_ATTN_2 || mode == GGML_SAGE_ATTN_2_PLUS_PLUS) &&
+                   dst->src[0]->ne[1] >= 8192 && dst->src[1]->ne[1] >= 8192;
+        }
+
+        static bool pack_keys(const ggml_tensor* dst, void* data) {
+            const auto& kernel = *static_cast<const Kernel*>(data);
+            SDSageAttentionParams params;
+            if (!sd_ggml_sage_attn_describe(dst, &params) || !use_direct_kv(kernel, dst, kernel.select(params.mode)))
+                return false;
+            // The mean pass has only eight workgroups per KV plane. With too few
+            // planes the extra rotation is slower than rereading the FP32 keys.
+            const auto* key = dst->src[1];
+            return key->ne[2] * key->ne[3] >= 24;
+        }
+
+        static void optimize_rope(ggml_backend_dev_t dev, ggml_cgraph* graph, void* data) {
+            auto** nodes = ggml_graph_nodes(graph);
+            for (int i = 4; i < ggml_graph_n_nodes(graph); ++i) {
+                const auto* dst = nodes[i];
+                if (ggml_ext_op_get(dst) != sd_ggml_sage_attn_op() || !supports(dev, dst, data))
+                    continue;
+                int before       = i;
+                const int inputs = pack_keys(dst, data) ? 2 : 1;
+                for (int input = 0; input < inputs; ++input) {
+                    const auto* view = dst->src[input];
+                    if (view->op != GGML_OP_VIEW)
+                        break;
+                    int j = before - 1;
+                    while (j >= 3 && nodes[j] != view)
+                        --j;
+                    if (j < 3 || !rope_chain(dev, nodes + j - 3, view) ||
+                        (j + 1 != before && !ggml_ext_graph_delay(graph, j - 3, 4, before)))
+                        break;
+                    before -= 4;
+                }
+            }
+        }
+
+        static int match_rope(ggml_backend_dev_t dev, const ggml_cgraph* graph, int first, void* data) {
+            auto* g = const_cast<ggml_cgraph*>(graph);
+            if (first + 4 >= ggml_graph_n_nodes(g))
+                return 0;
+            auto** nodes = ggml_graph_nodes(g) + first;
+            // Neither chain materializes its FP32 output. Aliases used by the other inputs must survive.
+            auto independent = [nodes](const ggml_tensor* input, int count) {
+                for (auto* src = input; src; src = src->view_src)
+                    if (std::find(nodes, nodes + count, src) != nodes + count)
+                        return false;
+                return true;
+            };
+            if (first + 8 < ggml_graph_n_nodes(g)) {
+                const auto* dst = nodes[8];
+                if (dst->op == GGML_OP_CUSTOM && pack_keys(dst, data) && supports(dev, dst, data) &&
+                    rope_chain(dev, nodes, dst->src[1]) && rope_chain(dev, nodes + 4, dst->src[0]) &&
+                    independent(dst->src[2], 8) && independent(nodes[4]->src[0], 4) &&
+                    independent(nodes[5]->src[1], 4) && independent(nodes[6]->src[1], 4))
+                    return 9;
+            }
+            const auto* dst = nodes[4];
+            if (dst->op != GGML_OP_CUSTOM || !supports(dev, dst, data) || !rope_chain(dev, nodes, dst->src[0]))
+                return 0;
+            return independent(dst->src[1], 4) && independent(dst->src[2], 4) ? 5 : 0;
+        }
+
+        static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* bytes, void* data) {
+            SDSageAttentionParams params;
+            if (!sd_ggml_sage_attn_describe(nodes[count - 1], &params))
+                return GGML_STATUS_FAILED;
+            *bytes = Workspace(nodes[count - 1], *static_cast<const Kernel*>(data), params.mode).bytes;
+            return GGML_STATUS_SUCCESS;
+        }
+
+        static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void* data) {
+            using namespace sd_vulkan_shaders;
+            const auto* service = api(ggml_backend_get_device(e->backend));
+            const auto* dst     = nodes[count - 1];
+            SDSageAttentionParams params;
+            if (!e->workspace || !sd_ggml_sage_attn_describe(dst, &params))
+                return GGML_STATUS_FAILED;
+            const auto* q         = dst->src[0];
+            const auto* k         = dst->src[1];
+            const auto& kernel    = *static_cast<const Kernel*>(data);
+            const auto mode       = kernel.select(params.mode);
+            const bool native_fp8 = mode == GGML_SAGE_ATTN_2 || mode == GGML_SAGE_ATTN_2_PLUS_PLUS;
+            const bool direct_kv  = use_direct_kv(kernel, dst, mode);
+            const bool paired_kv  = kernel.depth == 16 && kernel.register_kv && mode == GGML_SAGE_ATTN_2;
+            const float fp8_max   = mode == GGML_SAGE_ATTN_2 ? 448.f : mode == GGML_SAGE_ATTN_2_PLUS_PLUS ? 2.25f
+                                                                                                          : 0.f;
+            const bool quant_v    = fp8_max > 0.f || mode == GGML_SAGE_ATTN_INT8;
+            const Workspace w(dst, kernel, mode, e->workspace);
+            const uint32_t dim                     = uint32_t(dst->ne[0]);
+            const uint32_t padded                  = padded_dim(dim);
+            const ggml_ext_vulkan_binding packed[] = {w.q, w.k, w.v};
+            const ggml_ext_vulkan_binding aux[]    = {w.qs, w.ks, w.correction};
+            if (count > 1) {
+                auto status = sd_vulkan_rope::pack_query(e, nodes + count - 5, w.q, w.qs);
+                if (status != GGML_STATUS_SUCCESS)
+                    return status;
+            }
+            if (count == 9) {
+                // V is packed last. Its padded storage holds eight FP32 sums per key channel.
+                auto status = sd_vulkan_rope::pack_key(e, nodes, w.k, w.ks, w.km, w.v);
+                if (status != GGML_STATUS_SUCCESS)
+                    return status;
+            }
+            const int packed_inputs = (count - 1) / 4;
+            for (int i = packed_inputs; i < 3; ++i) {
+                const auto* t                       = dst->src[i];
+                const ggml_ext_vulkan_binding input = {t};
+                ggml_ext_vulkan_buffer_info info;
+                if (!service->buffer_info(e->backend, &input, &info))
+                    return GGML_STATUS_FAILED;
+                struct PackParams {
+                    uint32_t dim, tokens, heads, offset;
+                    uint32_t token_stride, head_stride, batch_stride;
+                    float v_scale, fp8_max;
+                };
+                const PackParams pc        = {dim, uint32_t(t->ne[1]), uint32_t(t->ne[2]), uint32_t(info.shader_offset / t->nb[0]),
+                                              uint32_t(t->nb[1] / t->nb[0]), uint32_t(t->nb[2] / t->nb[0]), uint32_t(t->nb[3] / t->nb[0]),
+                                              params.v_scale, fp8_max};
+                const bool key             = i == 1;
+                const bool value           = i == 2;
+                const uint32_t kv_depth    = (paired_kv || direct_kv) && i != 0 ? kernel.depth : 0;
+                const uint32_t constants[] = {t->type == GGML_TYPE_F16, key || (value && quant_v), padded, kv_depth};
+                const uint32_t planes      = uint32_t(t->ne[2] * t->ne[3]);
+                const auto stats           = value ? w.vs : w.km;
+                if (key || (value && quant_v)) {
+                    const uint32_t stats_constants[]         = {constants[0], value, padded};
+                    const ggml_ext_vulkan_pipeline pipeline  = {"sd.sage_stats.vulkan", sage_stats, sizeof(sage_stats), 2, sizeof(pc), stats_constants, 3, 0, false};
+                    const ggml_ext_vulkan_binding bindings[] = {input, stats};
+                    const uint32_t groups[]                  = {(dim + 31) / 32, planes, 1};
+                    auto status                              = service->dispatch(e->backend, &pipeline, bindings, &pc, groups);
+                    if (status != GGML_STATUS_SUCCESS)
+                        return status;
+                }
+
+                const ggml_ext_vulkan_binding bindings[] = {input, stats, packed[i], aux[i]};
+                ggml_ext_vulkan_pipeline pipeline        = {"sd.sage_pack_qk.vulkan", sage_pack_qk, sizeof(sage_pack_qk), 4, sizeof(pc), constants, 4, 32, true};
+                if (value) {
+                    pipeline.name       = native_fp8 ? "sd.sage_pack_v_fp8.vulkan" : "sd.sage_pack_v.vulkan";
+                    pipeline.spirv      = native_fp8 ? sage_pack_v_fp8 : sage_pack_v;
+                    pipeline.spirv_size = native_fp8 ? sizeof(sage_pack_v_fp8) : sizeof(sage_pack_v);
+                }
+                const uint32_t tokens   = GGML_PAD(pc.tokens, i == 0 ? 16 : 64);
+                const uint32_t groups[] = {value ? tokens / 64 * (padded / 16) : tokens / 8, planes, 1};
+                auto status             = service->dispatch(e->backend, &pipeline, bindings, &pc, groups);
+                if (status != GGML_STATUS_SUCCESS)
+                    return status;
+            }
+
+            struct AttentionParams {
+                uint32_t dim, queries, keys, heads, queries_per_kv;
+                float scale, v_scale;
+            };
+            const AttentionParams pc                 = {dim, uint32_t(q->ne[1]), uint32_t(k->ne[1]), uint32_t(q->ne[2]), uint32_t(q->ne[2] / k->ne[2]),
+                                                        params.scale, params.v_scale};
+            const uint32_t constants[]               = {padded, kernel.interleaved, kernel.register_p, paired_kv};
+            const uint32_t constant_count            = native_fp8 ? (kernel.depth == 16 ? 4u : 3u) : 2u;
+            const ggml_ext_vulkan_binding bindings[] = {w.q, w.k, w.v, w.qs, w.ks, w.vs, w.correction, {dst}};
+            const uint32_t rows                      = direct_kv ? 128 : 64;
+            const uint32_t groups[]                  = {(pc.queries + rows - 1) / rows, uint32_t(q->ne[2] * q->ne[3]), 1};
+            auto dispatch                            = [&](const char* name, const auto& k16, const auto& k32) {
+                const ggml_ext_vulkan_pipeline pipeline = {name, kernel.depth == 32 ? k32 : k16, kernel.depth == 32 ? sizeof(k32) : sizeof(k16),
+                                                           8, sizeof(pc), constants, constant_count, 32, true};
+                return service->dispatch(e->backend, &pipeline, bindings, &pc, groups);
+            };
+            switch (mode) {
+                case GGML_SAGE_ATTN_INT8:
+                    return dispatch("sd.sage_int8.vulkan", sage_cm1_k16_int8, sage_cm1_k32_int8);
+                case GGML_SAGE_ATTN_1:
+                    return dispatch("sd.sage1.vulkan", sage_cm1_k16, sage_cm1_k32);
+                case GGML_SAGE_ATTN_2:
+                    if (direct_kv)
+                        return dispatch("sd.sage2_direct.vulkan", sage_cm1_k16_fp8, sage_cm1_k32_fp8_direct);
+                    return dispatch("sd.sage2.vulkan", sage_cm1_k16_fp8, sage_cm1_k32_fp8);
+                case GGML_SAGE_ATTN_2_PLUS_PLUS:
+                    if (direct_kv)
+                        return dispatch("sd.sage2pp_direct.vulkan", sage_cm1_k16_fp8_half, sage_cm1_k32_fp8_half_direct);
+                    return dispatch("sd.sage2pp.vulkan", sage_cm1_k16_fp8_half, sage_cm1_k32_fp8_half);
+                default:
+                    return GGML_STATUS_FAILED;
+            }
+        }
+
+        static void register_kernel(ggml_backend_t backend) {
+            using namespace sd_vulkan_shaders;
+            auto dev            = ggml_backend_get_device(backend);
+            const auto* service = api(dev);
+            ggml_ext_vulkan_device_info info;
+            if (!service || sizeof(sage_cm1_probe) <= 4 || !service->device_info(dev, &info) ||
+                !info.float16 || !info.full_subgroups || !info.subgroup_shuffle || !info.subgroup_size_control ||
+                info.subgroup_min_size > 32 || info.subgroup_max_size < 32 || info.max_group_invocations < 256 ||
+                info.max_group_size[0] < 256 || info.buffer_alignment > 256)
+                return;
+            auto query          = reinterpret_cast<ggml_ext_vulkan_compute_api_fn>(ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(dev), "ggml_ext_vulkan_compute_v1"));
+            const auto* compute = query ? query() : nullptr;
+            ggml_ext_vulkan_compute_info properties;
+            constexpr uint32_t shared_bytes = 128 * (8 + 1) * 16 + 4 * 16 * 72 * sizeof(ggml_fp16_t);
+            if (!compute || !compute->properties(dev, &properties) || !properties.subgroup_arithmetic || properties.shared_memory < shared_bytes)
+                return;
+
+            bool k16 = false, k32 = false, fp16 = false;
+            uint32_t fp8 = 0, fp8_half = 0;
+            ggml_ext_vulkan_matrix_properties prop;
+            for (uint32_t i = 0; compute->matrix_properties(dev, i, &prop); ++i) {
+                if (prop.flexible || prop.workgroup_scope || prop.saturating || prop.m != 16 || prop.n != 16 ||
+                    prop.a != prop.b || prop.accumulator != prop.result)
+                    continue;
+                if (prop.a == GGML_TYPE_I8 && prop.result == GGML_TYPE_I32) {
+                    k16 |= prop.k == 16;
+                    k32 |= prop.k == 32;
+                }
+                fp16 |= prop.a == GGML_TYPE_F16 && prop.result == GGML_TYPE_F32 && prop.k == 16;
+                if (prop.a == GGML_TYPE_F8_E4M3 && sizeof(sage_pack_v_fp8) > 4 && (prop.k == 16 || prop.k == 32)) {
+                    if (prop.result == GGML_TYPE_F32)
+                        fp8 |= prop.k;
+                    if (prop.result == GGML_TYPE_F16)
+                        fp8_half |= prop.k;
+                }
+            }
+            if ((!k16 && !k32) || !fp16)
+                return;
+            const auto bits = probe(backend, {"sd.sage_cm1_probe.vulkan", sage_cm1_probe, sizeof(sage_cm1_probe), 1, 0, nullptr, 0, 32, true});
+            if (!(k32 && bits == 1) && !(k16 && (bits == 2 || bits == 4))) {
+                LOG_VERBOSE("%s: unsupported cooperative matrix layout for SageAttention", ggml_backend_name(backend));
+                return;
+            }
+            const uint32_t depth = bits == 1 ? 32 : 16;
+            uint32_t fragments   = 0;
+            if (((fp8 | fp8_half) & depth) && bits != 4) {
+                const ggml_ext_vulkan_pipeline pipeline = {"sd.sage_fp8_probe.vulkan", depth == 32 ? sage_fp8_probe_k32 : sage_fp8_probe_k16,
+                                                           depth == 32 ? sizeof(sage_fp8_probe_k32) : sizeof(sage_fp8_probe_k16),
+                                                           1, 0, nullptr, 0, 32, true};
+                fragments                               = probe(backend, pipeline);
+            }
+            static std::map<ggml_backend_dev_t, Kernel> kernels;
+            auto* kernel = &kernels.emplace(dev, Kernel{depth, bits == 4, (fp8 & depth) != 0, (fp8_half & depth) != 0,
+                                                        (fragments & 1) != 0, fragments == 3})
+                                .first->second;
+            if (kernel->register_p)
+                LOG_VERBOSE("%s: SageAttention FP8 register layout matched", ggml_backend_name(backend));
+            LOG_VERBOSE("%s: SageAttention and INT8, cooperative matrix 16x16x%u, sage selects %s, native FP8 accumulation FP32=%d FP16=%d",
+                        ggml_backend_name(backend), depth, kernel->fp8_half ? "sage2++" : kernel->fp8 ? "sage2"
+                                                                                                      : "sage1",
+                        kernel->fp8, kernel->fp8_half);
+            ggml_ext_kernel_desc desc = {};
+            desc.abi_version          = GGML_EXT_ABI_VERSION;
+            desc.name                 = "sd.sage_attn.vulkan.v3";
+            desc.op                   = GGML_OP_CUSTOM;
+            desc.custom_op            = sd_ggml_sage_attn_op();
+            desc.priority             = 100;
+            desc.user_data            = kernel;
+            desc.supports             = supports;
+            desc.prepare              = prepare;
+            desc.execute              = execute;
+            desc.destroy              = destroy;
+            if (!info.fusion_disabled && !properties.graph_optimization_disabled)
+                desc.optimize = optimize_rope;
+            GGML_ASSERT(ggml_ext_register_kernel(dev, &desc));
+            if (desc.optimize) {
+                desc.name      = "sd.rms_rope_sage_attn.vulkan.v1";
+                desc.op        = GGML_OP_RMS_NORM;
+                desc.custom_op = nullptr;
+                desc.priority  = 300;
+                desc.supports  = nullptr;
+                desc.optimize  = nullptr;
+                desc.match     = match_rope;
+                GGML_ASSERT(ggml_ext_register_kernel(dev, &desc));
+            }
+        }
     }
 }
 
 void sd_ggml_register_vulkan_attention(ggml_backend_t backend) {
     using namespace sd_vulkan_attention;
+    sage::register_kernel(backend);
     auto device = ggml_backend_get_device(backend);
     if (!available(device) || std::getenv("SD_VULKAN_DISABLE_CM1_ATTN"))
         return;

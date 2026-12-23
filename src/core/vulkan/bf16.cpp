@@ -176,8 +176,7 @@ namespace sd_vulkan_bf16 {
             const uint32_t tile                      = large ? 256 : 128;
             const uint32_t constants[]               = {params.k % 2048 == 0 ? 8u : 4u, uint32_t(swiglu), uint32_t(pack_output),
                                                         gate ? uint32_t(gate->src[1]->nb[1] / 4) : 0, gate ? uint32_t(gate->src[1]->ne[1]) : 0, 2 * tile};
-            const ggml_ext_vulkan_binding bindings[] = {{weight}, input, output, {gate ? gate->src[1] : weight},
-                                                        {gate ? gate->src[2] : weight}, {gate ? gate->src[3] : weight}};
+            const ggml_ext_vulkan_binding bindings[] = {{weight}, input, output, {gate ? gate->src[1] : weight}, {gate ? gate->src[2] : weight}, {gate ? gate->src[3] : weight}};
             const ggml_ext_vulkan_pipeline pipeline  = {"sd.matmul_bf16_cm1_amd.vulkan", mul_mat_bf16_cm1_amd, sizeof(mul_mat_bf16_cm1_amd),
                                                         6, sizeof(params), constants, 6, 64, true};
             const uint32_t groups[]                  = {uint32_t(weight->ne[1] / tile), (params.rows + tile - 1) / tile, 1};
