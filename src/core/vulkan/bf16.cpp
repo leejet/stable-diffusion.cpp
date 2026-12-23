@@ -1,3 +1,4 @@
+#include "core/ggml_compat.h"
 #include "core/ggml_extend_backend.h"
 #include "core/indexed_modulation.h"
 #include "ggml-ext-vulkan.h"
@@ -125,12 +126,17 @@ namespace sd_vulkan_bf16 {
         if (!api(dev)->device_info(dev, &info) || info.fusion_disabled ||
             reinterpret_cast<uintptr_t>(glu->data) % info.buffer_alignment)
             return 0;
-        if (first + 2 < ggml_graph_n_nodes(g)) {
+        // ggml rejects an illegal match without retrying its shorter prefixes.
+        const auto can_extend = [&](const ggml_tensor* intermediate, int next) {
+            return next < ggml_graph_n_nodes(g) && (ggml_graph_node(g, next)->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                   !(intermediate->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_graph_use_count(graph, intermediate) == 1;
+        };
+        if (can_extend(glu, first + 2)) {
             const auto* down = ggml_graph_node(g, first + 2);
             if (down->op == GGML_OP_MUL_MAT && down->src[1] == glu && !down->data && !down->buffer && !down->view_src &&
                 supports(dev, down, nullptr) && (ggml_nbytes(mat->src[1]) / 2) % info.buffer_alignment == 0 &&
                 (ggml_nbytes(mat->src[1]) + ggml_nbytes(glu)) / 2 <= info.max_buffer_range)
-                return first + 3 < ggml_graph_n_nodes(g) && can_gate(dev, down, ggml_graph_node(g, first + 3)) ? 4 : 3;
+                return can_extend(down, first + 3) && can_gate(dev, down, ggml_graph_node(g, first + 3)) ? 4 : 3;
         }
         return 2;
     }
