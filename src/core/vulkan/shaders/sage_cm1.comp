@@ -285,38 +285,49 @@ void main() {
             barrier();
 #endif
         float scores[4][8];
-        [[unroll]] for (uint t = 0; t < 4; ++t) {
-            DOT dot = DOT(0);
+        // Interleave QK products to hide WMMA latency. With four or fewer depth
+        // steps the extra live accumulators cost as much as the stalls they avoid.
+        const uint group_size = PAIRED_KV && D > 4 * DEPTH ? 4 : 1;
+        [[unroll]] for (uint start = 0; start < 4; start += group_size) {
+            DOT dots[group_size];
+            [[unroll]] for (uint b = 0; b < group_size; ++b)
+                dots[b] = DOT(0);
             [[unroll]] for (uint d = 0; d < D / DEPTH; ++d) {
-                KEY(int8_t, DEPTH)
-                keys;
+                [[unroll]] for (uint b = 0; b < group_size; ++b) {
+                    const uint t = start + b;
+                    KEY(int8_t, DEPTH)
+                    keys;
 #ifdef DIRECT_KV
-                const uvec4 data = k[key * QK_VEC + (t * (D / DEPTH) + d) * 32 + lane];
-                [[unroll]] for (uint j = 0; j < 16; ++j)
-                    keys[j] = int8_t(unpack8(data[j / 4])[j % 4]);
+                    const uvec4 data = k[key * QK_VEC + (t * (D / DEPTH) + d) * 32 + lane];
+                    [[unroll]] for (uint j = 0; j < 16; ++j)
+                        keys[j] = int8_t(unpack8(data[j / 4])[j % 4]);
 #else
-                if (PAIRED_KV) {
-                    const uvec4 data = k[key * QK_VEC + (t * (D / 32) + d / 2) * 32 + lane];
-                    [[unroll]] for (uint j = 0; j < 8; ++j)
-                        keys[j] = int8_t(unpack8(data[d % 2 * 2 + j / 4])[j % 4]);
-                } else {
-                    coopMatLoad(keys, panel, t * 16 * (QK_VEC + 1) + d * (DEPTH / 16), QK_VEC + 1, K_LAYOUT);
+                    if (PAIRED_KV) {
+                        const uvec4 data = k[key * QK_VEC + (t * (D / 32) + d / 2) * 32 + lane];
+                        [[unroll]] for (uint j = 0; j < 8; ++j)
+                            keys[j] = int8_t(unpack8(data[d % 2 * 2 + j / 4])[j % 4]);
+                    } else {
+                        coopMatLoad(keys, panel, t * 16 * (QK_VEC + 1) + d * (DEPTH / 16), QK_VEC + 1, K_LAYOUT);
+                    }
+#endif
+                    dots[b] = MUL(query[d], keys, dots[b]);
                 }
-#endif
-                dot = MUL(query[d], keys, dot);
             }
-            [[unroll]] for (uint i = 0; i < COLS; ++i) {
-                const uint col = t * 16 + (DEPTH == 32 && REGISTER_P ? lane % 4 * 4 + i : column_index(lane, i));
-                const float ks = k_scale[key + col];
+            [[unroll]] for (uint b = 0; b < group_size; ++b) {
+                const uint t = start + b;
+                [[unroll]] for (uint i = 0; i < COLS; ++i) {
+                    const uint col = t * 16 + (DEPTH == 32 && REGISTER_P ? lane % 4 * 4 + i : column_index(lane, i));
+                    const float ks = k_scale[key + col];
 #if defined(FP8_K16) || defined(DIRECT_KV)
-                const bool valid = true;
+                    const bool valid = true;
 #else
-                const bool valid = DEPTH == 16 ? ks > 0.0 : tile * 64 + col < p.keys;
+                    const bool valid = DEPTH == 16 ? ks > 0.0 : tile * 64 + col < p.keys;
 #endif
-                [[unroll]] for (uint r = 0; r < ROWS; ++r) {
-                    const uint e      = element(r, i);
-                    const float score = float(dot[e]) * ks;
-                    scores[t][e]      = valid ? score : -1.0 / 0.0;
+                    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                        const uint e      = element(r, i);
+                        const float score = float(dots[b][e]) * ks;
+                        scores[t][e]      = valid ? score : -1.0 / 0.0;
+                    }
                 }
             }
         }

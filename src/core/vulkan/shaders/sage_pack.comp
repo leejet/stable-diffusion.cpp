@@ -23,15 +23,32 @@ layout(binding = 0, std430) readonly buffer Src {
 layout(binding = 0, std430) readonly buffer Src16 {
     float16_t src16[];
 };
+#ifdef SPLIT_INPUT
+#ifdef STATS
+layout(binding = 2, std430)
+#else
+layout(binding = 4, std430)
+#endif
+    readonly buffer Second {
+    float second[];
+};
+#endif
 layout(push_constant) uniform Parameters {
     uint dim, tokens, heads, offset;
     uint token_stride, head_stride, batch_stride;
     float v_scale;
     float fp8_max;
+#ifdef SPLIT_INPUT
+    uint split, second_offset;
+#endif
 }
 p;
 
 float read_input(uint plane, uint token, uint channel) {
+#ifdef SPLIT_INPUT
+    if (token >= p.split)
+        return second[p.second_offset + plane * p.head_stride + (token - p.split) * p.token_stride + channel];
+#endif
     const uint i = p.offset + plane / p.heads * p.batch_stride + plane % p.heads * p.head_stride +
                    token * p.token_stride + channel;
     return HALF_INPUT ? float(src16[i]) : src[i];
@@ -192,15 +209,8 @@ void main() {
         scales[row] = token < p.tokens ? quant_ratio(peak, 127.0) : 0.0;
     [[unroll]] for (uint i = 0; i < D / 32; ++i) {
         const uint col = lane + i * 32;
-        uint dst       = row * D + col;
-        if (KV_DEPTH == 16) {
-            const uint fragment = row / 16 * (D / 32) + i;
-            const uint owner    = row % 16 + lane % 16 / 8 * 16;
-            dst                 = (fragment * 32 + owner) * 16 + lane / 16 * 8 + lane % 8;
-        } else if (KV_DEPTH == 32) {
-            dst = sage_key_index(row, lane, i, D / 32);
-        }
-        rows[dst] = int8_t(roundEven(v[i] * inverse_scale));
+        const uint dst = KV_DEPTH == 0 ? row * D + col : sage_key_index(row, lane, i, D / 32, KV_DEPTH);
+        rows[dst]      = int8_t(roundEven(v[i] * inverse_scale));
     }
 }
 #endif
