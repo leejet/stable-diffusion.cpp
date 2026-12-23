@@ -20,10 +20,16 @@ namespace sd_vulkan_rms_affine {
             ggml_backend_dev_backend_reg(device), "ggml_ext_vulkan_v1"));
         return query ? query() : nullptr;
     }
+    static constexpr int64_t min_width          = 32;
+    static constexpr int64_t max_shared_width   = 8 * 512;
+    static constexpr int64_t max_subgroup_width = 12 * 512;
+
     static bool supported_width(ggml_backend_dev_t device, const ggml_ext_vulkan_device_info& info, int64_t width) {
-        if (width == 3072)
+        if (width < min_width || width > max_subgroup_width)
+            return false;
+        if (width <= max_shared_width)
             return true;
-        if (width != 5376 || !info.full_subgroups || (info.subgroup_size != 32 && info.subgroup_size != 64))
+        if (!info.full_subgroups || (info.subgroup_size != 32 && info.subgroup_size != 64))
             return false;
         auto query          = reinterpret_cast<ggml_ext_vulkan_compute_api_fn>(ggml_backend_reg_get_proc_address(
             ggml_backend_dev_backend_reg(device), "ggml_ext_vulkan_compute_v1"));
@@ -185,7 +191,7 @@ namespace sd_vulkan_rms_affine {
         pipeline.name                     = "sd.rms_modulate.vulkan";
         pipeline.spirv                    = sd_vulkan_shaders::rms_modulate;
         pipeline.spirv_size               = sizeof(sd_vulkan_shaders::rms_modulate);
-        if (p.ne[0] == 5376) {
+        if (p.ne[0] > max_shared_width) {
             pipeline.name           = "sd.rms_modulate_subgroup.vulkan";
             pipeline.spirv          = sd_vulkan_shaders::rms_modulate_subgroup;
             pipeline.spirv_size     = sizeof(sd_vulkan_shaders::rms_modulate_subgroup);

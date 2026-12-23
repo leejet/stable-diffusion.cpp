@@ -537,9 +537,10 @@ the gate and up columns and applies SiLU to the gate in FP32 registers.
 The workgroup stores a 128×64 tile directly, skipping the full projection
 buffer. Split inputs and swapped gates keep the separate operators.
 
-The Vulkan RMSNorm fusion handles 5376-column inputs on devices with
-subgroup arithmetic and full subgroups of 32 or 64 lanes. Each 512-thread
-workgroup reduces one row before applying the affine weight and modulation. A separate
+The Vulkan RMSNorm fusion handles widths from 32 to 4096 with shared-memory
+reduction, and widths from 4097 to 6144 on devices with subgroup arithmetic
+and full subgroups of 32 or 64 lanes. Each 512-thread workgroup reduces one
+row before applying the affine weight and modulation. A separate
 Vulkan fusion combines a per-channel gate and residual addition for contiguous
 FP32 matrices. It rounds the product before adding the residual. All three
 fusions honor `GGML_VK_DISABLE_FUSION` and retain intermediate outputs when
