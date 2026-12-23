@@ -221,7 +221,7 @@ namespace SD_CUDA_NAMESPACE {
                     }
                     mean_var             = block_sum(mean_var, sums);
                     const float mean     = mean_var.x / k;
-                    const float variance = mean_var.y / k - mean * mean;
+                    const float variance = fmaxf(0.0f, mean_var.y / k - mean * mean);
                     const float inv_std  = rsqrtf(variance + eps);
                     for (int64_t i = tid; i < k; i += 1024) {
                         const float normalized = __fmul_rn(__fsub_rn(src_row[i], mean), inv_std);
