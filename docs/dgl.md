@@ -1070,6 +1070,11 @@ retains its decoder, and decoding resources are acquired only for a selected
 preview and released afterwards. With previews disabled, it
 performs no preview decoding.
 
+Set `downsample` to shrink the latent before the decoder: with
+`preview(decoder = tae, downsample = 2)` the decoder does about a quarter of the
+work and the preview is half as wide and high. The default, 1, keeps the full
+size. It has no effect on latent projection or on the final image.
+
 ### Media dimensions
 
 Model functions adapt pixel inputs to their own spatial requirements. Dimensions
