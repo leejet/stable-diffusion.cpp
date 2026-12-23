@@ -1060,6 +1060,12 @@ struct LoraModel : public GGMLRunner {
                 final_tensor = ggml_ext_cast_f32(&runner_ctx, model_tensor);
                 final_tensor = ggml_add_inplace(compute_ctx, final_tensor, diff);
                 final_tensor = ggml_cpy(compute_ctx, final_tensor, model_tensor);
+                // GGML aborts the process if the backend can't write back to an allocated weight.
+                if (model_tensor->buffer != nullptr && !ggml_backend_supports_op(runtime_backend, final_tensor)) {
+                    LOG_ERROR("LoRA mode 'merge' cannot write to %s weight '%s' on %s; use --lora-apply-mode forward",
+                              ggml_type_name(model_tensor->type), model_tensor_name.c_str(), ggml_backend_name(runtime_backend));
+                    return nullptr;
+                }
             } else {
                 final_tensor = ggml_add_inplace(compute_ctx, model_tensor, diff);
                 if (diff->type != model_tensor->type && !ggml_backend_supports_op(runtime_backend, final_tensor)) {
