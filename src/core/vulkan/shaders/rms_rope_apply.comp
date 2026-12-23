@@ -12,6 +12,16 @@ layout(local_size_x = 128) in;
 layout(binding = 0) readonly buffer X {
     float data_x[];
 };
+#ifdef SPLIT_INPUT
+#ifdef KEY_SUMS
+layout(binding = 4)
+#else
+layout(binding = 6)
+#endif
+    readonly buffer Second {
+    float second_x[];
+};
+#endif
 layout(binding = 1) readonly buffer PE {
     float data_pe[];
 };
@@ -28,6 +38,11 @@ layout(binding = 4) writeonly buffer Scales {
     float scales[];
 };
 #ifdef PACK_KEY
+#ifdef SPLIT_INPUT
+const uint KV_DEPTH = 16;
+#else
+const uint KV_DEPTH = 32;
+#endif
 layout(binding = 5) readonly buffer Mean {
     float means[];
 };
@@ -64,6 +79,10 @@ layout(push_constant) uniform parameter {
     uint w_offset;
     float output_scale;
     uint dst_tokens;
+#ifdef SPLIT_INPUT
+    uint split;
+    uint second_offset;
+#endif
 }
 pc;
 
@@ -75,9 +94,15 @@ float shuffle_channel(vec4 values, uint channel) {
 }
 
 vec4 rotate_row(uint batch, uint head, uint token, uint lane) {
-    const uint base      = pc.x_offset + head * pc.x_stride[1] + token * pc.x_stride[2] + batch * pc.x_stride[3];
-    vec4 x               = vec4(data_x[base + lane], data_x[base + lane + 32],
-                                data_x[base + lane + 64], data_x[base + lane + 96]);
+    const uint base = pc.x_offset + head * pc.x_stride[1] + token * pc.x_stride[2] + batch * pc.x_stride[3];
+    vec4 x;
+#ifdef SPLIT_INPUT
+    if (token >= pc.split) {
+        const uint src = pc.second_offset + head * pc.x_stride[1] + (token - pc.split) * pc.x_stride[2];
+        x              = vec4(second_x[src + lane], second_x[src + lane + 32], second_x[src + lane + 64], second_x[src + lane + 96]);
+    } else
+#endif
+        x = vec4(data_x[base + lane], data_x[base + lane + 32], data_x[base + lane + 64], data_x[base + lane + 96]);
     precise vec4 squares = x * x;
     precise float sum    = (squares.x + squares.z) + (squares.y + squares.w);
     [[unroll]] for (uint stride = 16; stride > 0; stride >>= 1) {
@@ -161,7 +186,7 @@ void main() {
     if (lane == 0)
         scales[row] = token < pc.tokens ? quant_ratio(peak, 127.0) : 0.0;
     [[unroll]] for (uint i = 0; i < 4; ++i)
-        data_d[sage_key_index(row, lane, i, 4)] = int8_t(roundEven(key[i] * inverse_scale));
+        data_d[sage_key_index(row, lane, i, 4, KV_DEPTH)] = int8_t(roundEven(key[i] * inverse_scale));
 }
 #else
 void main() {
@@ -176,13 +201,14 @@ void main() {
             const vec4 result = rotate_row(batch, head, token, lane);
             const uint row    = (batch * pc.heads + head) * pc.dst_tokens + token;
 #ifdef PACK_QUERY
+            const uint dst_row        = row + pc.dst_offset;
             const vec4 magnitude      = abs(result);
             const float peak          = max(1e-12, subgroupMax(max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w))));
             const float inverse_scale = quant_ratio(127.0, peak);
             if (lane == 0)
-                scales[row] = quant_ratio(peak, 127.0);
+                scales[dst_row] = quant_ratio(peak, 127.0);
             [[unroll]] for (uint i = 0; i < 4; ++i)
-                data_d[row * (2 * pc.half_dim) + lane + i * 32] = int8_t(roundEven(result[i] * inverse_scale));
+                data_d[dst_row * (2 * pc.half_dim) + lane + i * 32] = int8_t(roundEven(result[i] * inverse_scale));
 #else
             [[unroll]] for (uint i = 0; i < 4; ++i) {
                 const uint col      = lane + i * 32;

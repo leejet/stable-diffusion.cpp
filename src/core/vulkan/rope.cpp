@@ -6,8 +6,10 @@
 #include "rms_rope_head64.h"
 #include "rms_rope_head64_cast.h"
 #include "rms_rope_sage_k.h"
+#include "rms_rope_sage_k_split.h"
 #include "rms_rope_sage_q.h"
 #include "rms_rope_sage_sums.h"
+#include "rms_rope_sage_sums_split.h"
 #include "rope_apply.h"
 #include "sage_mean.h"
 
@@ -171,6 +173,12 @@ namespace sd_vulkan_rope {
         }
     };
 
+    bool is_projection_pair(const ggml_tensor* join, const ggml_ext_vulkan_device_info& info) {
+        Chunks chunks;
+        return join && chunks.collect(join) && chunks.count == 3 && ggml_is_contiguous(join) &&
+               bounded(join->src[0]->src[0], info) && bounded(join->src[1]->src[0], info);
+    }
+
     static bool value_cast(const ggml_tensor* scale, const ggml_tensor* permute, const ggml_tensor* out) {
         if (scale->op != GGML_OP_SCALE || scale->type != GGML_TYPE_F32 || param(scale, 1) != 0.f ||
             permute->op != GGML_OP_PERMUTE || permute->src[0] != scale || permute->view_offs != 0 ||
@@ -305,15 +313,32 @@ namespace sd_vulkan_rope {
     }
     struct SageBuffers {
         ggml_ext_vulkan_binding scales, mean, partial;
+        const ggml_tensor* second = nullptr;
     };
 
     static ggml_status dispatch_key(const ggml_ext_execution_context* execution, const ggml_ext_vulkan_api* service, const ggml_ext_vulkan_binding* bindings, const SageBuffers& sage, FusedParameters params, uint32_t planes) {
-        params.dst_tokens                      = GGML_PAD(params.rope.tokens, 64);
-        const ggml_ext_vulkan_pipeline sums    = {"sd.rms_rope_sage_sums.vulkan", sd_vulkan_shaders::rms_rope_sage_sums,
-                                                  sizeof(sd_vulkan_shaders::rms_rope_sage_sums), 4, sizeof(params), nullptr, 0, 32, true};
-        const ggml_ext_vulkan_binding inputs[] = {bindings[0], bindings[1], sage.partial, bindings[3]};
+        using namespace sd_vulkan_shaders;
+        params.dst_tokens = GGML_PAD(params.rope.tokens, 64);
+        struct KeyParameters {
+            FusedParameters fused;
+            uint32_t split, second_offset;
+        } pc                                 = {params, 0, 0};
+        const bool split                     = sage.second != nullptr;
+        const ggml_ext_vulkan_binding second = {sage.second};
+        if (split) {
+            ggml_ext_vulkan_buffer_info info;
+            if (!service->buffer_info(execution->backend, &second, &info))
+                return GGML_STATUS_FAILED;
+            pc.split         = params.rope.tokens - uint32_t(sage.second->ne[2]);
+            pc.second_offset = info.shader_offset / 4;
+        }
+        const uint32_t size                    = split ? sizeof(pc) : sizeof(params);
+        const ggml_ext_vulkan_pipeline sums    = {split ? "sd.rms_rope_sage_sums_split.vulkan" : "sd.rms_rope_sage_sums.vulkan",
+                                                  split ? rms_rope_sage_sums_split : rms_rope_sage_sums,
+                                                  split ? sizeof(rms_rope_sage_sums_split) : sizeof(rms_rope_sage_sums), split ? 5u : 4u, size, nullptr, 0, 32, true};
+        const ggml_ext_vulkan_binding inputs[] = {bindings[0], bindings[1], sage.partial, bindings[3], second};
         const uint32_t tiles[]                 = {8, planes, 1};
-        auto status                            = service->dispatch(execution->backend, &sums, inputs, &params, tiles);
+        auto status                            = service->dispatch(execution->backend, &sums, inputs, &pc, tiles);
         if (status != GGML_STATUS_SUCCESS)
             return status;
         const ggml_ext_vulkan_pipeline reduce = {"sd.sage_mean.vulkan", sd_vulkan_shaders::sage_mean, sizeof(sd_vulkan_shaders::sage_mean),
@@ -323,10 +348,12 @@ namespace sd_vulkan_rope {
         status                                = service->dispatch(execution->backend, &reduce, stats, &params.rope.tokens, grid);
         if (status != GGML_STATUS_SUCCESS)
             return status;
-        const ggml_ext_vulkan_pipeline pack = {"sd.rms_rope_sage_k.vulkan", sd_vulkan_shaders::rms_rope_sage_k,
-                                               sizeof(sd_vulkan_shaders::rms_rope_sage_k), 6, sizeof(params), nullptr, 0, 32, true};
-        const uint32_t blocks[]             = {params.dst_tokens / 8, planes, 1};
-        return service->dispatch(execution->backend, &pack, bindings, &params, blocks);
+        const ggml_ext_vulkan_pipeline pack    = {split ? "sd.rms_rope_sage_k_split.vulkan" : "sd.rms_rope_sage_k.vulkan",
+                                                  split ? rms_rope_sage_k_split : rms_rope_sage_k,
+                                                  split ? sizeof(rms_rope_sage_k_split) : sizeof(rms_rope_sage_k), split ? 7u : 6u, size, nullptr, 0, 32, true};
+        const ggml_ext_vulkan_binding packed[] = {bindings[0], bindings[1], bindings[2], bindings[3], sage.scales, sage.mean, second};
+        const uint32_t blocks[]                = {params.dst_tokens / 8, planes, 1};
+        return service->dispatch(execution->backend, &pack, packed, &pc, blocks);
     }
 
     static ggml_status dispatch(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, const ggml_tensor* chunk, ggml_ext_vulkan_binding target, uint32_t start, uint32_t total, SageBuffers sage = {}) {
@@ -381,7 +408,7 @@ namespace sd_vulkan_rope {
         pc.half_dim            = uint32_t(x->ne[0] / 2);
         pc.rot_half            = uint32_t(pe->ne[2]);
         pc.heads               = uint32_t(x->ne[1]);
-        pc.tokens              = uint32_t(x->ne[2]);
+        pc.tokens              = sage.second ? total : uint32_t(x->ne[2]);
         pc.pairs               = uint32_t(ggml_nelements(x) / 2);
         for (int i = 0; i < 4; ++i) {
             pc.x_stride[i]  = uint32_t(x->nb[i] / 4);
@@ -424,7 +451,8 @@ namespace sd_vulkan_rope {
                 pipeline.name       = "sd.rms_rope_sage_q.vulkan";
                 pipeline.spirv      = sd_vulkan_shaders::rms_rope_sage_q;
                 pipeline.spirv_size = sizeof(sd_vulkan_shaders::rms_rope_sage_q);
-                params.dst_tokens   = GGML_PAD(pc.tokens, 16);
+                params.dst_tokens   = GGML_PAD(params.dst_tokens, 16);
+                pc.dst_offset       = start;
             } else if (count > 3) {
                 pipeline.constants      = &apply_output_scale;
                 pipeline.constant_count = 1;
@@ -446,11 +474,27 @@ namespace sd_vulkan_rope {
             status = service->copy(execution->backend, bindings + 2, &destination);
         return status;
     }
-    ggml_status pack_query(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, ggml_ext_vulkan_binding query, ggml_ext_vulkan_binding scales) {
-        return dispatch(execution, nodes, 3, nullptr, query, 0, 0, {scales, {}, {}});
+    ggml_status pack_query(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, ggml_ext_vulkan_binding query, ggml_ext_vulkan_binding scales, bool split) {
+        if (!split)
+            return dispatch(execution, nodes, 3, nullptr, query, 0, 0, {scales, {}, {}});
+        const auto* join = nodes[0]->src[0];
+        uint32_t start   = 0;
+        for (int i = 0; i < 2; ++i) {
+            const auto* x = join->src[i]->src[0];
+            auto status   = dispatch(execution, nodes, 3, x, query, start, uint32_t(join->ne[2]), {scales, {}, {}});
+            if (status != GGML_STATUS_SUCCESS)
+                return status;
+            start += uint32_t(x->ne[2]);
+        }
+        return GGML_STATUS_SUCCESS;
     }
 
-    ggml_status pack_key(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, ggml_ext_vulkan_binding key, ggml_ext_vulkan_binding scales, ggml_ext_vulkan_binding mean, ggml_ext_vulkan_binding partial) {
+    ggml_status pack_key(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, ggml_ext_vulkan_binding key, ggml_ext_vulkan_binding scales, ggml_ext_vulkan_binding mean, ggml_ext_vulkan_binding partial, bool split) {
+        if (split) {
+            const auto* join = nodes[0]->src[0];
+            return dispatch(execution, nodes, 3, join->src[0]->src[0], key, 0, uint32_t(join->ne[2]),
+                            {scales, mean, partial, join->src[1]->src[0]});
+        }
         return dispatch(execution, nodes, 3, nullptr, key, 0, 0, {scales, mean, partial});
     }
 
