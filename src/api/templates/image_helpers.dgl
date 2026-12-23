@@ -16,11 +16,30 @@ fn fit_canvas(input, width, height, mode) {
     return tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = mode)
 }
 
+{% if flags.strength_as_noise_level %}
+// Strength is the noise level of the starting input instead of a share of the steps. The plan starts at its first sigma
+// at or below the sigma of that noise level. The plan descends, so that index is the number of sigmas above it. threshold()
+// tests >=, so the negated values are tested against the negated sigma. A plan that never reaches the sigma is kept
+// whole, and a plan that ends below it keeps at least its last step.
+fn slice_sigmas_by_strength(sigmas, strength) {
+    count = tensor::numel(sigmas)
+    target = {{strength_sigma}}[0]
+    above = count - tensor::count_nonzero(tensor::threshold(tensor::affine(sigmas, scale = -1), -target))
+    start = math::min(above, count - 2) * (1 - math::floor(above / count))
+    kept = sigmas[start:]
+{% if flags.force_first_sigma %}
+    return tensor::index_fill(kept, axis = 0, indices = [0], value = target)
+{% else %}
+    return kept
+{% endif %}
+}
+{% else %}
 fn slice_sigmas_by_strength(sigmas, strength) {
     steps = tensor::numel(sigmas) - 1
     retained = math::min(math::floor(steps * strength) + 1, steps)
     return sigmas[steps - retained:]
 }
+{% endif %}
 
 {% if flags.layered %}
 fn decode_layer(index, args) {

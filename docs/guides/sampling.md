@@ -132,6 +132,25 @@ model and sampler. A Web UI recipe can supply its own defaults.
   and schedule specified in the model guide. See [LCM/LCM-LoRA](../models/lcm.md)
   for an example.
 
+## Image-to-image strength
+
+By default `--strength` is a share of the steps: image-to-image keeps the last
+`floor(steps * strength) + 1` sigmas of the schedule. On a shifted flow schedule
+the first of those sigmas can sit far above the strength, for example at 0.845
+for strength 0.3 on the fixed 8-step Qwen Image 2.1 Turbo schedule.
+
+Two keys of `--extra-sample-args` read the strength as a noise level instead.
+Both are off by default and apply to flow and diffusion models, including custom
+`--sigmas` schedules.
+
+| Key | Effect |
+| --- | --- |
+| `strength_as_noise_level=true` | Start at the first sigma of the schedule at or below the noise level of the strength. For flow models the noise level is the sigma, for diffusion models the sigma is `strength / (1 - strength)`. At least one step remains. |
+| `force_first_sigma=true` | With `strength_as_noise_level`, replace that first sigma with the one of the strength itself. Strength 0 keeps the sigma of the schedule. |
+
+For example, add `--strength 0.5 --extra-sample-args strength_as_noise_level=true,force_first_sigma=true`
+to an image-to-image command.
+
 ## Custom sigma schedules
 
 `--sigmas` accepts comma-separated noise levels or one of the presets below.
