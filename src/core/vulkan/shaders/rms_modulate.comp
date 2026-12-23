@@ -4,7 +4,8 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
-#define BLOCK_SIZE 512
+#include "rms_limits.h"
+#define BLOCK_SIZE SD_RMS_THREADS
 #define FLOAT_TYPE float
 #define D_TYPE float
 layout(local_size_x = BLOCK_SIZE) in;
@@ -150,9 +151,5 @@ void rms_norm(uint num_iters) {
 }
 
 void main() {
-#if USE_SUBGROUP_ADD
-    rms_norm(12);
-#else
-    rms_norm(8);
-#endif
+    rms_norm(SD_RMS_ITERATIONS);
 }

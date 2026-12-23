@@ -38,6 +38,22 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group) {
 #include "sd_backend_extensions.h"
 #endif
 
+#ifdef SD_USE_VULKAN
+bool sd_ggml_vulkan_bf16_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
+bool sd_ggml_vulkan_i8_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
+#endif
+
+bool sd_ggml_supports_fused_swiglu(ggml_backend_dev_t device, const ggml_tensor* projected) {
+#ifdef SD_USE_VULKAN
+    return projected && (sd_ggml_vulkan_bf16_swiglu_supported(device, projected) ||
+                         sd_ggml_vulkan_i8_swiglu_supported(device, projected));
+#else
+    (void)device;
+    (void)projected;
+    return false;
+#endif
+}
+
 static bool modulate_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
     if (count != 2 && count != 3) {
         return false;

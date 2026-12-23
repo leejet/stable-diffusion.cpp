@@ -15,6 +15,8 @@ bool sd_ggml_modulate_describe(const ggml_tensor* node);
 
 size_t sd_ggml_modulate_workspace_size(const ggml_tensor* node);
 
+bool sd_ggml_supports_fused_swiglu(ggml_backend_dev_t device, const ggml_tensor* projected);
+
 ggml_ext_op_t sd_ggml_rope_op();
 
 bool sd_ggml_rope_describe(const ggml_tensor* node);

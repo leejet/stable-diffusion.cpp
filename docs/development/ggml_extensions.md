@@ -207,8 +207,14 @@ other input types retain the original MUL/ADD graph.
 ConvRot fusion matches the Modulate node directly, including scale-only
 modulation, instead of recognizing its former MUL/ADD/ADD decomposition.
 CUDA accepts contiguous per-channel parameters for `Modulate -> ConvRot` and
-`RMSNorm -> Mul(weight) -> Modulate -> ConvRot`. Vulkan limits the first fusion
-to widths 4096/6144/5376 and the RMSNorm fusion to width 5376.
+`RMSNorm -> Mul(weight) -> Modulate -> ConvRot`. Vulkan processes complete
+256-element groups when a row fits the kernel and shared memory. The kernel
+needs one float per column and two floats per thread. Including RMSNorm
+also requires the 512-thread reduction and full subgroups of 32 or 64 lanes
+with arithmetic support. Both per-channel and indexed modulation can use
+this reduction. The separate LayerNorm `NORM -> Mul -> ConvRot` fusion
+is limited to pairs of full workgroup passes. Tests with partial or odd
+passes found rounding differences in the quantized output.
 Other layouts execute the standalone operation followed by ConvRot. The
 gated-residual MUL/ADD fusion remains available for residual branches.
 
@@ -523,35 +529,83 @@ Vulkan dispatch, buffer, copy, and workspace services without private backend
 headers. Vulkan currently handles packed group-256 activations with separate
 weight scales; unsupported custom nodes fall back to CPU.
 
+On AMD CM1 devices, BF16 and bias-free INT8 projections can apply the
+indexed gate and add the residual as they write the result. The gate
+comes from the token's row in the strided modulation table. The product
+rounds before the residual addition, matching the standalone operator.
+
+The AMD CM1 attention kernels can pack K and transposed V into contiguous
+16×16 fragments, avoiding repeated staging of K in shared memory. A startup
+probe verifies the ordering of both input fragments and the accumulator.
+The unmasked packer writes whole 32-channel tiles. Direct loads are enabled
+through 256 channels because shared staging was faster at 320 channels.
+The combined workspace must fit the device buffer range and preferred
+allocation size, with an aligned offset for K. Other configurations retain
+V-only packing. The tiled kernel can also apply a following scalar
+multiplication when writing its output.
+
+On devices that also pass the Wave64 fragment probe, the packed K/V path
+processes two 16-row query tiles per subgroup. Both tiles reuse the same K
+and V fragments. Each lane holds four elements. To preserve the Wave32
+summation order, the two halves of the wave pass a running softmax sum
+back and forth after every four additions. The upper half holds the final
+denominator and broadcasts it once per row before normalization.
+Other supported layouts and masked inputs keep the Wave32 kernel.
+
+The AMD INT8 and BF16 CM1 kernels use 128×128 projection tiles by default.
+For matrices with at least 2048 rows and a projection width divisible by
+256, the four-vector kernels can use 256×256 tiles. Eight Wave64 subgroups
+each compute 128×64 values. This requires 512 workgroup invocations and
+48 KiB of shared memory (56 KiB for INT8 SwiGLU). Four adjacent row tiles
+reuse the same weights. The kernels mask partial token rows.
+
+INT8 uses the larger tile for bias-free projections and SwiGLU. Residual
+projections and the eight-vector kernel keep 128×128 tiles. On the larger
+tile, loads interleave 16 rows. On the smaller tile, the four-vector kernel
+groups eight tiles at 2048 rows and above, interleaving 16 rows for a
+2 KiB aligned INT8 row stride and two rows otherwise.
+
 `src/core/vulkan/bf16.cpp` registers a preferred `MUL_MAT` kernel on AMD
 devices that support Wave64 and 16×16×16 KHR cooperative matrices with BF16
 inputs and FP32 accumulation. The extension packs contiguous FP32 activations
 into BF16 plan workspace and multiplies them by contiguous BF16 weights.
-Each workgroup computes a 128×128 output tile and masks partial token rows.
+For reduction dimensions divisible by 2048, BF16 keeps the eight-vector
+kernel with 128×128 tiles.
 The reduction dimension must be divisible by 32 and the output width by 128.
 Small matrices, batched operations, requests for FP32 activation precision,
 and devices without the required features keep the native ggml path.
 
 When a packed SwiGLU consumes the projection exclusively, each wave pairs
 the gate and up columns and applies SiLU to the gate in FP32 registers.
-The workgroup stores a 128×64 tile directly, skipping the full projection
-buffer. Split inputs and swapped gates keep the separate operators.
+The workgroup stores a half-width tile directly, skipping the full projection
+buffer. If a compatible BF16 down projection is the sole consumer of
+SwiGLU, the kernel rounds the FP32 result directly into BF16 workspace
+for that projection. Split inputs and swapped gates keep the separate
+operators.
 
-The Vulkan RMSNorm fusion handles 5376-column inputs on devices with
-subgroup arithmetic and full subgroups of 32 or 64 lanes. Each 512-thread
-workgroup reduces one row before applying the affine weight and modulation. A separate
+Vulkan fuses RMSNorm, weight multiplication and modulation when the native
+reduction uses 512 threads and the row fits in 12 iterations (257–6144
+columns). The host and shaders share these bounds in `shaders/rms_limits.h`.
+Full subgroups of 32 or 64 lanes with arithmetic support use a subgroup
+reduction. Other devices use a shared-memory tree reduction. A separate
 Vulkan fusion combines a per-channel gate and residual addition for contiguous
 FP32 matrices. It rounds the product before adding the residual. All three
 fusions honor `GGML_VK_DISABLE_FUSION` and retain intermediate outputs when
 another consumer needs them.
 
-For untiled MiniMax H3 blocks, the Vulkan path probes both indexed
+For untiled MiniMax H3 blocks, the model probes both indexed
 operators with the current sequence length and table layout. Each token
 selects one row of a compact, strided modulation table. RMSNorm can fuse
 the scale and shift lookup, and the gated residual reads its gate from
 the same layout. This keeps the sequence together through the projections
 without expanding the tables to one row per token. Unsupported layouts
 and tiled attention keep the per-span path.
+
+When the backend supports fusing a projection with packed SwiGLU, MiniMax H3
+can process a full feed-forward sequence whose activated output fits
+the preferred allocation size. The projection still has to fit the
+device's buffer range. Otherwise the model retains the original token
+tiles.
 
 ## SageAttention
 

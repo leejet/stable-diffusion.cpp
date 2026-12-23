@@ -423,8 +423,14 @@ parameters normally stay pageable to limit GTT use. Streaming uploads
 from those buffers use the transfer queue's bounded host staging slots.
 
 When a device weight can move to RAM, idle buffers and cancelable model
-reads can give up their reservations to make room. The opening segments
-of a repeated graph have little preceding compute to hide an upload.
+reads can give up their reservations to make room. For unmodified device
+parameters eligible for streaming, the move leaves room for both file
+readers and one upload source. Its size estimate uses the block being
+moved, capped at one read batch. The total reserve stays within half
+the configured RAM budget.
+
+The opening segments of a repeated graph have little preceding compute
+to hide an upload.
 During speculative buffer handoff, CUDA and Vulkan leave the first four
 segments as fallback eviction candidates. HIP and AMD Vulkan use the
 first eight to cover setup segments that later passes can skip.
