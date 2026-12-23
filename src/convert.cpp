@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +18,7 @@
 #include "core/ggml_extensions.h"
 #include "core/util.h"
 #include "model_io/gguf_io.h"
+#include "model_io/int8_export.h"
 #include "model_io/safetensors_io.h"
 #include "model_io/streaming_writer.h"
 #include "model_loader.h"
@@ -26,44 +26,31 @@
 #include "name_conversion.h"
 #include "runtime/imatrix.h"
 
-struct TensorExportInfo {
-    TensorStorage storage;
-    ggml_type type;
-    // GGML_TYPE_I8 as export type means a ComfyUI `int8_tensorwise` linear weight: the
-    // I8 weight, its F32 per-row `.weight_scale` and the U8 `.comfy_quant` marker, with
-    // ConvRot (regular Hadamard, groups of `convrot_group` input features) when the
-    // input width allows it. Format: docs/guides/int8_convrot.md.
-    int convrot_group = 0;
-    size_t plan_index = 0;
-
-    // A source tensor that is already I8 is copied as it is, not quantized again.
-    bool is_int8() const { return type == GGML_TYPE_I8 && storage.type != GGML_TYPE_I8; }
+enum class ExportQuant {
+    None,  // the tensor is converted to `output_type` or copied
+    Int8,  // ComfyUI int8_tensorwise: weight, `.weight_scale` and `.comfy_quant` (model_io/int8_export.h)
 };
 
-static constexpr int INT8_CONVROT_GROUP = 256;
+// One source tensor of the export. The export plan is built once (build_export_plan) and
+// shared by the streaming writer and the LoRA merge.
+struct ExportEntry {
+    TensorStorage storage;
+    ggml_type load_type   = GGML_TYPE_F32;  // type the data is read in before it is written or quantized
+    ggml_type output_type = GGML_TYPE_F32;  // type of the tensor in the output file
+    ExportQuant quant     = ExportQuant::None;
+    int convrot_group     = 0;  // Int8: rotation group, 0 for none
+    size_t output_index   = 0;  // position of the tensor in ExportPlan::outputs
+    Int8Outputs int8;           // Int8: positions of weight, scale and marker in ExportPlan::outputs
+};
 
-// --type i8 (alias int8_convrot) picks the linear weights inside the repeated
-// transformer blocks, as ComfyUI's INT8 ConvRot checkpoints and the comfy-quants
-// recipes do (qwen_image, flux2, ltx2: "*blocks.*", norms excluded). That includes the
-// modulation weights of a block (img_mod, txt_mod); embedders, modulation outside the
-// blocks and the input and output projections keep their source type. A
-// `--tensor-type-rules` entry `<regex>=i8` selects other linear weights explicitly.
-static bool int8_export_eligible(const TensorStorage& tensor_storage, bool explicit_rule) {
-    const std::string& name = tensor_storage.name;
-    if (tensor_storage.n_dims != 2 || !ends_with(name, ".weight") || tensor_storage.is_int8_tensorwise ||
-        tensor_storage.w4_convrot_kind != 0 || tensor_storage.type == GGML_TYPE_I8 ||
-        tensor_storage.ne[0] <= 0 || tensor_storage.ne[1] <= 0) {
-        return false;
-    }
-    if (explicit_rule) {
-        return true;
-    }
-    static const std::regex block_pattern("(^|[._])blocks\\.[0-9]+\\.");
-    return std::regex_search(name, block_pattern) && !contains(name, "norm");
-}
+struct ExportPlan {
+    std::vector<ExportEntry> entries;
+    std::vector<TensorWritePlan> outputs;
+    bool safetensors_output = false;
+};
 
 struct TensorExportJob {
-    TensorExportInfo info;
+    ExportEntry entry;
     std::vector<uint8_t> data;
     std::string error;
     bool success = false;
@@ -104,19 +91,20 @@ static std::set<std::string> find_split_weights(const String2TensorStorage& stor
     return result;
 }
 
-static ggml_type get_export_tensor_type(ModelLoader& model_loader,
-                                        const TensorStorage& tensor_storage,
-                                        ggml_type type,
-                                        const TensorTypeRules& tensor_type_rules,
-                                        const std::set<std::string>& split_weights) {
-    const std::string& name = tensor_storage.name;
-    ggml_type tensor_type   = tensor_storage.type;
-    ggml_type dst_type      = type;
-    bool explicit_rule      = false;
+static ExportEntry make_export_entry(ModelLoader& model_loader,
+                                     const TensorStorage& tensor_storage,
+                                     ggml_type type,
+                                     const TensorTypeRules& tensor_type_rules,
+                                     const std::set<std::string>& split_weights) {
+    ExportEntry entry;
+    entry.storage      = tensor_storage;
+    entry.output_type  = tensor_storage.type;
+    ggml_type dst_type = type;
+    bool explicit_rule = false;
 
     for (const auto& tensor_type_rule : tensor_type_rules) {
         std::regex pattern(tensor_type_rule.first);
-        if (std::regex_search(name, pattern)) {
+        if (std::regex_search(tensor_storage.name, pattern)) {
             dst_type      = tensor_type_rule.second;
             explicit_rule = true;
             break;
@@ -124,68 +112,43 @@ static ggml_type get_export_tensor_type(ModelLoader& model_loader,
     }
 
     if (dst_type == GGML_TYPE_I8) {
-        if (split_weights.count(name) != 0) {
-            return tensor_storage.type;
+        if (split_weights.count(tensor_storage.name) == 0 && int8_export_eligible(tensor_storage, explicit_rule) &&
+            (explicit_rule || model_loader.tensor_should_be_converted(tensor_storage, dst_type))) {
+            entry.output_type   = GGML_TYPE_I8;
+            entry.quant         = ExportQuant::Int8;
+            entry.convrot_group = int8_convrot_group(tensor_storage);
         }
-        const bool convertible = explicit_rule || model_loader.tensor_should_be_converted(tensor_storage, GGML_TYPE_F16);
-        return convertible && int8_export_eligible(tensor_storage, explicit_rule) ? GGML_TYPE_I8 : tensor_storage.type;
+    } else if (model_loader.tensor_should_be_converted(tensor_storage, dst_type)) {
+        entry.output_type = dst_type;
     }
-
-    if (model_loader.tensor_should_be_converted(tensor_storage, dst_type)) {
-        tensor_type = dst_type;
-    }
-
-    return tensor_type;
+    // INT8 weights are read as F32 rows and quantized afterwards.
+    entry.load_type = entry.quant == ExportQuant::Int8 ? GGML_TYPE_F32 : entry.output_type;
+    return entry;
 }
 
-// ComfyUI's tensor-type rules name INT8 ConvRot `int8_convrot`; ggml's name is `i8`.
-// Neither has a ggml to_float trait, so parse_tensor_type_rules would drop them.
-static TensorTypeRules parse_export_tensor_type_rules(const std::string& tensor_type_rules) {
-    TensorTypeRules result;
-    std::string others;
-    for (const auto& item : split_string(tensor_type_rules, ',')) {
-        const auto pos = item.find('=');
-        if (pos != std::string::npos && (item.substr(pos + 1) == "i8" || item.substr(pos + 1) == "int8_convrot")) {
-            // Keep the rule order: the first matching rule wins.
-            for (auto& rule : parse_tensor_type_rules(others)) {
-                result.push_back(std::move(rule));
-            }
-            others.clear();
-            result.emplace_back(item.substr(0, pos), GGML_TYPE_I8);
-            continue;
-        }
-        others += (others.empty() ? "" : ",") + item;
-    }
-    for (auto& rule : parse_tensor_type_rules(others)) {
-        result.push_back(std::move(rule));
-    }
-    return result;
-}
+// Builds the export plan once: what is loaded, what is written, how it is quantized and where
+// every output tensor sits in the file. Rejects what cannot be written correctly.
+static bool build_export_plan(ModelLoader& model_loader,
+                              ggml_type type,
+                              const TensorTypeRules& tensor_type_rules,
+                              bool output_is_safetensors,
+                              bool convert_name,
+                              ExportPlan& plan,
+                              std::string* error) {
+    const String2TensorStorage& storage_map   = model_loader.get_tensor_storage_map();
+    const SDVersion version                   = model_loader.get_sd_version();
+    const std::set<std::string> split_weights = find_split_weights(storage_map, version);
 
-static bool collect_tensors_for_export(ModelLoader& model_loader,
-                                       ggml_type type,
-                                       const TensorTypeRules& tensor_type_rules,
-                                       std::vector<TensorExportInfo>& tensors) {
-    tensors.clear();
-    tensors.reserve(model_loader.get_tensor_storage_map().size());
-    const std::set<std::string> split_weights =
-        find_split_weights(model_loader.get_tensor_storage_map(), model_loader.get_sd_version());
-    for (const auto& kv : model_loader.get_tensor_storage_map()) {
-        const TensorStorage& tensor_storage = kv.second;
-        TensorExportInfo info;
-        info.storage = tensor_storage;
-        info.type    = get_export_tensor_type(model_loader, tensor_storage, type, tensor_type_rules, split_weights);
-        if (info.is_int8() && tensor_storage.ne[0] % INT8_CONVROT_GROUP == 0) {
-            info.convrot_group = INT8_CONVROT_GROUP;
-        }
-        tensors.push_back(std::move(info));
-    }
+    plan.safetensors_output = output_is_safetensors;
+    plan.entries.reserve(storage_map.size());
     size_t int8_count = 0, convrot_count = 0;
-    for (const auto& info : tensors) {
-        int8_count += info.is_int8() ? 1 : 0;
-        convrot_count += info.convrot_group != 0 ? 1 : 0;
+    for (const auto& kv : storage_map) {
+        plan.entries.push_back(make_export_entry(model_loader, kv.second, type, tensor_type_rules, split_weights));
+        const ExportEntry& entry = plan.entries.back();
+        int8_count += entry.quant == ExportQuant::Int8 ? 1 : 0;
+        convrot_count += entry.convrot_group != 0 ? 1 : 0;
     }
-    LOG_INFO("collected %zu tensors for export", tensors.size());
+    LOG_INFO("collected %zu tensors for export", plan.entries.size());
     if (int8_count > 0) {
         LOG_INFO("INT8 tensorwise: %zu linear weights, %zu of them with ConvRot H%d",
                  int8_count, convrot_count, INT8_CONVROT_GROUP);
@@ -193,133 +156,60 @@ static bool collect_tensors_for_export(ModelLoader& model_loader,
             LOG_INFO("%zu weights are parts of a fused weight and keep their source type", split_weights.size());
         }
     }
+
+    if (!output_is_safetensors && (type == GGML_TYPE_I8 || int8_count > 0)) {
+        *error = "INT8 ConvRot (--type i8) is a safetensors format: give an output path ending in .safetensors";
+        return false;
+    }
+    if (output_is_safetensors) {
+        std::set<std::string> names;
+        for (const auto& entry : plan.entries) {
+            if (entry.storage.type == GGML_TYPE_I8) {
+                *error = "tensor '" + entry.storage.name + "' is already INT8: convert from the bf16, f16 or f32 checkpoint";
+                return false;
+            }
+            names.insert(entry.storage.name);
+        }
+        for (const auto& entry : plan.entries) {
+            if (entry.quant == ExportQuant::Int8 && !int8_check_weight_unscaled(names, entry.storage.name, error)) {
+                return false;
+            }
+        }
+    }
+
+    plan.outputs.reserve(plan.entries.size());
+    for (ExportEntry& entry : plan.entries) {
+        const std::string name = convert_name ? convert_tensor_name(entry.storage.name, version) : entry.storage.name;
+        TensorWritePlan output;
+        output.name   = name;
+        output.type   = entry.output_type;
+        output.n_dims = entry.storage.n_dims;
+        for (int i = 0; i < SD_MAX_DIMS; i++) {
+            output.ne[i] = entry.storage.ne[i];
+        }
+        entry.output_index = plan.outputs.size();
+        plan.outputs.push_back(output);
+        if (entry.quant == ExportQuant::Int8) {
+            entry.int8.weight = entry.output_index;
+            int8_append_output_plans(name, entry.storage, entry.convrot_group, plan.outputs, &entry.int8);
+        }
+    }
+    std::set<std::string> output_names;
+    for (const auto& output : plan.outputs) {
+        if (!output_names.insert(output.name).second) {
+            *error = "duplicate output tensor name '" + output.name + "'";
+            return false;
+        }
+    }
     return true;
 }
 
-static size_t export_tensor_nbytes(const TensorExportInfo& info) {
-    TensorStorage output_storage = info.storage;
+static size_t export_tensor_nbytes(const ExportEntry& entry) {
+    TensorStorage output_storage = entry.storage;
+    output_storage.type          = entry.load_type;
+    const size_t bytes           = static_cast<size_t>(output_storage.nbytes());
     // An INT8 weight is quantized from F32 rows into an I8 buffer; the budget counts both.
-    output_storage.type = info.is_int8() ? GGML_TYPE_F32 : info.type;
-    const size_t bytes  = static_cast<size_t>(output_storage.nbytes());
-    return info.is_int8() ? bytes + bytes / 4 : bytes;
-}
-
-static std::string int8_marker_json(int convrot_group) {
-    // Byte-identical to ComfyUI's own save path (json.dumps defaults, insertion order).
-    if (convrot_group == 0) {
-        return "{\"format\": \"int8_tensorwise\"}";
-    }
-    return "{\"format\": \"int8_tensorwise\", \"convrot\": true, \"convrot_groupsize\": " +
-           std::to_string(convrot_group) + "}";
-}
-
-static std::string module_name_of_weight(const std::string& weight_name) {
-    if (!ends_with(weight_name, ".weight")) {
-        return weight_name;
-    }
-    return weight_name.substr(0, weight_name.size() - std::string(".weight").size());
-}
-
-// A weight with its own scale is stored scaled: its values alone are not the weight, and the
-// scale written with the INT8 codes would take the same name.
-static bool check_int8_weights_unscaled(const std::vector<TensorExportInfo>& tensors, std::string* error) {
-    std::set<std::string> names;
-    for (const auto& info : tensors) {
-        names.insert(info.storage.name);
-    }
-    for (const auto& info : tensors) {
-        if (!info.is_int8()) {
-            continue;
-        }
-        // Loading a model renames .scale_weight to .weight_scale.
-        for (const char* suffix : {".weight_scale", ".scale_weight"}) {
-            const std::string scale_name = module_name_of_weight(info.storage.name) + suffix;
-            if (names.count(scale_name) != 0) {
-                *error = "tensor '" + info.storage.name + "' is scaled by '" + scale_name +
-                         "': convert from the bf16, f16 or f32 checkpoint";
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-// Per-output-row INT8 of one linear weight, after the optional ConvRot rotation, in
-// F32: scale = amax / 127, code = round half to even (weight / scale), clamped to
-// [-127, 127]. Measured against Comfy-Org's qwen_image_2.1_int8_convrot.safetensors
-// from its bf16 source: this recipe gives 1 differing code of 16777216 in
-// transformer_blocks.0.attn.to_q (the comfy-quants >= 0.2.15 bf16-math recipe: 9 %).
-// The rotation is the runtime's own (sd_ggml_rotate_convrot), so weights and
-// activations turn by the same matrix. `values` holds `rows` x `width` F32 values;
-// it is rotated in place.
-static bool quantize_int8_rows(float* values,
-                               int64_t rows,
-                               int64_t width,
-                               int convrot_group,
-                               int8_t* quant,
-                               float* scales) {
-    for (int64_t row = 0; row < rows; row++) {
-        float* w = values + row * width;
-        sd_ggml_rotate_convrot(w, width, convrot_group);
-        float amax = 0.f;
-        for (int64_t i = 0; i < width; i++) {
-            // std::max drops a NaN, and the rotation spreads one over the whole row: check every value.
-            if (!std::isfinite(w[i])) {
-                return false;
-            }
-            amax = std::max(amax, std::fabs(w[i]));
-        }
-        const float scale = amax / 127.f;
-        scales[row]       = scale;
-        int8_t* q         = quant + row * width;
-        for (int64_t i = 0; i < width; i++) {
-            const float v = scale == 0.f ? 0.f : std::nearbyint(w[i] / scale);
-            q[i]          = static_cast<int8_t>(std::clamp(v, -127.f, 127.f));
-        }
-    }
-    return true;
-}
-
-static TensorWritePlan tensor_write_plan_from_export_info(const TensorExportInfo& info, const std::string& name) {
-    TensorWritePlan plan;
-    plan.name   = name;
-    plan.type   = info.type;
-    plan.n_dims = info.storage.n_dims;
-    for (int i = 0; i < SD_MAX_DIMS; i++) {
-        plan.ne[i] = info.storage.ne[i];
-    }
-    return plan;
-}
-
-static std::vector<TensorWritePlan> tensor_write_plans_from_export_infos(std::vector<TensorExportInfo>& tensors,
-                                                                         bool convert_name,
-                                                                         SDVersion version) {
-    std::vector<TensorWritePlan> plans;
-    plans.reserve(tensors.size());
-    for (TensorExportInfo& info : tensors) {
-        const std::string name = convert_name ? convert_tensor_name(info.storage.name, version) : info.storage.name;
-        info.plan_index        = plans.size();
-        plans.push_back(tensor_write_plan_from_export_info(info, name));
-        if (!info.is_int8()) {
-            continue;
-        }
-        const std::string module = module_name_of_weight(name);
-        TensorWritePlan scale;
-        scale.name   = module + ".weight_scale";
-        scale.type   = GGML_TYPE_F32;
-        scale.n_dims = 2;  // [out_features, 1], as ComfyUI writes it
-        scale.ne[0]  = 1;
-        scale.ne[1]  = info.storage.ne[1];
-        plans.push_back(scale);
-        TensorWritePlan marker;
-        marker.name              = module + ".comfy_quant";
-        marker.type              = GGML_TYPE_I8;
-        marker.safetensors_dtype = "U8";
-        marker.n_dims            = 1;
-        marker.ne[0]             = static_cast<int64_t>(int8_marker_json(info.convrot_group).size());
-        plans.push_back(marker);
-    }
-    return plans;
+    return entry.quant == ExportQuant::Int8 ? bytes + bytes / 4 : bytes;
 }
 
 static bool preallocate_output_file(const std::string& output_path, uint64_t file_size, std::string* error) {
@@ -350,32 +240,31 @@ static bool preallocate_output_file(const std::string& output_path, uint64_t fil
 }
 
 static bool load_tensor_for_export(ModelLoader& model_loader, TensorExportJob& job) {
-    // INT8 weights are read as F32 rows and quantized afterwards.
-    const ggml_type load_type = job.info.is_int8() ? GGML_TYPE_F32 : job.info.type;
+    const ggml_type load_type = job.entry.load_type;
     size_t mem_size           = 1 * 1024 * 1024;
     mem_size += ggml_tensor_overhead();
-    TensorStorage output_storage = job.info.storage;
+    TensorStorage output_storage = job.entry.storage;
     output_storage.type          = load_type;
     mem_size += static_cast<size_t>(output_storage.nbytes());
 
     ggml_context* ggml_ctx = ggml_init({mem_size, nullptr, false});
     if (ggml_ctx == nullptr) {
-        job.error = "ggml_init failed for tensor '" + job.info.storage.name + "'";
+        job.error = "ggml_init failed for tensor '" + job.entry.storage.name + "'";
         return false;
     }
 
-    ggml_tensor* tensor = ggml_new_tensor(ggml_ctx, load_type, job.info.storage.n_dims, job.info.storage.ne);
+    ggml_tensor* tensor = ggml_new_tensor(ggml_ctx, load_type, job.entry.storage.n_dims, job.entry.storage.ne);
     if (tensor == nullptr) {
         ggml_free(ggml_ctx);
-        job.error = "ggml_new_tensor failed for tensor '" + job.info.storage.name + "'";
+        job.error = "ggml_new_tensor failed for tensor '" + job.entry.storage.name + "'";
         return false;
     }
-    ggml_set_name(tensor, job.info.storage.name.c_str());
+    ggml_set_name(tensor, job.entry.storage.name.c_str());
 
     const size_t tensor_nbytes = ggml_nbytes(tensor);
-    if (tensor_nbytes > 0 && !model_loader.load_tensor(job.info.storage, tensor)) {
+    if (tensor_nbytes > 0 && !model_loader.load_tensor(job.entry.storage, tensor)) {
         ggml_free(ggml_ctx);
-        job.error = "failed to load tensor '" + job.info.storage.name + "'";
+        job.error = "failed to load tensor '" + job.entry.storage.name + "'";
         return false;
     }
 
@@ -387,26 +276,27 @@ static bool load_tensor_for_export(ModelLoader& model_loader, TensorExportJob& j
     return true;
 }
 
-static bool export_tensor_from_memory(const TensorExportInfo& info,
+static bool export_tensor_from_memory(const ExportEntry& entry,
                                       const std::map<std::string, ggml_tensor*>& mem,
                                       SDVersion version,
                                       std::vector<uint8_t>& out) {
-    auto found = mem.find(info.storage.name);
+    auto found = mem.find(entry.storage.name);
     if (found == mem.end() || found->second == nullptr || found->second->data == nullptr) {
         return false;
     }
-    const TensorStorage& storage = info.storage;
+    const TensorStorage& storage = entry.storage;
     // INT8: the F32 rows only; export_tensor_nbytes also budgets the I8 output.
-    out.resize(info.is_int8() ? static_cast<size_t>(storage.nelements()) * sizeof(float) : export_tensor_nbytes(info));
+    out.resize(entry.quant == ExportQuant::Int8 ? static_cast<size_t>(storage.nelements()) * sizeof(float)
+                                                : export_tensor_nbytes(entry));
     if (out.size() > 0) {
         std::vector<float> imatrix;
-        if (!info.is_int8()) {
-            imatrix = get_imatrix_collector().get_values(convert_tensor_name(info.storage.name, version));
+        if (entry.quant == ExportQuant::None) {
+            imatrix = get_imatrix_collector().get_values(convert_tensor_name(entry.storage.name, version));
         }
         convert_tensor(found->second->data,
                        found->second->type,
                        out.data(),
-                       info.is_int8() ? GGML_TYPE_F32 : info.type,
+                       entry.load_type,
                        (int)(storage.nelements() / storage.ne[0]),
                        (int)storage.ne[0],
                        std::move(imatrix));
@@ -414,31 +304,21 @@ static bool export_tensor_from_memory(const TensorExportInfo& info,
     return true;
 }
 
-// Quantizes the F32 rows in `job.data` and writes the I8 weight, the scale and the marker.
-static bool write_int8_export(const StreamingModelWriter& writer,
-                              std::ostream& output,
-                              TensorExportJob& job,
-                              std::string* error) {
-    const TensorExportInfo& info = job.info;
-    const int64_t width          = info.storage.ne[0];
-    const int64_t rows           = info.storage.ne[1];
-    std::vector<int8_t> quant(static_cast<size_t>(width * rows));
-    std::vector<float> scales(static_cast<size_t>(rows));
-    if (!quantize_int8_rows(reinterpret_cast<float*>(job.data.data()), rows, width, info.convrot_group,
-                            quant.data(), scales.data())) {
-        *error = "tensor '" + info.storage.name + "' has a non-finite value; INT8 needs finite weights";
-        return false;
+static bool write_export_tensor(const StreamingModelWriter& writer,
+                                std::ostream& output,
+                                TensorExportJob& job,
+                                std::string* error) {
+    const ExportEntry& entry = job.entry;
+    if (entry.quant == ExportQuant::Int8) {
+        return int8_write_tensor(writer, output, entry.storage, entry.convrot_group, entry.int8,
+                                 reinterpret_cast<float*>(job.data.data()), error);
     }
-    const std::string marker = int8_marker_json(info.convrot_group);
-    return writer.write_tensor(output, info.plan_index, reinterpret_cast<const uint8_t*>(quant.data()), quant.size(), error) &&
-           writer.write_tensor(output, info.plan_index + 1, reinterpret_cast<const uint8_t*>(scales.data()),
-                               scales.size() * sizeof(float), error) &&
-           writer.write_tensor(output, info.plan_index + 2, reinterpret_cast<const uint8_t*>(marker.data()), marker.size(), error);
+    return writer.write_tensor(output, entry.output_index, job.data.empty() ? nullptr : job.data.data(), job.data.size(), error);
 }
 
 static bool stream_tensor_data(ModelLoader& model_loader,
                                const std::string& output_path,
-                               const std::vector<TensorExportInfo>& tensors,
+                               const std::vector<ExportEntry>& entries,
                                const StreamingModelWriter& writer,
                                int n_threads,
                                const std::map<std::string, ggml_tensor*>* mem,
@@ -508,21 +388,21 @@ static bool stream_tensor_data(ModelLoader& model_loader,
                 size_t tensor_index = 0;
                 {
                     std::lock_guard<std::mutex> lock(work_mutex);
-                    if (failed || next_tensor_index >= tensors.size()) {
+                    if (failed || next_tensor_index >= entries.size()) {
                         return;
                     }
                     tensor_index = next_tensor_index++;
                 }
 
-                const size_t tensor_bytes = export_tensor_nbytes(tensors[tensor_index]);
+                const size_t tensor_bytes = export_tensor_nbytes(entries[tensor_index]);
                 if (!reserve_memory(tensor_bytes)) {
                     return;
                 }
 
                 TensorExportJob job;
-                job.info = tensors[tensor_index];
+                job.entry = entries[tensor_index];
                 try {
-                    job.success = (mem != nullptr) && export_tensor_from_memory(job.info, *mem, version, job.data);
+                    job.success = (mem != nullptr) && export_tensor_from_memory(job.entry, *mem, version, job.data);
                     if (!job.success) {
                         job.success = load_tensor_for_export(model_loader, job);
                     }
@@ -540,13 +420,7 @@ static bool stream_tensor_data(ModelLoader& model_loader,
                 std::string write_error;
                 bool written = false;
                 try {
-                    written = job.info.is_int8()
-                                  ? write_int8_export(writer, output_file, job, &write_error)
-                                  : writer.write_tensor(output_file,
-                                                        job.info.plan_index,
-                                                        job.data.empty() ? nullptr : job.data.data(),
-                                                        job.data.size(),
-                                                        &write_error);
+                    written = write_export_tensor(writer, output_file, job, &write_error);
                 } catch (const std::exception& e) {
                     write_error = e.what();
                 }
@@ -562,7 +436,7 @@ static bool stream_tensor_data(ModelLoader& model_loader,
                     tensors_written++;
                     float elapsed_seconds = (ggml_time_ms() - start_time) / 1000.0f;
                     pretty_bytes_progress(static_cast<int>(tensors_written),
-                                          static_cast<int>(tensors.size()),
+                                          static_cast<int>(entries.size()),
                                           bytes_written,
                                           elapsed_seconds);
                 }
@@ -585,34 +459,6 @@ static bool stream_tensor_data(ModelLoader& model_loader,
     return true;
 }
 
-static bool write_model_file_streaming(ModelLoader& model_loader,
-                                       const std::string& output_path,
-                                       std::vector<TensorExportInfo>& tensors,
-                                       StreamingModelWriter& writer,
-                                       int n_threads,
-                                       bool convert_name,
-                                       const std::map<std::string, ggml_tensor*>* mem,
-                                       std::string* error) {
-    std::vector<TensorWritePlan> plans = tensor_write_plans_from_export_infos(tensors, convert_name, model_loader.get_sd_version());
-    std::set<std::string> output_names;
-    for (const auto& plan : plans) {
-        if (!output_names.insert(plan.name).second) {
-            if (error != nullptr) {
-                *error = "duplicate output tensor name '" + plan.name + "'";
-            }
-            return false;
-        }
-    }
-    if (!writer.write_metadata(output_path, plans, error)) {
-        return false;
-    }
-    if (!preallocate_output_file(output_path, writer.file_size(), error)) {
-        return false;
-    }
-    model_loader.process_model_files(false, false);
-    return stream_tensor_data(model_loader, output_path, tensors, writer, n_threads, mem, error);
-}
-
 static bool init_convert_path(ModelLoader& model_loader, const char* path, const char* prefix, bool& loaded_any) {
     if (path == nullptr || strlen(path) == 0) {
         return true;
@@ -627,42 +473,22 @@ static bool init_convert_path(ModelLoader& model_loader, const char* path, const
 
 static bool export_loaded_model(ModelLoader& model_loader,
                                 const char* output_path,
-                                sd_type_t output_type,
-                                const char* tensor_type_rules,
+                                const ExportPlan& plan,
                                 int n_threads,
-                                bool convert_name,
                                 const std::map<std::string, ggml_tensor*>* mem = nullptr) {
-    ggml_type type             = sd_type_to_ggml_type(output_type);
-    bool output_is_safetensors = ends_with(output_path, ".safetensors");
-    TensorTypeRules type_rules = parse_export_tensor_type_rules(SAFE_STR(tensor_type_rules));
+    std::unique_ptr<StreamingModelWriter> writer;
+    if (plan.safetensors_output) {
+        writer = std::make_unique<SafetensorsStreamingWriter>();
+    } else {
+        writer = std::make_unique<GGUFStreamingWriter>();
+    }
 
-    std::vector<TensorExportInfo> tensors;
-    bool success = collect_tensors_for_export(model_loader, type, type_rules, tensors);
     std::string error;
-    if (success && !output_is_safetensors &&
-        (type == GGML_TYPE_I8 ||
-         std::any_of(tensors.begin(), tensors.end(), [](const TensorExportInfo& info) { return info.is_int8(); }))) {
-        error   = "INT8 ConvRot (--type i8) is a safetensors format: give an output path ending in .safetensors";
-        success = false;
-    }
-    if (success && output_is_safetensors) {
-        for (const auto& info : tensors) {
-            if (info.storage.type == GGML_TYPE_I8) {
-                error   = "tensor '" + info.storage.name + "' is already INT8: convert from the bf16, f16 or f32 checkpoint";
-                success = false;
-                break;
-            }
-        }
-        success = success && check_int8_weights_unscaled(tensors, &error);
-    }
+    bool success = writer->write_metadata(output_path, plan.outputs, &error) &&
+                   preallocate_output_file(output_path, writer->file_size(), &error);
     if (success) {
-        std::unique_ptr<StreamingModelWriter> writer;
-        if (output_is_safetensors) {
-            writer = std::make_unique<SafetensorsStreamingWriter>();
-        } else {
-            writer = std::make_unique<GGUFStreamingWriter>();
-        }
-        success = write_model_file_streaming(model_loader, output_path, tensors, *writer, n_threads, convert_name, mem, &error);
+        model_loader.process_model_files(false, false);
+        success = stream_tensor_data(model_loader, output_path, plan.entries, *writer, n_threads, mem, &error);
     }
 
     if (!success && !error.empty()) {
@@ -714,7 +540,33 @@ static ModelComponent component_for_tensor_name(const std::string& name) {
     return ModelComponent::Diffusion;
 }
 
+// Type of the in-memory tensor the LoRAs are merged into.
+static ggml_type merge_type_for(const ExportEntry& entry) {
+    const TensorStorage& storage = entry.storage;
+    const bool quant_src         = ggml_is_quantized(storage.type);
+    const bool quant_dst         = ggml_is_quantized(entry.output_type);
+    const bool half_src          = storage.type == GGML_TYPE_F16 || storage.type == GGML_TYPE_BF16;
+    if (entry.quant == ExportQuant::Int8) {
+        // INT8 is quantized from the merged weight in F32.
+        return GGML_TYPE_F32;
+    }
+    if (quant_src && quant_dst) {
+        return GGML_TYPE_F16;
+    }
+    if (quant_src) {
+        return entry.output_type;
+    }
+    if (storage.type == GGML_TYPE_F32 || entry.output_type == GGML_TYPE_F32 ||
+        (half_src && entry.output_type != storage.type)) {
+        // LoRA deltas can be smaller than half an F16/BF16 ulp of the weight. Merge in F32
+        // when the export converts the tensor again, so the merged weight is rounded once.
+        return GGML_TYPE_F32;
+    }
+    return storage.type;
+}
+
 static bool load_model_into_memory(ModelLoader& model_loader,
+                                   const ExportPlan& plan,
                                    const sd_lora_t* loras,
                                    int lora_count,
                                    int n_threads,
@@ -722,53 +574,32 @@ static bool load_model_into_memory(ModelLoader& model_loader,
                                    ggml_backend_t cpu,
                                    ggml_context* ctx,
                                    std::map<std::string, ggml_tensor*>& mem,
-                                   std::vector<ggml_tensor*>& all_tensors,
-                                   ggml_type output_type,
-                                   const TensorTypeRules& type_rules) {
-    const String2TensorStorage& storage_map = model_loader.get_tensor_storage_map();
-    if (storage_map.empty()) {
+                                   std::vector<ggml_tensor*>& all_tensors) {
+    if (plan.entries.empty()) {
         LOG_ERROR("no tensors to load into memory for convert");
         return false;
     }
 
-    const SDVersion version                   = model_loader.get_sd_version();
-    const std::set<std::string> split_weights = find_split_weights(storage_map, version);
-    ModelLoader merge_loader                  = model_loader;
+    const SDVersion version  = model_loader.get_sd_version();
+    ModelLoader merge_loader = model_loader;
     merge_loader.convert_tensors_name();
 
     std::map<ModelComponent, std::map<std::string, ggml_tensor*>> groups;
     size_t total_bytes = 0;
-    for (const auto& [name, storage] : storage_map) {
-        ggml_type load_type         = storage.type;
-        const ggml_type export_type = get_export_tensor_type(model_loader, storage, output_type, type_rules, split_weights);
-        const bool quant_src        = ggml_is_quantized(storage.type);
-        const bool quant_dst        = ggml_is_quantized(export_type);
-        const bool half_src         = storage.type == GGML_TYPE_F16 || storage.type == GGML_TYPE_BF16;
-        if (export_type == GGML_TYPE_I8 && storage.type != GGML_TYPE_I8) {
-            // INT8 is quantized from the merged weight in F32; a stored I8 tensor is copied.
-            load_type = GGML_TYPE_F32;
-        } else if (quant_src && quant_dst) {
-            load_type = GGML_TYPE_F16;
-        } else if (quant_src) {
-            load_type = export_type;
-        } else if (storage.type == GGML_TYPE_F32 || export_type == GGML_TYPE_F32 ||
-                   (half_src && export_type != storage.type)) {
-            // LoRA deltas can be smaller than half an F16/BF16 ulp of the weight. Merge in F32
-            // when the export converts the tensor again, so the merged weight is rounded once.
-            load_type = GGML_TYPE_F32;
-        }
-        ggml_tensor* tensor = ggml_new_tensor(ctx, load_type, storage.n_dims, storage.ne);
+    for (const ExportEntry& entry : plan.entries) {
+        const TensorStorage& storage = entry.storage;
+        ggml_tensor* tensor          = ggml_new_tensor(ctx, merge_type_for(entry), storage.n_dims, storage.ne);
         if (tensor == nullptr) {
-            LOG_ERROR("failed to create tensor '%s' for in-memory convert", name.c_str());
+            LOG_ERROR("failed to create tensor '%s' for in-memory convert", storage.name.c_str());
             return false;
         }
-        const std::string merge_name = convert_tensor_name(name, version);
+        const std::string merge_name = convert_tensor_name(storage.name, version);
         auto& group                  = groups[component_for_tensor_name(merge_name)];
         if (!group.emplace(merge_name, tensor).second) {
             LOG_ERROR("duplicate tensor name '%s' after name conversion", merge_name.c_str());
             return false;
         }
-        mem[name] = tensor;
+        mem[storage.name] = tensor;
         all_tensors.push_back(tensor);
         total_bytes += ggml_nbytes(tensor);
     }
@@ -807,10 +638,8 @@ static bool load_model_into_memory(ModelLoader& model_loader,
 }
 
 static bool convert_model_in_memory(ModelLoader& model_loader,
+                                    const ExportPlan& plan,
                                     const char* output_path,
-                                    sd_type_t output_type,
-                                    const char* tensor_type_rules,
-                                    bool convert_name,
                                     int n_threads,
                                     const sd_lora_t* loras,
                                     int lora_count) {
@@ -821,7 +650,7 @@ static bool convert_model_in_memory(ModelLoader& model_loader,
     }
 
     ggml_init_params ctx_params;
-    ctx_params.mem_size   = model_loader.get_tensor_storage_map().size() * ggml_tensor_overhead();
+    ctx_params.mem_size   = plan.entries.size() * ggml_tensor_overhead();
     ctx_params.mem_buffer = nullptr;
     ctx_params.no_alloc   = true;
     ggml_context* ctx     = ggml_init(ctx_params);
@@ -830,9 +659,6 @@ static bool convert_model_in_memory(ModelLoader& model_loader,
         return false;
     }
 
-    ggml_type type             = sd_type_to_ggml_type(output_type);
-    TensorTypeRules type_rules = parse_export_tensor_type_rules(SAFE_STR(tensor_type_rules));
-
     std::vector<ggml_tensor*> all_tensors;
     std::map<std::string, ggml_tensor*> mem;
     bool success = false;
@@ -840,8 +666,8 @@ static bool convert_model_in_memory(ModelLoader& model_loader,
         // The manager owns the buffers backing `mem` and must outlive the export; it is
         // destroyed (freeing those buffers) before the tensor context is freed below.
         ModelManager manager;
-        if (load_model_into_memory(model_loader, loras, lora_count, n_threads, manager, cpu.get(), ctx, mem, all_tensors, type, type_rules)) {
-            success = export_loaded_model(model_loader, output_path, output_type, tensor_type_rules, n_threads, convert_name, &mem);
+        if (load_model_into_memory(model_loader, plan, loras, lora_count, n_threads, manager, cpu.get(), ctx, mem, all_tensors)) {
+            success = export_loaded_model(model_loader, output_path, plan, n_threads, &mem);
         }
     }
     ggml_free(ctx);
@@ -891,17 +717,30 @@ bool convert_with_components(const char* model_path,
         return false;
     }
 
-    if (has_active_loras(loras, lora_count)) {
-        LOG_INFO("loading the full model into memory to apply LoRAs");
-        return convert_model_in_memory(model_loader, output_path, output_type, tensor_type_rules, convert_name, n_threads,
-                                       loras, lora_count);
-    }
-
-    if (convert_name) {
+    // With LoRAs the names are converted when the file is written, else the loader converts them.
+    const bool merge_loras = has_active_loras(loras, lora_count);
+    if (convert_name && !merge_loras) {
         model_loader.convert_tensors_name();
     }
 
-    return export_loaded_model(model_loader, output_path, output_type, tensor_type_rules, n_threads, false, nullptr);
+    ExportPlan plan;
+    std::string error;
+    if (!build_export_plan(model_loader,
+                           sd_type_to_ggml_type(output_type),
+                           parse_tensor_type_rules(SAFE_STR(tensor_type_rules), true),
+                           ends_with(output_path, ".safetensors"),
+                           convert_name && merge_loras,
+                           plan,
+                           &error)) {
+        LOG_ERROR("%s", error.c_str());
+        return false;
+    }
+
+    if (merge_loras) {
+        LOG_INFO("loading the full model into memory to apply LoRAs");
+        return convert_model_in_memory(model_loader, plan, output_path, n_threads, loras, lora_count);
+    }
+    return export_loaded_model(model_loader, output_path, plan, n_threads);
 }
 
 bool convert(const char* input_path,

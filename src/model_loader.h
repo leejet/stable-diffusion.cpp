@@ -11,7 +11,8 @@
 
 #include "model.h"
 
-TensorTypeRules parse_tensor_type_rules(const std::string& tensor_type_rules);
+// `allow_int8` accepts the names `i8` and `int8_convrot` (INT8 ConvRot export, -M convert).
+TensorTypeRules parse_tensor_type_rules(const std::string& tensor_type_rules, bool allow_int8 = false);
 
 void convert_tensor(void* src,
                     ggml_type src_type,
