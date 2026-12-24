@@ -8,15 +8,21 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "conditioning/conditioner.h"
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_extensions.h"
 #include "core/util.h"
+#include "dgl/models/component_builders.h"
+#include "dgl/models/component_sources.h"
+#include "model/diffusion/model.hpp"
+#include "model/vae/vae.hpp"
 #include "model_io/gguf_io.h"
 #include "model_io/int8_export.h"
 #include "model_io/safetensors_io.h"
@@ -36,7 +42,7 @@ enum class ExportQuant {
 struct ExportEntry {
     TensorStorage storage;  // storage.name is the source name
     std::string output_name;
-    ggml_type load_type  = GGML_TYPE_F32;  // type the data is read in before it is written or quantized
+    ggml_type load_type   = GGML_TYPE_F32;  // type the data is read in before it is written or quantized
     ggml_type output_type = GGML_TYPE_F32;  // type of the tensor in the output file
     ExportQuant quant     = ExportQuant::None;
     int convrot_group     = 0;  // Int8: rotation group, 0 for none
@@ -69,35 +75,145 @@ static std::string split_weight_base(const std::string& name) {
     return ends_with(base, ".weight") ? base : "";
 }
 
-// Source names of every weight that the name conversion splits into parts, the first part
-// and all the others. The runtime reads one scale for the whole fused weight, so such a
-// group is not exported as INT8.
-static std::set<std::string> find_split_weights(const String2TensorStorage& storage_map, SDVersion version) {
-    std::set<std::string> bases;
-    std::map<std::string, std::string> converted;
-    for (const auto& kv : storage_map) {
-        const std::string name = convert_tensor_name(kv.first, version);
-        const std::string base = split_weight_base(name);
+static ModelComponent component_for_tensor_name(const std::string& name) {
+    if (starts_with(name, "text_encoders.") || starts_with(name, "cond_stage_model.")) {
+        return ModelComponent::Conditioner;
+    }
+    if (starts_with(name, "model.high_noise_diffusion_model.")) {
+        return ModelComponent::HighNoiseDiffusion;
+    }
+    if (starts_with(name, "model.diffusion_model.")) {
+        return ModelComponent::Diffusion;
+    }
+    if (starts_with(name, "vae.") || starts_with(name, "first_stage_model.")) {
+        return ModelComponent::VAE;
+    }
+    return ModelComponent::Diffusion;
+}
+
+// INT8 weights the runtime cannot load as INT8, by source name. The checkpoint is named and
+// its family detected as the runtime's diffusion model loader does it (`model_file`, given
+// with -m, gets the runtime's prefix), and the runtime's own model is built over it to read
+// the weight type each layer takes.
+//  - `split`: a weight the name conversion splits into parts (to_q, to_k and to_v of a fused
+//    qkv). The runtime reads one scale for the whole fused weight, so the group stays as it is.
+//  - `f32`: a layer the runtime keeps in F32 (Linear with force_f32). It would assert on I8.
+static bool find_int8_runtime_exclusions(const ModelLoader& model_loader,
+                                         const std::optional<ModelLoader::FileId>& model_file,
+                                         const std::vector<ExportEntry>& entries,
+                                         std::set<std::string>& split,
+                                         std::set<std::string>& f32,
+                                         std::string* error) {
+    ModelLoader probe        = model_loader;
+    SDVersion version        = probe.get_sd_version();
+    const std::string prefix = model_file ? sd::dgl::models::diffusion_file_prefix(probe.file_tensors(*model_file)) : "";
+    if (model_file && !probe.set_file_prefix(*model_file, prefix)) {
+        *error = "failed to name the input tensors as the runtime does";
+        return false;
+    }
+    if (version == VERSION_COUNT) {
+        version = probe.get_sd_version();
+    }
+    if (version == VERSION_COUNT) {
+        *error = "INT8 export needs a model family the runtime recognizes, and none was found in the input";
+        return false;
+    }
+    probe.convert_tensors_name(version);
+
+    // Per tensor, so that two source tensors with the same runtime name both count.
+    std::vector<std::string> runtime_names;
+    std::set<std::string> split_bases;
+    for (const ExportEntry& entry : entries) {
+        std::string name = entry.storage.name;
+        if (model_file && entry.storage.file_id == *model_file && !starts_with(name, prefix)) {
+            name = prefix + name;
+        }
+        runtime_names.push_back(convert_tensor_name(name, version));
+        const std::string base = split_weight_base(runtime_names.back());
         if (!base.empty()) {
-            bases.insert(base);
-        }
-        converted.emplace(kv.first, name);
-    }
-    std::set<std::string> result;
-    for (const auto& kv : converted) {
-        if (bases.count(kv.second) != 0 || !split_weight_base(kv.second).empty()) {
-            result.insert(kv.first);
+            split_bases.insert(base);
         }
     }
-    return result;
+
+    String2TensorStorage typed = probe.get_tensor_storage_map();
+    std::map<std::string, std::string> candidates;  // runtime name -> source name
+    for (size_t i = 0; i < entries.size(); i++) {
+        const ExportEntry& entry = entries[i];
+        const std::string& name  = runtime_names[i];
+        if (entry.quant != ExportQuant::Int8) {
+            continue;
+        }
+        if (split_bases.count(name) != 0 || !split_weight_base(name).empty()) {
+            split.insert(entry.storage.name);
+            continue;
+        }
+        auto runtime = typed.find(name);
+        if (runtime != typed.end()) {
+            // F16 is what a layer takes from its weight unless it forces F32.
+            runtime->second.expected_type = GGML_TYPE_F16;
+            candidates.emplace(name, entry.storage.name);
+        }
+    }
+    if (candidates.empty()) {
+        return true;
+    }
+
+    std::set<ModelComponent> components;
+    for (const auto& kv : candidates) {
+        components.insert(component_for_tensor_name(kv.first));
+    }
+    SDBackendManager backends;
+    std::string backend_error;
+    if (!backends.init("cpu", "cpu", "", &backend_error)) {
+        *error = "failed to init the CPU backend to check the INT8 weights: " + backend_error;
+        return false;
+    }
+    sd::model_builders::ModelBuildParams params;
+    params.build_high_noise = components.count(ModelComponent::HighNoiseDiffusion) != 0;
+    sd::model_builders::Context ctx{params, version, typed, backends, nullptr};
+    ctx.build_conditioner = components.count(ModelComponent::Conditioner) != 0;
+    ctx.build_diffusion   = components.count(ModelComponent::Diffusion) != 0 || params.build_high_noise;
+    ctx.build_auxiliary   = false;
+
+    std::map<std::string, ggml_tensor*> runtime_params;
+    sd::model_builders::CoreRunners runners;
+    if ((ctx.build_conditioner || ctx.build_diffusion) &&
+        !sd::dgl::models::component_builders::build_family_runners(ctx, runners)) {
+        *error = std::string("failed to build the ") + sd_version_name(version) + " model to check the INT8 weights";
+        return false;
+    }
+    if (runners.diffusion) {
+        runners.diffusion->get_param_tensors(runtime_params);
+    }
+    if (runners.high_noise_diffusion) {
+        runners.high_noise_diffusion->get_param_tensors(runtime_params);
+    }
+    if (runners.conditioner) {
+        runners.conditioner->get_param_tensors(runtime_params);
+    }
+    std::shared_ptr<::VAE> vae;  // owns the tensors in runtime_params, like runners
+    if (components.count(ModelComponent::VAE) != 0) {
+        vae = sd::dgl::models::component_builders::build_vae_runner(ctx, probe);
+        if (vae == nullptr) {
+            *error = std::string("failed to build the ") + sd_version_name(version) + " VAE to check the INT8 weights";
+            return false;
+        }
+        vae->get_param_tensors(runtime_params);
+    }
+    for (const auto& kv : candidates) {
+        auto param = runtime_params.find(kv.first);
+        if (param != runtime_params.end() && param->second != nullptr && param->second->type == GGML_TYPE_F32) {
+            f32.insert(kv.second);
+        }
+    }
+    return true;
 }
 
 static ExportEntry make_export_entry(ModelLoader& model_loader,
                                      const TensorStorage& tensor_storage,
                                      const std::string& output_name,
                                      ggml_type type,
-                                     const TensorTypeRules& tensor_type_rules,
-                                     const std::set<std::string>& split_weights) {
+                                     const TensorTypeRules& tensor_type_rules) {
     ExportEntry entry;
     entry.storage      = tensor_storage;
     entry.output_name  = output_name;
@@ -118,7 +234,7 @@ static ExportEntry make_export_entry(ModelLoader& model_loader,
     }
 
     if (dst_type == GGML_TYPE_I8) {
-        if (split_weights.count(tensor_storage.name) == 0 && int8_export_eligible(named, explicit_rule) &&
+        if (int8_export_eligible(named, explicit_rule) &&
             (explicit_rule || model_loader.tensor_should_be_converted(named, dst_type))) {
             entry.output_type   = GGML_TYPE_I8;
             entry.quant         = ExportQuant::Int8;
@@ -132,58 +248,87 @@ static ExportEntry make_export_entry(ModelLoader& model_loader,
     return entry;
 }
 
+static void keep_source_type(ExportEntry& entry) {
+    entry.quant         = ExportQuant::None;
+    entry.convrot_group = 0;
+    entry.output_type   = entry.storage.type;
+    entry.load_type     = entry.output_type;
+}
+
+static bool build_output_plans(ExportPlan& plan, std::string* error);
+
 // Builds the export plan once: what is loaded, what is written, how it is quantized and where
 // every output tensor sits in the file. Rejects what cannot be written correctly.
 static bool build_export_plan(ModelLoader& model_loader,
+                              const std::optional<ModelLoader::FileId>& model_file,
                               ggml_type type,
                               const TensorTypeRules& tensor_type_rules,
                               bool output_is_safetensors,
                               bool convert_name,
                               ExportPlan& plan,
                               std::string* error) {
-    const String2TensorStorage& storage_map   = model_loader.get_tensor_storage_map();
-    const SDVersion version                   = model_loader.get_sd_version();
-    const std::set<std::string> split_weights = find_split_weights(storage_map, version);
+    const String2TensorStorage& storage_map = model_loader.get_tensor_storage_map();
+    const SDVersion version                 = model_loader.get_sd_version();
 
     plan.safetensors_output = output_is_safetensors;
     plan.entries.reserve(storage_map.size());
-    size_t int8_count = 0, convrot_count = 0;
     for (const auto& kv : storage_map) {
         const std::string output_name = convert_name ? convert_tensor_name(kv.first, version) : kv.first;
-        plan.entries.push_back(make_export_entry(model_loader, kv.second, output_name, type, tensor_type_rules, split_weights));
-        const ExportEntry& entry = plan.entries.back();
-        int8_count += entry.quant == ExportQuant::Int8 ? 1 : 0;
-        convrot_count += entry.convrot_group != 0 ? 1 : 0;
-    }
-    LOG_INFO("collected %zu tensors for export", plan.entries.size());
-    if (int8_count > 0) {
-        LOG_INFO("INT8 tensorwise: %zu linear weights, %zu of them with ConvRot H%d",
-                 int8_count, convrot_count, INT8_CONVROT_GROUP);
-        if (!split_weights.empty()) {
-            LOG_INFO("%zu weights are parts of a fused weight and keep their source type", split_weights.size());
-        }
+        plan.entries.push_back(make_export_entry(model_loader, kv.second, output_name, type, tensor_type_rules));
     }
 
-    if (!output_is_safetensors && (type == GGML_TYPE_I8 || int8_count > 0)) {
+    LOG_INFO("collected %zu tensors for export", plan.entries.size());
+    const bool int8_selected = std::any_of(plan.entries.begin(), plan.entries.end(), [](const ExportEntry& entry) {
+        return entry.quant == ExportQuant::Int8;
+    });
+    if (!output_is_safetensors && (type == GGML_TYPE_I8 || int8_selected)) {
         *error = "INT8 ConvRot (--type i8) is a safetensors format: give an output path ending in .safetensors";
         return false;
     }
+    std::set<std::string> source_names;
     if (output_is_safetensors) {
-        std::set<std::string> names;
         for (const auto& entry : plan.entries) {
             if (entry.storage.type == GGML_TYPE_I8) {
                 *error = "tensor '" + entry.storage.name + "' is already INT8: convert from the bf16, f16 or f32 checkpoint";
                 return false;
             }
-            names.insert(entry.storage.name);
-        }
-        for (const auto& entry : plan.entries) {
-            if (entry.quant == ExportQuant::Int8 && !int8_check_weight_unscaled(names, entry.storage.name, error)) {
-                return false;
-            }
+            source_names.insert(entry.storage.name);
         }
     }
+    if (!int8_selected) {
+        return build_output_plans(plan, error);
+    }
 
+    std::set<std::string> split_weights, f32_weights;
+    if (!find_int8_runtime_exclusions(model_loader, model_file, plan.entries, split_weights, f32_weights, error)) {
+        return false;
+    }
+    size_t int8_count = 0, convrot_count = 0;
+    for (ExportEntry& entry : plan.entries) {
+        if (split_weights.count(entry.storage.name) != 0) {
+            keep_source_type(entry);
+        } else if (f32_weights.count(entry.storage.name) != 0) {
+            LOG_WARN("'%s' keeps its source type: the runtime keeps this layer in F32", entry.output_name.c_str());
+            keep_source_type(entry);
+        }
+        if (entry.quant == ExportQuant::Int8 && !int8_check_weight_unscaled(source_names, entry.storage.name, error)) {
+            return false;
+        }
+        int8_count += entry.quant == ExportQuant::Int8 ? 1 : 0;
+        convrot_count += entry.convrot_group != 0 ? 1 : 0;
+    }
+    if (int8_count > 0) {
+        LOG_INFO("INT8 tensorwise: %zu linear weights, %zu of them with ConvRot H%d",
+                 int8_count, convrot_count, INT8_CONVROT_GROUP);
+    }
+    if (!split_weights.empty()) {
+        LOG_INFO("%zu weights are parts of a fused weight and keep their source type", split_weights.size());
+    }
+    return build_output_plans(plan, error);
+}
+
+// Positions of every output tensor in the file. Rejects two outputs with the same name.
+static bool build_output_plans(ExportPlan& plan, std::string* error) {
     plan.outputs.reserve(plan.entries.size());
     for (ExportEntry& entry : plan.entries) {
         const std::string& name = entry.output_name;
@@ -466,13 +611,21 @@ static bool stream_tensor_data(ModelLoader& model_loader,
     return true;
 }
 
-static bool init_convert_path(ModelLoader& model_loader, const char* path, const char* prefix, bool& loaded_any) {
+static bool init_convert_path(ModelLoader& model_loader,
+                              const char* path,
+                              const char* prefix,
+                              bool& loaded_any,
+                              std::optional<ModelLoader::FileId>* file = nullptr) {
     if (path == nullptr || strlen(path) == 0) {
         return true;
     }
-    if (!model_loader.init_from_file(path, prefix)) {
+    ModelLoader::FileId id = 0;
+    if (!model_loader.add_file(path, prefix, &id)) {
         LOG_ERROR("init model loader from file failed: '%s'", path);
         return false;
+    }
+    if (file != nullptr) {
+        *file = id;
     }
     loaded_any = true;
     return true;
@@ -529,22 +682,6 @@ static std::vector<ModelManager::LoraSpec> build_lora_specs(const sd_lora_t* lor
         specs.push_back(std::move(spec));
     }
     return specs;
-}
-
-static ModelComponent component_for_tensor_name(const std::string& name) {
-    if (starts_with(name, "text_encoders.") || starts_with(name, "cond_stage_model.")) {
-        return ModelComponent::Conditioner;
-    }
-    if (starts_with(name, "model.high_noise_diffusion_model.")) {
-        return ModelComponent::HighNoiseDiffusion;
-    }
-    if (starts_with(name, "model.diffusion_model.")) {
-        return ModelComponent::Diffusion;
-    }
-    if (starts_with(name, "vae.") || starts_with(name, "first_stage_model.")) {
-        return ModelComponent::VAE;
-    }
-    return ModelComponent::Diffusion;
 }
 
 // Type of the in-memory tensor the LoRAs are merged into.
@@ -709,8 +846,9 @@ bool convert_with_components(const char* model_path,
 
     ModelLoader model_loader;
     bool loaded_any = false;
+    std::optional<ModelLoader::FileId> model_file;
 
-    if (!init_convert_path(model_loader, model_path, "", loaded_any) ||
+    if (!init_convert_path(model_loader, model_path, "", loaded_any, &model_file) ||
         !init_convert_path(model_loader, clip_l_path, "text_encoders.clip_l.transformer.", loaded_any) ||
         !init_convert_path(model_loader, clip_g_path, "text_encoders.clip_g.transformer.", loaded_any) ||
         !init_convert_path(model_loader, t5xxl_path, "text_encoders.t5xxl.transformer.", loaded_any) ||
@@ -728,6 +866,7 @@ bool convert_with_components(const char* model_path,
     ExportPlan plan;
     std::string error;
     if (!build_export_plan(model_loader,
+                           model_file,
                            sd_type_to_ggml_type(output_type),
                            parse_tensor_type_rules(SAFE_STR(tensor_type_rules), true),
                            ends_with(output_path, ".safetensors"),

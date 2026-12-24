@@ -35,6 +35,9 @@ namespace sd::dgl::models {
 
     using WeightSources = std::vector<std::pair<std::string, std::string>>;
 
+    // Prefix the diffusion model loader gives a file whose tensors carry no diffusion model prefix.
+    std::string diffusion_file_prefix(const String2TensorStorage& weights);
+
     bool init_component_loader(ModelLoader& loader, const ModelLoadParams& params, ModelComponent component, SDVersion& family, const WeightSources& sources = {}, FamilyProbeCache* family_probes = nullptr);
 
     template <ModelComponent Component>
