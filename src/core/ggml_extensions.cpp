@@ -44,7 +44,17 @@ bool sd_ggml_vulkan_i8_swiglu_supported(ggml_backend_dev_t device, const ggml_te
 bool sd_ggml_vulkan_attention_v_cast_supported(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
 #endif
 
+#ifdef SD_USE_HIP
+namespace sd_hip {
+    bool attention_v_cast_supported(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
+}
+#endif
+
 bool sd_ggml_supports_attention_v_cast(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values) {
+#ifdef SD_USE_HIP
+    if (sd_hip::attention_v_cast_supported(device, attention, values))
+        return true;
+#endif
 #ifdef SD_USE_VULKAN
     return sd_ggml_vulkan_attention_v_cast_supported(device, attention, values);
 #else

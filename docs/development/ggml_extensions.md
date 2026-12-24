@@ -460,6 +460,25 @@ CUDA VMM so native scratch addresses remain valid for the backend lifetime;
 legacy scratch pools retain the existing fragment path. HIP and MUSA do not yet
 provide this plan executor. sd.cpp's CUDA registrations opt in to reusable replay.
 
+## HIP WMMA projections
+
+On gfx12, FP16 and BF16 weights share graph matching, panel packing and
+FP32 accumulation. The weight type selects the input conversion and WMMA
+instruction. Both projections of a fused SwiGLU must use the same type.
+Explicit precision settings and unsupported layouts retain the native path.
+
+`hip_wmma.cu` handles wide projections, including indexed modulation and
+residuals. A fused attention output packs directly into the input format
+of its projection. K/V and projection weights share scratch space in
+sequence. The packed input must start beyond the larger of the two.
+
+`hip_wmma_bias.cu` handles projections with bias, including RMSNorm,
+paired gate/up columns and scaled residuals. The FP16 biased SwiGLU uses
+the same fast SiLU arithmetic as the original FP16 fusion. Other paths
+round the product to FP32 before narrowing it. These projections can reuse
+[packed weights during tiled decoding](weights.md) and do not capture
+temporary cache addresses in reusable graphs.
+
 ## Vulkan execution services
 
 `ggml-ext-vulkan.h` exposes `ggml_ext_vulkan_v1` through the Vulkan backend
