@@ -1,4 +1,9 @@
 #version 460
+#ifdef FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#else
+#include "bf16_rne.glsl"
+#endif
 
 layout(local_size_x = 256) in;
 layout(binding = 0, std430) readonly buffer Input {
@@ -16,11 +21,12 @@ void main() {
     const uint col = gl_GlobalInvocationID.x;
     if (col >= p.stride)
         return;
-    const uint i        = gl_GlobalInvocationID.y * p.stride + col;
-    const uvec4 a       = src[i];
-    const bvec4 is_nan  = greaterThan(a & 0x7fffffffu, uvec4(0x7f800000u));
-    const uvec4 rounded = a + 0x7fffu + ((a >> 16) & 1u);
-    // Keep the sign and high payload bits of NaNs and force the quiet bit.
-    const uvec4 b = mix(rounded, a | 0x00400000u, is_nan);
-    dst[i]        = (b.xz >> 16) | (b.yw & 0xffff0000u);
+    const uint i  = gl_GlobalInvocationID.y * p.stride + col;
+    const uvec4 a = src[i];
+#ifdef FP16
+    const f16vec4 v = f16vec4(uintBitsToFloat(a));
+    dst[i]          = uvec2(packFloat2x16(v.xy), packFloat2x16(v.zw));
+#else
+    dst[i] = pack_bf16(a);
+#endif
 }
