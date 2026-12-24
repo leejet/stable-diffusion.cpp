@@ -7,12 +7,8 @@
 #include "core/ggml_extensions.h"
 #include "core/util.h"
 
-// --type i8 (alias int8_convrot) picks the linear weights inside the repeated
-// transformer blocks, as ComfyUI's INT8 ConvRot checkpoints and the comfy-quants
-// recipes do (qwen_image, flux2, ltx2: "*blocks.*", norms excluded). That includes the
-// modulation weights of a block (img_mod, txt_mod); embedders, modulation outside the
-// blocks and the input and output projections keep their source type. A
-// `--tensor-type-rules` entry `<regex>=i8` selects other linear weights explicitly.
+// Without a rule, only linear weights inside the repeated transformer blocks, as in
+// ComfyUI's INT8 ConvRot checkpoints and the comfy-quants recipes ("*blocks.*", no norms).
 bool int8_export_eligible(const TensorStorage& tensor_storage, bool explicit_rule) {
     const std::string& name = tensor_storage.name;
     if (tensor_storage.n_dims != 2 || !ends_with(name, ".weight") || tensor_storage.is_int8_tensorwise ||
@@ -88,14 +84,8 @@ bool int8_check_weight_unscaled(const std::set<std::string>& tensor_names,
     return true;
 }
 
-// Per-output-row INT8 of one linear weight, after the optional ConvRot rotation, in
-// F32: scale = amax / 127, code = round half to even (weight / scale), clamped to
-// [-127, 127]. Measured against Comfy-Org's qwen_image_2.1_int8_convrot.safetensors
-// from its bf16 source: this recipe gives 1 differing code of 16777216 in
-// transformer_blocks.0.attn.to_q (the comfy-quants >= 0.2.15 bf16-math recipe: 9 %).
-// The rotation is the runtime's own (sd_ggml_rotate_convrot), so weights and
-// activations turn by the same matrix. `values` holds `rows` x `width` F32 values;
-// it is rotated in place.
+// Per-row scale = amax / 127, codes rounded half to even. The rotation is the runtime's
+// own, so weights and activations turn by the same matrix. Rotates `values` in place.
 static bool quantize_rows(float* values,
                           int64_t rows,
                           int64_t width,

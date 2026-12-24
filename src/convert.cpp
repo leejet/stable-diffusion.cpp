@@ -33,21 +33,20 @@
 #include "runtime/imatrix.h"
 
 enum class ExportQuant {
-    None,  // the tensor is converted to `output_type` or copied
-    Int8,  // ComfyUI int8_tensorwise: weight, `.weight_scale` and `.comfy_quant` (model_io/int8_export.h)
+    None,
+    Int8,
 };
 
-// One source tensor of the export. The export plan is built once (build_export_plan) and
-// shared by the streaming writer and the LoRA merge.
+// Shared by the streaming writer and the LoRA merge.
 struct ExportEntry {
     TensorStorage storage;  // storage.name is the source name
     std::string output_name;
-    ggml_type load_type   = GGML_TYPE_F32;  // type the data is read in before it is written or quantized
-    ggml_type output_type = GGML_TYPE_F32;  // type of the tensor in the output file
+    ggml_type load_type   = GGML_TYPE_F32;
+    ggml_type output_type = GGML_TYPE_F32;
     ExportQuant quant     = ExportQuant::None;
-    int convrot_group     = 0;  // Int8: rotation group, 0 for none
-    size_t output_index   = 0;  // position of the tensor in ExportPlan::outputs
-    Int8Outputs int8;           // Int8: positions of weight, scale and marker in ExportPlan::outputs
+    int convrot_group     = 0;
+    size_t output_index   = 0;
+    Int8Outputs int8;
 };
 
 struct ExportPlan {
@@ -257,8 +256,7 @@ static void keep_source_type(ExportEntry& entry) {
 
 static bool build_output_plans(ExportPlan& plan, std::string* error);
 
-// Builds the export plan once: what is loaded, what is written, how it is quantized and where
-// every output tensor sits in the file. Rejects what cannot be written correctly.
+// Rejects what cannot be written correctly.
 static bool build_export_plan(ModelLoader& model_loader,
                               const std::optional<ModelLoader::FileId>& model_file,
                               ggml_type type,
