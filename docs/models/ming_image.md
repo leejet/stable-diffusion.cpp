@@ -116,7 +116,7 @@ Pre-quantized GGUF weights are available in
 | Component | Download | CLI option |
 | --- | --- | --- |
 | Design-Layer DiT (q5_0) | [Ming-Image-0.2-Design-Layer-q5_0_akv.gguf](https://huggingface.co/Solictous/Ming-Image-0.2-Design-Layer-GGUF/resolve/main/Ming-Image-0.2-Design-Layer-q5_0_akv.gguf) | `--diffusion-model` |
-| Ling-mini-2.0 text encoder (q5_0) | [Ming-Image-0.2-Ling-Mini-2.0-q5_0_akv.gguf](https://huggingface.co/Solictous/Ming-Image-0.2-Design-Layer-GGUF/resolve/main/Ming-Image-0.2-Ling-Mini-2.0-q5_0_akv.gguf) | `--llm` |
+| Ling-mini-2.0 text encoder (q2_K) | [Ming-Image-0.2-Ling-Mini-2.0-q2_K_akv.gguf](https://huggingface.co/Solictous/Ming-Image-0.2-Design-Layer-GGUF/resolve/main/Ming-Image-0.2-Ling-Mini-2.0-q2_K_akv.gguf) | `--llm` |
 | Ming-Image VAE | [ming-0.2-vae.safetensors](https://huggingface.co/Solictous/Ming-Image-0.2-Design-Layer-GGUF/resolve/main/ming-0.2-vae.safetensors) | `--vae` |
 | Ling tokenizer | [Ming-Image-0.2-Layer.json](https://huggingface.co/Solictous/Ming-Image-0.2-Design-Layer-GGUF/resolve/main/Ming-Image-0.2-Layer.json) | `--tokenizer` |
 
