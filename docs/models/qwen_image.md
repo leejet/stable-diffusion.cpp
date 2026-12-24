@@ -94,3 +94,29 @@ CLI examples use the [shared path and shell conventions](README.md#example-conve
 ```
 
 <img alt="qwen example" src="../../assets/qwen/example.png" />
+
+## Notes and limitations
+
+### Choosing where to keep weights
+
+The DGL and legacy CLI examples above prefer host RAM for all three
+components. If host RAM is tight, try loading Qwen2.5-VL and the VAE from
+disk first. The text encoder runs before sampling and the VAE decodes the
+result afterward. The diffusion model runs at every denoising step, so
+reloading its weights can be more expensive.
+
+| Component | DGL loader | Legacy CLI module |
+| --- | --- | --- |
+| Qwen Image | `load_dit` | `diffusion` |
+| Qwen2.5-VL | `load_text_encoder` | `te` |
+| Qwen Image VAE | `load_vae` | `vae` |
+
+- **DGL:** In the text-to-image template, set `params_backend = "disk"` in
+  `load_text_encoder` and `load_vae`. Leave `load_dit` on `"cpu"`.
+- **Legacy CLI:** Replace `--offload-to-cpu` with
+  `--params-backend diffusion=cpu,te=disk,vae=disk`.
+
+If the diffusion weights still put too much pressure on RAM, also set
+`params_backend = "disk"` in `load_dit`, or use `--params-backend disk`
+for the CLI. This changes [weight residency](../guides/backend.md#weight-residency)
+and leaves the compute backend unchanged. Temporary buffers still need memory.
