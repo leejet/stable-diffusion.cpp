@@ -926,8 +926,16 @@ Built-in entries include `None`, `Lanczos`, `Nearest`, `Latent`, `Latent (neares
 
 `limits`
 
-`limits.max_width` and `limits.max_height` reflect the server's
-`--max-generation-dimension` startup option (default: 4096).
+`limits.max_generation_pixels` reflects the server's
+`--max-generation-pixels` startup option (default: 33554432). It caps the
+requested width × height per image or video frame, including hires targets;
+batch size and video frame count are not multiplied in. Model alignment may
+round the generated dimensions by less than one alignment step, so the limit
+applies to requested rather than aligned sizes. `limits.max_width` and
+`limits.max_height` are advisory caps derived from it as the largest square
+that fits the pixel budget, for clients that cap each axis separately; they
+are not enforced per-axis limits, so a wider size is accepted when the other
+axis is correspondingly smaller.
 
 | Field | Type |
 | --- | --- |
@@ -935,6 +943,7 @@ Built-in entries include `None`, `Lanczos`, `Nearest`, `Latent`, `Latent (neares
 | `limits.max_width` | `integer` |
 | `limits.min_height` | `integer` |
 | `limits.max_height` | `integer` |
+| `limits.max_generation_pixels` | `integer` |
 | `limits.max_batch_count` | `integer` |
 | `limits.max_queue_size` | `integer` |
 

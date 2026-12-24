@@ -15,9 +15,10 @@
 
 using json = nlohmann::json;
 
-constexpr int k_default_max_generation_dimension = 4096;
+constexpr int k_default_max_generation_pixels    = 32 * 1024 * 1024;
+constexpr int k_min_allowed_generation_pixels    = 64 * 64;
+constexpr int k_max_allowed_generation_pixels    = 16384 * 16384;
 constexpr int k_max_allowed_generation_dimension = 16384;
-constexpr int k_min_allowed_generation_dimension = 64;
 
 struct ArgOptions;
 struct SDContextParams;
@@ -27,12 +28,12 @@ struct ServerModels;
 bool is_unix_socket_path(const std::string& address);
 
 struct SDSvrParams {
-    std::string listen_ip        = "127.0.0.1";
-    int listen_port              = 8368;
-    int max_pending_jobs         = 64;
-    int max_generation_dimension = k_default_max_generation_dimension;
-    int completed_ttl_seconds    = 600;
-    int weight_residency_ttl     = -1;
+    std::string listen_ip     = "127.0.0.1";
+    int listen_port           = 8368;
+    int max_pending_jobs      = 64;
+    int max_generation_pixels = k_default_max_generation_pixels;
+    int completed_ttl_seconds = 600;
+    int weight_residency_ttl  = -1;
     std::string serve_html_path;
     std::string dgl_dir = "dgl";
     bool media_view = true;
@@ -46,6 +47,8 @@ struct SDSvrParams {
     sd_log_level_t log_level = SD_LOG_INFO;
     bool color               = false;
 
+    // Largest per-axis size whose square fits max_generation_pixels.
+    int max_generation_dimension() const;
     ArgOptions get_options();
     void add_access_options(ArgOptions& options, const std::vector<ArgOptions>& groups);
     bool validate();
