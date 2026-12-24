@@ -39,13 +39,25 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group) {
 #endif
 
 #ifdef SD_USE_VULKAN
-bool sd_ggml_vulkan_bf16_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
+bool sd_ggml_vulkan_cm1_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
 bool sd_ggml_vulkan_i8_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
+bool sd_ggml_vulkan_attention_v_cast_supported(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
 #endif
+
+bool sd_ggml_supports_attention_v_cast(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values) {
+#ifdef SD_USE_VULKAN
+    return sd_ggml_vulkan_attention_v_cast_supported(device, attention, values);
+#else
+    (void)device;
+    (void)attention;
+    (void)values;
+    return false;
+#endif
+}
 
 bool sd_ggml_supports_fused_swiglu(ggml_backend_dev_t device, const ggml_tensor* projected) {
 #ifdef SD_USE_VULKAN
-    return projected && (sd_ggml_vulkan_bf16_swiglu_supported(device, projected) ||
+    return projected && (sd_ggml_vulkan_cm1_swiglu_supported(device, projected) ||
                          sd_ggml_vulkan_i8_swiglu_supported(device, projected));
 #else
     (void)device;

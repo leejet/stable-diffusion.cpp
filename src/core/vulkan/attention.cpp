@@ -36,6 +36,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <map>
+#include <mutex>
 
 namespace sd_vulkan_attention {
     struct Parameters {
@@ -103,6 +104,9 @@ namespace sd_vulkan_attention {
         bool packed_keys = false;
         bool wave64      = false;
     };
+
+    static std::mutex layouts_mutex;
+    static std::map<ggml_backend_dev_t, Layout*> registered_layouts;
 
     static uint32_t probe(ggml_backend_t backend, const ggml_ext_vulkan_pipeline& pipeline) {
         const uint32_t wave = pipeline.required_subgroup_size;
@@ -180,7 +184,7 @@ namespace sd_vulkan_attention {
                bytes <= info.max_buffer_range / 2 && bytes <= ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) / 2;
     }
 
-    static bool supports(ggml_backend_dev_t dev, const ggml_tensor* dst, void*) {
+    static bool supports(ggml_backend_dev_t dev, const ggml_tensor* dst, void* user_data) {
         const auto* q    = dst->src[0];
         const auto* k    = dst->src[1];
         const auto* v    = dst->src[2];
@@ -188,10 +192,15 @@ namespace sd_vulkan_attention {
         if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] != k->ne[1] || mask->ne[1] < q->ne[1] ||
                      mask->ne[2] <= 0 || q->ne[2] % mask->ne[2] != 0 || mask->ne[3] != 1))
             return false;
+        const bool cast_v = v->type == GGML_TYPE_F32;
+        if (cast_v && (v->op != GGML_OP_PERMUTE || v->nb[0] != sizeof(float) ||
+                       v->nb[1] % sizeof(float) || v->nb[2] % sizeof(float) ||
+                       !pack_kv(dev, dst, *static_cast<const Layout*>(user_data))))
+            return false;
         float params[3];
         std::memcpy(params, dst->op_params, sizeof(params));
         if (dst->src[4] || dst->src[5] || !std::isfinite(params[0]) || params[1] != 0.f || params[2] != 0.f ||
-            q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+            q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || (!cast_v && v->type != GGML_TYPE_F16) ||
             dst->type != GGML_TYPE_F32 || dst->view_src || !supported_dim(q->ne[0]) || k->ne[0] != q->ne[0] ||
             q->ne[1] < 512 || k->ne[1] < 512 || q->ne[3] != 1 || k->ne[3] != 1 ||
             !ggml_are_same_shape(k, v) || k->ne[2] <= 0 || q->ne[2] <= 0 || q->ne[2] % k->ne[2] != 0)
@@ -200,12 +209,14 @@ namespace sd_vulkan_attention {
         if ((q->ne[0] == 320 && !available(dev, 320)) || !api(dev)->device_info(dev, &info) ||
             (q->ne[1] + 127) / 128 > info.max_group_count[0] ||
             pack_groups(v) > info.max_group_count[0] || q->ne[2] > info.max_group_count[1] ||
-            packed_bytes(v) > info.max_buffer_range)
+            packed_bytes(v) > info.max_buffer_range || (cast_v && info.fusion_disabled))
             return false;
         for (const auto* t : {q, k, v, dst, mask}) {
             if (!t)
                 continue;
-            if (!ggml_is_contiguous(t) || ggml_nbytes(t) > info.max_buffer_range)
+            if ((!cast_v || t != v) && !ggml_is_contiguous(t))
+                return false;
+            if (ggml_nbytes(t) > info.max_buffer_range)
                 return false;
             size_t offset = 0;
             while (!t->data && t->view_src) {
@@ -261,15 +272,16 @@ namespace sd_vulkan_attention {
         const auto& layout                            = *static_cast<const Layout*>(user_data);
         const bool tiled                              = pack_kv(ggml_backend_get_device(e->backend), dst, layout);
         const uint32_t constants[]                    = {uint32_t(q->ne[0]), key_tile(q->ne[0]), layout.input, layout.accumulator, mask ? 1u : 0u, tiled ? 1u : 0u};
-        const uint32_t pack_constants[]               = {constants[0], constants[1], uint32_t(tiled)};
+        const uint32_t pack_constants[]               = {constants[0], constants[1], uint32_t(tiled), uint32_t(v->type == GGML_TYPE_F32)};
+        const uint32_t pack_params[]                  = {pc.keys, uint32_t(v->nb[1] / sizeof(float)), uint32_t(v->nb[2] / sizeof(float))};
         const ggml_ext_vulkan_binding keys            = tiled ? ggml_ext_vulkan_binding{nullptr, e->workspace, packed_bytes(v), packed_bytes(v)}
                                                               : ggml_ext_vulkan_binding{k};
         const ggml_ext_vulkan_binding packed          = {nullptr, e->workspace, 0, packed_bytes(v)};
         const ggml_ext_vulkan_binding pack_bindings[] = {{v}, packed, {k}, tiled ? keys : packed};
         const ggml_ext_vulkan_pipeline pack           = {"sd.attention_pack_v.vulkan", attention_pack_v, sizeof(attention_pack_v),
-                                                         4, sizeof(pc.keys), pack_constants, 3, 0, false};
+                                                         4, sizeof(pack_params), pack_constants, 4, 0, false};
         const uint32_t grid[]                         = {uint32_t(pack_groups(v)), uint32_t(v->ne[2]), 1};
-        auto status                                   = service->dispatch(e->backend, &pack, pack_bindings, &pc.keys, grid);
+        auto status                                   = service->dispatch(e->backend, &pack, pack_bindings, pack_params, grid);
         if (status != GGML_STATUS_SUCCESS)
             return status;
 
@@ -763,6 +775,17 @@ namespace sd_vulkan_attention {
     }
 }
 
+bool sd_ggml_vulkan_attention_v_cast_supported(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values) {
+    using namespace sd_vulkan_attention;
+    std::lock_guard<std::mutex> lock(layouts_mutex);
+    auto it = registered_layouts.find(device);
+    if (it == registered_layouts.end() || !ggml_are_same_shape(attention->src[2], values))
+        return false;
+    auto candidate   = *attention;
+    candidate.src[2] = values;
+    return supports(device, &candidate, it->second);
+}
+
 void sd_ggml_register_vulkan_attention(ggml_backend_t backend) {
     using namespace sd_vulkan_attention;
     sage::register_kernel(backend);
@@ -791,4 +814,8 @@ void sd_ggml_register_vulkan_attention(ggml_backend_t backend) {
     desc.execute              = execute;
     desc.destroy              = destroy;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+    if (layout->packed_keys) {
+        std::lock_guard<std::mutex> lock(layouts_mutex);
+        registered_layouts[device] = layout;
+    }
 }

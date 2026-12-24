@@ -7,10 +7,14 @@ layout(local_size_x = 32, local_size_y = 8) in;
 layout(constant_id = 0) const uint DIM      = 128;
 layout(constant_id = 1) const uint KEYS     = 64;
 layout(constant_id = 2) const bool TILED_KV = false;
+layout(constant_id = 3) const bool CAST_V   = false;
 const uint PADDED                           = (DIM + 15) / 16 * 16;
 const uint TILES                            = (DIM + 31) / 32;
 layout(binding = 0, std430) readonly buffer V {
     float16_t v[];
+};
+layout(binding = 0, std430) readonly buffer StridedV {
+    float values[];
 };
 layout(binding = 1, std430) writeonly buffer Packed {
     float16_t packed_v[];
@@ -22,20 +26,28 @@ layout(binding = 3, std430) writeonly buffer PackedK {
     float16_t packed_k[];
 };
 layout(push_constant) uniform Parameters {
-    uint keys;
+    uint keys, token_stride, head_stride;
 }
 p;
 
 shared float16_t tile[32][33];
 
 void main() {
-    const uint x       = gl_LocalInvocationID.x;
-    const uint y       = gl_LocalInvocationID.y;
-    const uint token   = gl_WorkGroupID.x / TILES * 32;
+    const uint x = gl_LocalInvocationID.x;
+    const uint y = gl_LocalInvocationID.y;
+    // Strided V is token-major. Visit neighboring heads before advancing
+    // the token block so concurrent groups read nearby regions of the projection.
+    const uint group   = gl_WorkGroupID.y * (gl_NumWorkGroups.x / TILES) + gl_WorkGroupID.x / TILES;
+    const uint token   = (CAST_V ? group / gl_NumWorkGroups.y : gl_WorkGroupID.x / TILES) * 32;
     const uint channel = gl_WorkGroupID.x % TILES * 32;
-    const uint head    = gl_WorkGroupID.y;
+    const uint head    = CAST_V ? group % gl_NumWorkGroups.y : gl_WorkGroupID.y;
     for (uint i = y; i < 32; i += 8) {
-        tile[i][x] = token + i < p.keys && channel + x < DIM ? v[(head * p.keys + token + i) * DIM + channel + x] : float16_t(0);
+        float16_t value = float16_t(0);
+        if (token + i < p.keys && channel + x < DIM) {
+            value = CAST_V ? float16_t(values[head * p.head_stride + (token + i) * p.token_stride + channel + x])
+                           : v[(head * p.keys + token + i) * DIM + channel + x];
+        }
+        tile[i][x] = value;
     }
     barrier();
     const uint base = (head * ((p.keys + KEYS - 1) / KEYS) + token / KEYS) * (PADDED * KEYS);
