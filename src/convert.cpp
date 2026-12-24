@@ -34,8 +34,9 @@ enum class ExportQuant {
 // One source tensor of the export. The export plan is built once (build_export_plan) and
 // shared by the streaming writer and the LoRA merge.
 struct ExportEntry {
-    TensorStorage storage;
-    ggml_type load_type   = GGML_TYPE_F32;  // type the data is read in before it is written or quantized
+    TensorStorage storage;  // storage.name is the source name
+    std::string output_name;
+    ggml_type load_type  = GGML_TYPE_F32;  // type the data is read in before it is written or quantized
     ggml_type output_type = GGML_TYPE_F32;  // type of the tensor in the output file
     ExportQuant quant     = ExportQuant::None;
     int convrot_group     = 0;  // Int8: rotation group, 0 for none
@@ -93,18 +94,23 @@ static std::set<std::string> find_split_weights(const String2TensorStorage& stor
 
 static ExportEntry make_export_entry(ModelLoader& model_loader,
                                      const TensorStorage& tensor_storage,
+                                     const std::string& output_name,
                                      ggml_type type,
                                      const TensorTypeRules& tensor_type_rules,
                                      const std::set<std::string>& split_weights) {
     ExportEntry entry;
     entry.storage      = tensor_storage;
+    entry.output_name  = output_name;
     entry.output_type  = tensor_storage.type;
     ggml_type dst_type = type;
     bool explicit_rule = false;
 
+    // Rules and the selection see the output name, with or without a LoRA merge.
+    TensorStorage named = tensor_storage;
+    named.name          = output_name;
     for (const auto& tensor_type_rule : tensor_type_rules) {
         std::regex pattern(tensor_type_rule.first);
-        if (std::regex_search(tensor_storage.name, pattern)) {
+        if (std::regex_search(output_name, pattern)) {
             dst_type      = tensor_type_rule.second;
             explicit_rule = true;
             break;
@@ -112,13 +118,13 @@ static ExportEntry make_export_entry(ModelLoader& model_loader,
     }
 
     if (dst_type == GGML_TYPE_I8) {
-        if (split_weights.count(tensor_storage.name) == 0 && int8_export_eligible(tensor_storage, explicit_rule) &&
-            (explicit_rule || model_loader.tensor_should_be_converted(tensor_storage, dst_type))) {
+        if (split_weights.count(tensor_storage.name) == 0 && int8_export_eligible(named, explicit_rule) &&
+            (explicit_rule || model_loader.tensor_should_be_converted(named, dst_type))) {
             entry.output_type   = GGML_TYPE_I8;
             entry.quant         = ExportQuant::Int8;
             entry.convrot_group = int8_convrot_group(tensor_storage);
         }
-    } else if (model_loader.tensor_should_be_converted(tensor_storage, dst_type)) {
+    } else if (model_loader.tensor_should_be_converted(named, dst_type)) {
         entry.output_type = dst_type;
     }
     // INT8 weights are read as F32 rows and quantized afterwards.
@@ -143,7 +149,8 @@ static bool build_export_plan(ModelLoader& model_loader,
     plan.entries.reserve(storage_map.size());
     size_t int8_count = 0, convrot_count = 0;
     for (const auto& kv : storage_map) {
-        plan.entries.push_back(make_export_entry(model_loader, kv.second, type, tensor_type_rules, split_weights));
+        const std::string output_name = convert_name ? convert_tensor_name(kv.first, version) : kv.first;
+        plan.entries.push_back(make_export_entry(model_loader, kv.second, output_name, type, tensor_type_rules, split_weights));
         const ExportEntry& entry = plan.entries.back();
         int8_count += entry.quant == ExportQuant::Int8 ? 1 : 0;
         convrot_count += entry.convrot_group != 0 ? 1 : 0;
@@ -179,7 +186,7 @@ static bool build_export_plan(ModelLoader& model_loader,
 
     plan.outputs.reserve(plan.entries.size());
     for (ExportEntry& entry : plan.entries) {
-        const std::string name = convert_name ? convert_tensor_name(entry.storage.name, version) : entry.storage.name;
+        const std::string& name = entry.output_name;
         TensorWritePlan output;
         output.name   = name;
         output.type   = entry.output_type;
@@ -717,19 +724,14 @@ bool convert_with_components(const char* model_path,
         return false;
     }
 
-    // With LoRAs the names are converted when the file is written, else the loader converts them.
     const bool merge_loras = has_active_loras(loras, lora_count);
-    if (convert_name && !merge_loras) {
-        model_loader.convert_tensors_name();
-    }
-
     ExportPlan plan;
     std::string error;
     if (!build_export_plan(model_loader,
                            sd_type_to_ggml_type(output_type),
                            parse_tensor_type_rules(SAFE_STR(tensor_type_rules), true),
                            ends_with(output_path, ".safetensors"),
-                           convert_name && merge_loras,
+                           convert_name,
                            plan,
                            &error)) {
         LOG_ERROR("%s", error.c_str());
