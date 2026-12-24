@@ -216,7 +216,7 @@ static bool parse_sdapi_adetailer(const json& body,
             append("mask_min_ratio", json(min_ratio).dump());
             append("mask_max_ratio", json(max_ratio).dump());
             // Bound pixel operations before converting them to the native mask parameters.
-            const int mask_limit = k_max_generation_dimension;
+            const int mask_limit = runtime.svr_params->max_generation_dimension;
             append_integer("dilate_erode", "ad_dilate_erode", 4, -mask_limit, mask_limit);
             append_integer("x_offset", "ad_x_offset", 0, -mask_limit, mask_limit);
             append_integer("y_offset", "ad_y_offset", 0, -mask_limit, mask_limit);
@@ -232,9 +232,9 @@ static bool parse_sdapi_adetailer(const json& body,
                 pass.width.reset();
                 pass.height.reset();
                 if (config.contains("ad_inpaint_width"))
-                    pass.width = integer("ad_inpaint_width", 0, 1, k_max_generation_dimension);
+                    pass.width = integer("ad_inpaint_width", 0, 1, mask_limit);
                 if (config.contains("ad_inpaint_height"))
-                    pass.height = integer("ad_inpaint_height", 0, 1, k_max_generation_dimension);
+                    pass.height = integer("ad_inpaint_height", 0, 1, mask_limit);
             }
             if (boolean("ad_use_steps", false))
                 append_integer("steps", "ad_steps", 28, 1, k_max_adetailer_steps);

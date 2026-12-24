@@ -15,6 +15,10 @@
 
 using json = nlohmann::json;
 
+constexpr int k_default_max_generation_dimension = 4096;
+constexpr int k_max_allowed_generation_dimension = 16384;
+constexpr int k_min_allowed_generation_dimension = 64;
+
 struct ArgOptions;
 struct SDContextParams;
 struct AsyncJobManager;
@@ -23,11 +27,12 @@ struct ServerModels;
 bool is_unix_socket_path(const std::string& address);
 
 struct SDSvrParams {
-    std::string listen_ip     = "127.0.0.1";
-    int listen_port           = 8368;
-    int max_pending_jobs      = 64;
-    int completed_ttl_seconds = 600;
-    int weight_residency_ttl  = -1;
+    std::string listen_ip        = "127.0.0.1";
+    int listen_port              = 8368;
+    int max_pending_jobs         = 64;
+    int max_generation_dimension = k_default_max_generation_dimension;
+    int completed_ttl_seconds    = 600;
+    int weight_residency_ttl     = -1;
     std::string serve_html_path;
     std::string dgl_dir = "dgl";
     bool media_view = true;
@@ -120,8 +125,7 @@ public:
     PromptImageCallbackGuard& operator=(const PromptImageCallbackGuard&) = delete;
 };
 
-constexpr int k_max_generation_dimension = 4096;
-constexpr int k_max_adetailer_steps      = 100;
+constexpr int k_max_adetailer_steps = 100;
 
 bool validate_server_img_gen_request(const ServerRuntime& runtime,
                                      const ImgGenJobRequest& request,
@@ -136,6 +140,10 @@ struct VidGenJobRequest {
 
     SDOptPtr to_video_opt() { return gen_params.to_video_opt(); }
 };
+
+bool validate_server_vid_gen_request(const ServerRuntime& runtime,
+                                     const VidGenJobRequest& request,
+                                     std::string& error_message);
 
 std::string base64_encode(const std::vector<uint8_t>& bytes);
 std::string base64_encode(const void* bytes, size_t size);

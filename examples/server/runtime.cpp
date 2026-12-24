@@ -45,17 +45,17 @@ PromptImageCallbackGuard::~PromptImageCallbackGuard() {
     sd_set_prompt_image_callback(ctx_, nullptr, nullptr);
 }
 
-bool validate_server_img_gen_request(const ServerRuntime& runtime,
-                                     const ImgGenJobRequest& request,
-                                     std::string& error_message) {
+static bool validate_generation_dimensions(const ServerRuntime& runtime,
+                                           const SDGenerationParams& params,
+                                           std::string& error_message) {
+    const int max_dimension     = runtime.svr_params->max_generation_dimension;
     auto within_dimension_limit = [&](double value) {
-        if (!std::isfinite(value) || value > k_max_generation_dimension) {
-            error_message = "generation dimensions must not exceed " + std::to_string(k_max_generation_dimension);
+        if (!std::isfinite(value) || value > max_dimension) {
+            error_message = "generation dimensions must not exceed " + std::to_string(max_dimension);
             return false;
         }
         return true;
     };
-    const auto& params = request.gen_params;
     if ((params.width && !within_dimension_limit(*params.width)) ||
         (params.height && !within_dimension_limit(*params.height)))
         return false;
@@ -70,11 +70,25 @@ bool validate_server_img_gen_request(const ServerRuntime& runtime,
                                                                                          : height * scale))
             return false;
     }
+    return true;
+}
+
+bool validate_server_img_gen_request(const ServerRuntime& runtime,
+                                     const ImgGenJobRequest& request,
+                                     std::string& error_message) {
+    if (!validate_generation_dimensions(runtime, request.gen_params, error_message))
+        return false;
     if ((!runtime.default_gen_params->ad_model_path.empty() && request.adetailer_enabled) || !request.adetailer_passes.empty()) {
         error_message = "ADetailer requires a DGL script";
         return false;
     }
     return true;
+}
+
+bool validate_server_vid_gen_request(const ServerRuntime& runtime,
+                                     const VidGenJobRequest& request,
+                                     std::string& error_message) {
+    return validate_generation_dimensions(runtime, request.gen_params, error_message);
 }
 
 static std::string lower_ascii(std::string value) {
@@ -279,6 +293,9 @@ ArgOptions SDSvrParams::get_options() {
         {"", "--max-pending-jobs",
          "maximum number of pending async jobs (default: 64)",
          &max_pending_jobs},
+        {"", "--max-generation-dimension",
+         "maximum generation width or height in pixels (default: 4096)",
+         &max_generation_dimension},
         {"", "--completed-ttl-seconds",
          "retention time for completed async jobs in seconds (default: 600)",
          &completed_ttl_seconds},
@@ -337,6 +354,13 @@ bool SDSvrParams::validate() {
         return false;
     }
 
+    if (max_generation_dimension < k_min_allowed_generation_dimension ||
+        max_generation_dimension > k_max_allowed_generation_dimension) {
+        LOG_ERROR("error: max_generation_dimension should be in the range [%d, %d]",
+                  k_min_allowed_generation_dimension, k_max_allowed_generation_dimension);
+        return false;
+    }
+
     if (completed_ttl_seconds < 0) {
         LOG_ERROR("error: completed_ttl_seconds must be non-negative");
         return false;
@@ -364,6 +388,7 @@ std::string SDSvrParams::to_string() const {
         << "  listen_ip: " << listen_ip << ",\n"
         << "  listen_port: \"" << listen_port << "\",\n"
         << "  max_pending_jobs: " << max_pending_jobs << ",\n"
+        << "  max_generation_dimension: " << max_generation_dimension << ",\n"
         << "  completed_ttl_seconds: " << completed_ttl_seconds << ",\n"
         << "  weight_residency_ttl: " << weight_residency_ttl << ",\n"
         << "  serve_html_path: \"" << serve_html_path << "\",\n"

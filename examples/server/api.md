@@ -367,7 +367,7 @@ uses `{"vae_format": "flux"}` and Qwen Image Edit 2511 uses
 
 Supported defaults:
 
-- Integer `width`/`height` (64–4096), `steps` (1–1000), `video_frames`
+- Integer `width`/`height` (64–16384), `steps` (1–1000), `video_frames`
   (1–4096), `fps` (1–240), `shifted_timestep` (0–1000), and
   `high_noise_steps` (1–1000 or -1 for automatic).
 - Numeric `cfg_scale`, `img_cfg_scale`, `distilled_guidance`, `flow_shift`,
@@ -925,6 +925,9 @@ Shared nested fields:
 Built-in entries include `None`, `Lanczos`, `Nearest`, `Latent`, `Latent (nearest)`, `Latent (nearest-exact)`, `Latent (antialiased)`, `Latent (bicubic)`, and `Latent (bicubic antialiased)`. Model-backed entries are scanned from the top level of `--hires-upscalers-dir`; subdirectories are not scanned.
 
 `limits`
+
+`limits.max_width` and `limits.max_height` reflect the server's
+`--max-generation-dimension` startup option (default: 4096).
 
 | Field | Type |
 | --- | --- |
