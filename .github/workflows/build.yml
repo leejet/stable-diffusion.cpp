@@ -213,6 +213,144 @@ jobs:
           path: |
             sd-${{ env.BRANCH_NAME }}-${{ steps.commit.outputs.short }}-bin-${{ steps.system-info.outputs.OS_TYPE }}-${{ steps.system-info.outputs.OS_NAME }}-${{ steps.system-info.outputs.OS_VERSION }}-${{ steps.system-info.outputs.CPU_ARCH }}-vulkan.zip
 
+  ubuntu-latest-cmake-cuda:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Free Disk Space (Ubuntu)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          # this might remove tools that are actually needed,
+          # if set to "true" but frees about 6 GB
+          tool-cache: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5
+        with:
+          version: 10.15.1
+
+      # On Linux the network method installs from NVIDIA's apt repository:
+      # sub-packages gain a "cuda-" prefix and a "-12-8" suffix, while
+      # non-cuda-sub-packages only gain the suffix (e.g. libcublas-dev-12-8).
+      - name: Install cuda-toolkit
+        id: cuda-toolkit
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: "12.8.1"
+          method: "network"
+          sub-packages: '["nvcc", "cudart-dev"]'
+          non-cuda-sub-packages: '["libcublas-dev"]'
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.21
+        with:
+          key: ubuntu-cuda-12.8.1-x64
+          max-size: "2G"
+
+      - name: Tune ccache for reinstalled CUDA toolkit
+        run: |
+          # The toolkit is installed fresh each run, so the compiler binary's
+          # mtime changes and would invalidate the cache with the default
+          # compiler_check=mtime; hash compiler contents instead.
+          ccache --set-config=compiler_check=content
+          ccache --set-config=sloppiness=time_macros,include_file_mtime,include_file_ctime
+
+      - name: Dependencies
+        id: depends
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev patchelf
+
+      - name: Build
+        id: cmake_build
+        run: |
+          mkdir build
+          cd build
+          cmake .. -DSD_CUDA=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_CUDA_ARCHITECTURES='61;70;75;80;86;89;90;100;120' -DCMAKE_CUDA_FLAGS='-Xcudafe "--diag_suppress=177" -Xcudafe "--diag_suppress=550"' -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_GGML_LIB=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE
+          cmake --build . --config Release --parallel
+
+      # Linking against the toolkit can add its lib64 directory to RUNPATH.
+      # Normalize it to $ORIGIN so the bundled runtime libraries are found
+      # on machines with only the NVIDIA driver installed.
+      - name: Normalize RPATH for portable distribution
+        run: |
+          for f in build/bin/*; do
+            [ -f "$f" ] && ! [ -L "$f" ] || continue
+            if file "$f" | grep -q 'ELF'; then
+              patchelf --set-rpath '$ORIGIN' "$f"
+            fi
+          done
+
+      - name: Get commit hash
+        id: commit
+        if: ${{ ( github.event_name == 'push' && github.ref == 'refs/heads/master' ) || github.event.inputs.create_release == 'true' }}
+        shell: bash
+        run: echo "short=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch system info
+        id: system-info
+        run: |
+          echo "CPU_ARCH=`uname -m`" >> "$GITHUB_OUTPUT"
+          echo "OS_NAME=`lsb_release -s -i`" >> "$GITHUB_OUTPUT"
+          echo "OS_VERSION=`lsb_release -s -r`" >> "$GITHUB_OUTPUT"
+          echo "OS_TYPE=`uname -s`" >> "$GITHUB_OUTPUT"
+
+      - name: Pack artifacts
+        id: pack_artifacts
+        if: ${{ ( github.event_name == 'push' && github.ref == 'refs/heads/master' ) || github.event.inputs.create_release == 'true' }}
+        run: |
+          cp ggml/LICENSE ./build/bin/ggml.txt
+          cp LICENSE ./build/bin/stable-diffusion.cpp.txt
+          cp thirdparty/libwebm/LICENSE.TXT ./build/bin/libwebm.txt
+          cp thirdparty/libwebp/COPYING ./build/bin/libwebp.txt
+          cp /usr/share/doc/libssl-dev/copyright ./build/bin/openssl.txt
+          cp thirdparty/cutlass/LICENSE.txt ./build/bin/cutlass.txt
+          cuda_lib_dir=""
+          for d in "${{ steps.cuda-toolkit.outputs.CUDA_PATH }}/lib64" "${{ steps.cuda-toolkit.outputs.CUDA_PATH }}/lib"; do
+            if [ -e "$d/libcudart.so.12" ]; then
+              cuda_lib_dir="$d"
+              break
+            fi
+          done
+          if [ -z "$cuda_lib_dir" ]; then
+            echo "CUDA runtime libraries not found under ${{ steps.cuda-toolkit.outputs.CUDA_PATH }}" >&2
+            find "${{ steps.cuda-toolkit.outputs.CUDA_PATH }}" -name 'libcudart.so*' >&2
+            exit 1
+          fi
+          for lib in libcudart.so.12 libcublas.so.12 libcublasLt.so.12; do
+            src="$cuda_lib_dir/$lib"
+            if [ ! -e "$src" ]; then
+              echo "Missing CUDA runtime library: $src" >&2
+              exit 1
+            fi
+            real="$(readlink -f "$src")"
+            cp -L "$real" "./build/bin/$(basename "$real")"
+            ln -sf "$(basename "$real")" "./build/bin/$lib"
+            patchelf --set-rpath '$ORIGIN' "./build/bin/$(basename "$real")"
+          done
+          chmod +x start-server.sh
+          zip -y -j sd-${{ env.BRANCH_NAME }}-${{ steps.commit.outputs.short }}-bin-${{ steps.system-info.outputs.OS_TYPE }}-${{ steps.system-info.outputs.OS_NAME }}-${{ steps.system-info.outputs.OS_VERSION }}-${{ steps.system-info.outputs.CPU_ARCH }}-cuda12.zip ./build/bin/* ./start-server.sh ./start-server.bat
+
+      - name: Upload artifacts
+        if: ${{ ( github.event_name == 'push' && github.ref == 'refs/heads/master' ) || github.event.inputs.create_release == 'true' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: sd-${{ env.BRANCH_NAME }}-${{ steps.commit.outputs.short }}-bin-${{ steps.system-info.outputs.OS_TYPE }}-${{ steps.system-info.outputs.OS_NAME }}-${{ steps.system-info.outputs.OS_VERSION }}-${{ steps.system-info.outputs.CPU_ARCH }}-cuda12.zip
+          path: |
+            sd-${{ env.BRANCH_NAME }}-${{ steps.commit.outputs.short }}-bin-${{ steps.system-info.outputs.OS_TYPE }}-${{ steps.system-info.outputs.OS_NAME }}-${{ steps.system-info.outputs.OS_VERSION }}-${{ steps.system-info.outputs.CPU_ARCH }}-cuda12.zip
+
   build-and-push-docker-images:
     name: Build and push container images
     if: ${{ github.event_name != 'pull_request' }}
@@ -906,6 +1044,7 @@ jobs:
     needs:
       - ubuntu-latest-cmake
       - ubuntu-latest-cmake-vulkan
+      - ubuntu-latest-cmake-cuda
       - ubuntu-latest-rocm
       - macOS-latest-cmake
       - windows-latest-cmake
