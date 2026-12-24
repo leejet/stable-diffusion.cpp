@@ -270,7 +270,7 @@ jobs:
         id: depends
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libssl-dev patchelf
+          sudo apt-get install -y build-essential libssl-dev patchelf libgomp1
 
       - name: Build
         id: cmake_build
@@ -279,7 +279,11 @@ jobs:
           cd build
           cmake .. -DSD_CUDA=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DSD_BUILD_SHARED_LIBS=ON -DCMAKE_CUDA_ARCHITECTURES='61;70;75;80;86;89;90;100;120' -DCMAKE_CUDA_FLAGS='-Xcudafe "--diag_suppress=177" -Xcudafe "--diag_suppress=550"' -DGGML_NATIVE=OFF -DSD_BUILD_SHARED_GGML_LIB=ON -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE
-          cmake --build . --config Release --parallel
+          # Bare --parallel is unlimited with the Makefiles generator and
+          # OOM-killed the runner on a cold cache; bound it like the
+          # Windows ROCm (--parallel $NUMBER_OF_PROCESSORS) and Docker
+          # CUDA (-j$(nproc)) builds.
+          cmake --build . --config Release --parallel "$(nproc)"
 
       # Linking against the toolkit can add its lib64 directory to RUNPATH.
       # Normalize it to $ORIGIN so the bundled runtime libraries are found
@@ -340,6 +344,24 @@ jobs:
             ln -sf "$(basename "$real")" "./build/bin/$lib"
             patchelf --set-rpath '$ORIGIN' "./build/bin/$(basename "$real")"
           done
+          # GGML_OPENMP is enabled by default, so ggml-base and the CPU
+          # variants link libgomp. Bundle it (and its license) like the
+          # CUDA runtime, otherwise the archive fails to start on hosts
+          # without libgomp1, contradicting the driver-only goal above.
+          # The Docker runtime images install libgomp1 for the same reason.
+          gomp_src="$(gcc -print-file-name=libgomp.so.1)"
+          if [ -z "$gomp_src" ] || [ ! -e "$gomp_src" ]; then
+            echo "libgomp.so.1 not found via gcc (got: $gomp_src)" >&2
+            exit 1
+          fi
+          gomp_real="$(readlink -f "$gomp_src")"
+          gomp_base="$(basename "$gomp_real")"
+          cp -L "$gomp_real" "./build/bin/$gomp_base"
+          if [ "$gomp_base" != "libgomp.so.1" ]; then
+            ln -sf "$gomp_base" "./build/bin/libgomp.so.1"
+          fi
+          patchelf --set-rpath '$ORIGIN' "./build/bin/$gomp_base"
+          cp /usr/share/doc/libgomp1/copyright ./build/bin/libgomp.txt
           chmod +x start-server.sh
           zip -y -j sd-${{ env.BRANCH_NAME }}-${{ steps.commit.outputs.short }}-bin-${{ steps.system-info.outputs.OS_TYPE }}-${{ steps.system-info.outputs.OS_NAME }}-${{ steps.system-info.outputs.OS_VERSION }}-${{ steps.system-info.outputs.CPU_ARCH }}-cuda12.zip ./build/bin/* ./start-server.sh ./start-server.bat
 
