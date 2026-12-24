@@ -114,6 +114,11 @@ namespace SD_CUDA_NAMESPACE {
 
 #if !defined(__HIP_DEVICE_COMPILE__) && !defined(__MUSA_ARCH__)
     // HIP and MUSA can emit namespace-scope constants into the device image, but these launchers are host-only.
+#if defined(SD_CUDA_VENDOR_HIP)
+    std::unique_ptr<sd::VAETileCache> tile_cache(ggml_backend_t, ggml_context*);
+    const sd::VAETileOps vae_tile_ops{vae_split, vae_merge, vae_finish, tile_cache};
+#else
     const sd::VAETileOps vae_tile_ops{vae_split, vae_merge, vae_finish};
+#endif
 #endif
 }

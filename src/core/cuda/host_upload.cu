@@ -11,8 +11,18 @@ namespace sd_hip {
         const size_t step = blockDim.x * gridDim.x;
         size_t i          = blockIdx.x * blockDim.x + threadIdx.x;
         if (aligned) {
-            for (size_t j = i; j < bytes / sizeof(uint4); j += step)
-                reinterpret_cast<uint4*>(dst)[j] = reinterpret_cast<const uint4*>(src)[j];
+            auto* out          = reinterpret_cast<uint4*>(dst);
+            const auto* in     = reinterpret_cast<const uint4*>(src);
+            const size_t count = bytes / sizeof(uint4);
+            size_t j           = i;
+            // Keep two PCIe reads in flight per thread with fewer waves competing with compute.
+            for (; j + step < count; j += 2 * step) {
+                const uint4 a = in[j], b = in[j + step];
+                out[j]        = a;
+                out[j + step] = b;
+            }
+            if (j < count)
+                out[j] = in[j];
             i += bytes - bytes % sizeof(uint4);
         }
         for (; i < bytes; i += step)
@@ -130,7 +140,7 @@ namespace sd_hip {
                 LOG_DEBUG("HIP%d registered prefetch selected %d workgroup(s), two groups won %d/%d comparisons",
                           context.device, blocks, wins, UploadTuning::trials);
         }
-        copy_registered<<<blocks, 256, 0, stream>>>(dst, src, bytes, true);
+        copy_registered<<<blocks, 128, 0, stream>>>(dst, src, bytes, true);
         if (cuda_last_error() != cuda_success)
             return false;
         if (measure) {

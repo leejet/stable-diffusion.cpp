@@ -2,6 +2,10 @@
 #include <cstdlib>
 #include <cstring>
 #include "bf16.h"
+#if defined(SD_CUDA_VENDOR_HIP)
+#include <type_traits>
+#include "hip_wmma_layout.cuh"
+#endif
 #include "core/ggml_extensions.h"
 #include "core/indexed_modulation.h"
 #include "rms_affine.h"
@@ -177,7 +181,12 @@ namespace SD_CUDA_NAMESPACE {
                         const float r = Op == Kind::SelfResidual ? value : residual[base + col];
                         value         = __fadd_rn(__fmul_rn(value, gate[col]), r);
                     }
-                    dst[base + col] = T(value);
+#if defined(SD_CUDA_VENDOR_HIP)
+                    if constexpr (Op == Kind::Modulate && !std::is_same_v<T, float>)
+                        dst[wmma::panel(blockIdx.x, col, width) * 8 + col % 8] = T(value);
+                    else
+#endif
+                        dst[base + col] = T(value);
                 }
             }
         }
@@ -264,6 +273,19 @@ namespace SD_CUDA_NAMESPACE {
             return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
     }
+
+#if defined(SD_CUDA_VENDOR_HIP)
+    int rms_modulate_match(const ggml_cgraph* graph, int first) {
+        return sd_rms_affine::modulate_match(nullptr, graph, first, nullptr);
+    }
+
+    ggml_status rms_modulate_pack(CUDAStream stream, ggml_tensor* const* nodes, void* output, bool fp16) {
+        const auto op    = sd_rms_affine::describe(nodes, 3);
+        const auto error = fp16 ? sd_rms_affine::launch<half, sd_rms_affine::Kind::Modulate>(stream, op, static_cast<half*>(output))
+                                : sd_rms_affine::launch<CUDABFloat16, sd_rms_affine::Kind::Modulate>(stream, op, static_cast<CUDABFloat16*>(output));
+        return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
+#endif
 
     int rms_affine_match(const ggml_cgraph* graph, int first) {
         return sd_rms_affine::match(nullptr, graph, first, nullptr);
