@@ -333,6 +333,12 @@ jobs:
             find "${{ steps.cuda-toolkit.outputs.CUDA_PATH }}" -name 'libcudart.so*' >&2
             exit 1
           fi
+          # Copy the NVIDIA runtime libraries unmodified: section 2.3 of the
+          # CUDA Toolkit EULA requires Linux object files to remain
+          # unmodified when redistributed. Our own binaries already carry
+          # $ORIGIN RUNPATH (see the Normalize RPATH step above), and
+          # ggml-cuda links all three libraries directly, so they are found
+          # in the same directory without patching the NVIDIA objects.
           for lib in libcudart.so.12 libcublas.so.12 libcublasLt.so.12; do
             src="$cuda_lib_dir/$lib"
             if [ ! -e "$src" ]; then
@@ -342,7 +348,6 @@ jobs:
             real="$(readlink -f "$src")"
             cp -L "$real" "./build/bin/$(basename "$real")"
             ln -sf "$(basename "$real")" "./build/bin/$lib"
-            patchelf --set-rpath '$ORIGIN' "./build/bin/$(basename "$real")"
           done
           # GGML_OPENMP is enabled by default, so ggml-base and the CPU
           # variants link libgomp. Bundle it (and its license) like the
