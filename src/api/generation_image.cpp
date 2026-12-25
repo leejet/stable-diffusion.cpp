@@ -62,10 +62,10 @@ namespace sd::api {
                 }
             }
         }
-        const auto pixels        = name + "_pixels";
-        const auto scale         = std::max(double(width) / sd_tensor_dim(tensor, 1), double(height) / sd_tensor_dim(tensor, 2));
-        const auto resize_width  = int(std::ceil(sd_tensor_dim(tensor, 1) * scale));
-        const auto resize_height = int(std::ceil(sd_tensor_dim(tensor, 2) * scale));
+        const auto pixels            = name + "_pixels";
+        const auto scale             = std::max(double(width) / sd_tensor_dim(tensor, 1), double(height) / sd_tensor_dim(tensor, 2));
+        const auto resize_width      = int(std::ceil(sd_tensor_dim(tensor, 1) * scale));
+        const auto resize_height     = int(std::ceil(sd_tensor_dim(tensor, 2) * scale));
         const auto mode              = version == VERSION_IDEOGRAM4_6 ? "bicubic" : h3_image ? "lanczos"
                                                                                              : "bilinear";
         const bool resize_vision     = h3_image && (vision_width != width || vision_height != height);

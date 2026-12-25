@@ -348,6 +348,26 @@ MUSA does not advertise INT8 BLAS support and uses scheduler fallback for GEMM.
 Standalone ConvRot kernels are compiled for all three runtimes. CUTLASS
 implementations remain CUDA-specific.
 
+`src/core/cuda/hip_wmma_i8.cu` handles packed, bias-free INT8 projections
+on wave32 devices with RDNA3, RDNA3.5 or RDNA4 integer WMMA. It packs 64-row
+panels of activations and weights into scheduler workspace. Each wave keeps
+its 64-by-64 tile of INT32 sums in registers and applies both scales before
+writing FP32 output. The kernel can also apply an indexed residual or pair
+gate and up columns for SwiGLU followed by H256 ConvRot. In the latter case
+the tensor allocator stores the activated half and the next launch uses the
+same rotation order as the fused HIP path.
+
+On gfx11, both halves of a wave read the same 16-byte K fragment. The
+packer interleaves weight rows so the even and odd accumulator rows map
+to consecutive output columns in each lane. On gfx12, each half reads
+eight bytes from each of two K fragments. Both layouts use the same
+panel space, output scales and epilogues.
+
+The fast path requires a multiple of 64 input channels and 128 output
+channels. It pads incomplete row tiles internally. Unsupported layouts,
+possible accumulator overflow and panels exceeding the original INT32
+workspace budget retain the existing HIP implementation.
+
 `src/core/cuda/i8_gated_residual.cu` implements
 `INT8 GEMM -> [Scale] -> Mul(gate) -> Add(residual) -> [Concat]` as a registered
 CUDA fusion, for packed ConvRot inputs and ordinary I8 nodes with separate activation
@@ -460,12 +480,60 @@ CUDA VMM so native scratch addresses remain valid for the backend lifetime;
 legacy scratch pools retain the existing fragment path. HIP and MUSA do not yet
 provide this plan executor. sd.cpp's CUDA registrations opt in to reusable replay.
 
+## HIP WMMA attention
+
+Wave32 on gfx11 and gfx12 can pack K/V for 64- and 128-channel heads
+when both sequence lengths reach 1536. This threshold was measured on
+gfx12 and has not been tuned on gfx11. Each 16x16 tile is stored once.
+On gfx11, both half-waves read the two halves of each row. Wave32 packs
+FP16 probabilities before exchanging them between half-waves. Both the
+V-only transpose and the K/V packer interleave V channels so each lane
+can write contiguous output channels without changing the softmax key
+order. Wave64 DirectK keeps V in natural channel order and remaps rows
+when loading them. Both architectures can fold the FP32 V
+conversion and scaling into packing, apply the output scale and write
+the input panels for a compatible fused projection.
+
+The 256- and 320-channel Wave32 kernels schedule QK and PV in groups of
+two fragments to limit register pressure. When the query and accumulator
+fragments would exceed 192 VGPRs per lane, the block stages Q in shared
+memory on gfx11, or half of Q on gfx12. The first K barrier also makes
+these Q rows visible. Each output still sees the original reduction order.
+
+On gfx11 and gfx12, `hip_attention_wave64.cu` processes longer sequences.
+Two 16-row query tiles share each K and V load within a wave.
+The two halves exchange the running softmax subtotal to keep the wave32
+addition order. Only the upper half has the final sum, so it must broadcast
+that sum before any tail queries exit.
+
+On gfx11, the kernel reads K directly and folds V conversion and scaling
+into the transpose, so only V needs scratch space. It stages Q in 16 KiB
+of shared memory per workgroup, permutes K and V rows for interleaved
+accumulators and restores token order when replicating the probabilities.
+On gfx12 it reads packed K/V and keeps Q in registers.
+
+This kernel uses eight 16-channel fragments and four 16-key fragments.
+Both sequence lengths must reach 8192, a crossover measured on gfx12.
+Shorter sequences, other head widths, fused output projections and devices
+without the compiled wave64 instruction keep the existing path.
+
 ## HIP WMMA projections
 
-On gfx12, FP16 and BF16 weights share graph matching, panel packing and
-FP32 accumulation. The weight type selects the input conversion and WMMA
-instruction. Both projections of a fused SwiGLU must use the same type.
-Explicit precision settings and unsupported layouts retain the native path.
+On gfx11 and gfx12, FP16 and BF16 projections share graph matching, panel
+storage, K traversal and FP32 accumulation. The weight type selects the
+input conversion and WMMA instruction. Both projections of a fused SwiGLU
+must use the same type. Explicit precision settings and unsupported layouts
+retain the native path.
+
+On gfx11, the weight packer interleaves rows for the even/odd accumulator
+layout. Both half-waves read each complete operand without duplicating
+panels in memory. Only gfx12 prefetches the next panel, since the wider
+gfx11 fragments increase register pressure. On gfx11 the epilogue rounds
+each projection to the weight type before widening it to FP32, matching
+ggml's GEMM output precision. When a down projection cannot consume packed
+input, hipBLAS writes the FP16 or BF16 result into the retired input panel
+on gfx11. A separate kernel widens it to FP32. On gfx12 hipBLAS writes
+FP32 directly.
 
 `hip_wmma.cu` handles wide projections, including indexed modulation and
 residuals. A fused attention output packs directly into the input format
@@ -478,6 +546,22 @@ the same fast SiLU arithmetic as the original FP16 fusion. Other paths
 round the product to FP32 before narrowing it. These projections can reuse
 [packed weights during tiled decoding](weights.md) and do not capture
 temporary cache addresses in reusable graphs.
+
+### HIP projections using hipBLAS
+
+On gfx11 and gfx12, `bf16.cu` also matches FP16 weights for the
+`RMSNorm -> Mul -> Mul -> Add -> MatMul` and two-input
+`SwiGLU -> [Scale] -> MatMul` fusions. The normalization can feed both
+gate and up projections when they share the same input. All projections
+in a match must use the same weight type. Standalone gate and up tensors
+remain FP32. On gfx11 the fused FP16 projections return half precision,
+so SwiGLU widens those results before computing the activation.
+
+`swiglu_f16.cu` handles both FP16 and BF16 weights for
+`MatMul -> Bias -> SwiGLU -> MatMul` on these devices. It reuses the
+activation buffer for the packed hidden state. When the final output
+overlaps its weight, the first projection buffer holds the result until
+the down projection finishes. Compatible WMMA bias fusions take priority.
 
 ## Vulkan execution services
 
@@ -695,13 +779,24 @@ output directly on the backend stream. The launch sequence is graph capture
 safe. HIP accepts unmasked layers up to head dimension 128 in SageAttention1,
 SageAttention2 (RDNA4 only) and INT8 modes.
 
-For RDNA4 SageAttention2, the HIP scheduler can fuse two single-use
+For INT8 and SageAttention1 on RDNA3, RDNA3.5 and RDNA4, and for SageAttention2 on RDNA4,
+the HIP scheduler can fuse two single-use
 `RMSNorm -> Mul -> split-half RoPE -> View` chains with the attention node.
 This path handles 128-channel F32 heads. It packs Q directly and recomputes
 rotated K after reducing its channel means, avoiding both rotated F32 buffers.
-The reduction uses the existing 512-token chunks and K workspace. The ordinary
-path remains available when a chain has another consumer, the layout is
-unsupported, or `GGML_CUDA_DISABLE_FUSION` is set to 1.
+INT8 and SageAttention1 can fuse K alone when a reshape breaks the Q chain.
+INT8 V statistics share the existing K workspace and 512-token reduction chunks.
+The ordinary path remains available for unsupported layouts, shared intermediates
+or when `GGML_CUDA_DISABLE_FUSION` is set to 1.
+
+The HIP INT8 attention kernel keeps the same 64-key quantization group on
+all three architectures. On gfx11 both INT8 and SageAttention1 exchange packed
+probabilities between half-waves and interleave V channels during transposition so the
+even and odd WMMA accumulators can write contiguous output channels.
+Both ordinary and fused rotary quantization store the even K scales
+followed by the odd scales in each 16-key tile on gfx11. Each half-wave
+can then load eight adjacent scales. Q scales and the key mask still
+use the original token order.
 
 The FP8 value packer reduces, transposes and quantizes F32 V in one pass for
 eligible grids. For strided sequences above 8192 and up to 16384 padded
