@@ -238,6 +238,51 @@ static bool vae_pad_3d_infer(ggml_tensor* const* inputs, int count, const void* 
     return true;
 }
 
+static bool audio_activation1d_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 5)
+        return false;
+    const auto* x      = inputs[0];
+    const auto* up_f   = inputs[1];
+    const auto* down_f = inputs[2];
+    const auto* alpha  = inputs[3];
+    const auto* beta   = inputs[4];
+    for (int i = 0; i < 5; ++i) {
+        if (!inputs[i] || !ggml_is_contiguous(inputs[i]))
+            return false;
+    }
+    if (x->type != GGML_TYPE_F32 || up_f->type != GGML_TYPE_F32 ||
+        (down_f->type != GGML_TYPE_F32 && down_f->type != GGML_TYPE_F16) ||
+        alpha->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32)
+        return false;
+    if (x->ne[2] != 1 || x->ne[3] != 1 || x->ne[0] <= 0 || x->ne[1] <= 0)
+        return false;
+    if (up_f->ne[0] != 12 || ggml_nelements(up_f) != 12 ||
+        down_f->ne[0] != 12 || ggml_nelements(down_f) != 12 ||
+        alpha->ne[0] != x->ne[1] || ggml_nelements(alpha) != x->ne[1] ||
+        beta->ne[0] != x->ne[1] || ggml_nelements(beta) != x->ne[1])
+        return false;
+    *out = {GGML_TYPE_F32, {x->ne[0], x->ne[1], 1, 1}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_audio_activation1d_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.audio_activation1d.v1", 0, audio_activation1d_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_audio_activation1d_describe(const ggml_tensor* node) {
+    if (ggml_ext_op_get(node) != sd_ggml_audio_activation1d_op() || !ggml_is_contiguous(node))
+        return false;
+    ggml_ext_tensor_desc out;
+    return audio_activation1d_infer(node->src, 5, nullptr, &out) &&
+           node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
+}
+
 ggml_ext_op_t sd_ggml_vae_pad_3d_op() {
     static const auto op = [] {
         const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.vae_pad_3d.v1", sizeof(SDVAEPad3DParams), vae_pad_3d_infer};
