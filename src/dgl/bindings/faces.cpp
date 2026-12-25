@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -25,10 +26,10 @@ namespace sd::dgl {
         return result;
     }
 
-    static sd::Image color_image(const Value& value) {
+    static sd::Image face_image(const Value& value) {
         const auto image = image_view(value);
-        if (image.channel < 3)
-            throw std::runtime_error("faces require an RGB or RGBA image");
+        if (image.channel != 1 && image.channel != 3 && image.channel != 4)
+            throw std::runtime_error("faces require a grayscale, RGB or RGBA image");
         return image;
     }
 
@@ -41,12 +42,15 @@ namespace sd::dgl {
     }
 
     Value detect_faces(Values& args, RunState&) {
-        const auto image = color_image(args.at("image"));
+        const auto image = face_image(args.at("image"));
         models::DetectionOptions options;
-        options.input_size     = int(get_int(args, "input_size"));
-        options.confidence     = float(get_number(args, "confidence"));
-        options.nms_threshold  = float(get_number(args, "nms"));
-        options.max_detections = int(get_int(args, "max_faces"));
+        options.input_size    = int(get_int(args, "input_size"));
+        options.confidence    = float(get_number(args, "confidence"));
+        options.nms_threshold = float(get_number(args, "nms"));
+        // A single face is chosen by position or size, so a limit by confidence must
+        // not remove candidates first.
+        const auto select      = get_string(args, "select");
+        options.max_detections = select == "all" ? int(get_int(args, "max_faces")) : std::numeric_limits<int>::max();
         const auto faces       = object<models::DetailDetector>(args, "detector")->predict_faces(image, options);
 
         // Reuse the ordering of detections::filter for the selection.
@@ -54,7 +58,6 @@ namespace sd::dgl {
         for (const auto& face : faces)
             boxes.push_back(face.box);
         ops::DetectionFilter filter;
-        const auto select = get_string(args, "select");
         if (select == "center")
             filter.sort_by = ops::DetectionSort::CenterToEdge;
         else if (select == "largest")
@@ -77,7 +80,7 @@ namespace sd::dgl {
     }
 
     Value align_face(Values& args, RunState&) {
-        const auto image     = color_image(args.at("image"));
+        const auto image     = face_image(args.at("image"));
         const auto landmarks = read_floats(args.at("landmarks"), {2, 5}, "landmarks");
         const int size       = int(get_int(args, "size"));
         std::array<float, 10> points;
@@ -94,7 +97,7 @@ namespace sd::dgl {
     }
 
     Value paste_face(Values& args, RunState&) {
-        return Value::object(ops::paste_face(color_image(args.at("image")), color_image(args.at("face")), read_matrix(args.at("matrix")),
+        return Value::object(ops::paste_face(face_image(args.at("image")), face_image(args.at("face")), read_matrix(args.at("matrix")),
                                              float(get_number(args, "opacity")), float(get_number(args, "feather"))));
     }
 }

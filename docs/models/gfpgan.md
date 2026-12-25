@@ -44,6 +44,7 @@ and the server's file-access rules.
 
 * `faces::detect`: `input_size` is the length of the short image side used for
   detection. `select` keeps all faces, the one closest to the center, or the largest.
+  `max_faces` limits `all` to the most confident faces.
 * `faces::paste`: `opacity` mixes the restored face with the original. `feather`
   is the width of the soft border relative to the crop.
 
@@ -53,6 +54,7 @@ and the server's file-access rules.
   and the original v1 weights are not.
 * The noise stored in the checkpoint is used instead of random noise, so results are
   reproducible.
+* Grayscale images are accepted. The result is RGB if a face was restored.
 * Every face is processed at 512x512. Larger faces lose detail; lower `opacity` to
   keep more of the original.
 * The RetinaFace detector requires the ResNet-50 weights. It also works with

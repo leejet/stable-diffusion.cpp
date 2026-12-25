@@ -437,8 +437,6 @@ namespace sd::dgl::models {
             throw std::runtime_error("face landmarks require RetinaFace weights");
         if (options.input_size < 32 || options.input_size > 4096)
             throw std::runtime_error("input_size must be between 32 and 4096");
-        if (image.channel < 3)
-            throw std::runtime_error("face detection requires an RGB or RGBA image");
         // input_size is the short side. Very elongated images are limited by the long side.
         constexpr double max_aspect = 4.0;
         const double short_side = std::min(image.width, image.height), long_side = std::max(image.width, image.height);

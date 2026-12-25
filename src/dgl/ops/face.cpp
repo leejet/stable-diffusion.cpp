@@ -65,8 +65,18 @@ namespace sd::dgl::ops {
         return result;
     }
 
+    // The restored face is RGB, so a grayscale canvas needs three channels.
+    static std::shared_ptr<sd_tensor_t> grayscale_to_rgb(const sd::Image& image) {
+        auto result         = allocate_image(int(image.width), int(image.height), 3);
+        auto output         = image_view(*result);
+        const size_t pixels = size_t(image.width) * image.height;
+        for (size_t i = 0; i < pixels; i++)
+            std::fill_n(output.data + i * 3, 3, image.data[i]);
+        return result;
+    }
+
     std::shared_ptr<sd_tensor_t> paste_face(const sd::Image& canvas, const sd::Image& face, const sd::AffineMatrix& matrix, float opacity, float feather) {
-        auto result        = copy_image(canvas);
+        auto result        = canvas.channel == 1 ? grayscale_to_rgb(canvas) : copy_image(canvas);
         auto output        = image_view(*result);
         const auto inverse = sd::invert_affine(matrix);
         const double right = face.width - 1.0, bottom = face.height - 1.0;
@@ -99,7 +109,7 @@ namespace sd::dgl::ops {
                 if (weight <= 0.f)
                     continue;
                 const auto color = sampler(x, y, matrix);
-                uint8_t* pixel   = output.data + (size_t(y) * canvas.width + x) * canvas.channel;
+                uint8_t* pixel   = output.data + (size_t(y) * canvas.width + x) * output.channel;
                 for (int c = 0; c < 3; c++)
                     pixel[c] = to_byte(pixel[c] + (std::clamp(color[c], 0.f, 255.f) - pixel[c]) * weight);
             }
