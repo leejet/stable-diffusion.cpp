@@ -263,6 +263,8 @@ namespace sd::dgl::ops {
         const auto crf = std::to_string(40 - options.quality * 22 / 100);
         // By default FFmpeg converts RGB with BT.601 and leaves the stream unlabeled, so players guess the colors.
         const std::string colors = "scale=out_color_matrix=bt709:out_range=tv,setparams=range=tv:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709";
+        // FFmpeg before 4.4 does not pass the labels from the filter to the encoder.
+        args.insert(args.end(), {"-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "tv"});
         if (format == "mp4") {
             args.insert(args.end(), {"-c:v", "libx264", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2," + colors, "-pix_fmt", "yuv420p"});
             if (audio)
