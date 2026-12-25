@@ -15,6 +15,14 @@ namespace sd::dgl::models {
         : Model(std::move(manager)),
           runtime_(*this, std::move(backends), ModelComponent::AudioVAE, SDBackendModule::VAE, [this] { return build_runners(); }) {}
 
+    AudioVAE::~AudioVAE() {
+        if (has_pending_decode_ && pending_decode_.valid()) {
+            try {
+                pending_decode_.wait();
+            } catch (...) {}
+        }
+    }
+
     bool AudioVAE::init(ModelLoadParams params) {
         return runtime_.init(std::move(params), load_component_catalog<ModelComponent::AudioVAE>);
     }
@@ -32,9 +40,31 @@ namespace sd::dgl::models {
         return sd::vae::audio_latent_shape(version(), frames, fps);
     }
 
+    bool AudioVAE::prefetch_ltx_audio_latent(const sd::Tensor<float>& audio_latent) {
+        if (has_pending_decode_ && pending_decode_.valid()) {
+            try {
+                pending_decode_.wait();
+            } catch (...) {}
+            has_pending_decode_ = false;
+        }
+        if (audio_vae_model == nullptr || audio_latent.empty()) {
+            return false;
+        }
+        has_pending_decode_ = audio_vae_model->start_async_decode(n_threads, audio_latent, pending_decode_);
+        return has_pending_decode_;
+    }
+
     sd::Tensor<float> AudioVAE::decode_ltx_audio_latent(const sd::Tensor<float>& audio_latent) {
         if (audio_vae_model == nullptr || audio_latent.empty()) {
             return {};
+        }
+        if (has_pending_decode_ && pending_decode_.valid()) {
+            has_pending_decode_ = false;
+            report_run_progress("audio_decode");
+            auto waveform = pending_decode_.get();
+            if (!waveform.empty()) {
+                return waveform;
+            }
         }
         report_run_progress("audio_decode");
         auto waveform = audio_vae_model->decode(n_threads, audio_latent);

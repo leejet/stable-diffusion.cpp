@@ -1,6 +1,7 @@
 #ifndef __SD_MODEL_VAE_AUDIO_VAE_HPP__
 #define __SD_MODEL_VAE_AUDIO_VAE_HPP__
 
+#include <future>
 #include "core/ggml_runner.h"
 #include "core/util.h"
 
@@ -20,6 +21,14 @@ struct AudioVAERunner : public GGMLRunner {
     }
     virtual sd::Tensor<float> decode(int n_threads,
                                      const sd::Tensor<float>& latent_tensor) = 0;
+    virtual bool start_async_decode(int n_threads,
+                                    const sd::Tensor<float>& latent_tensor,
+                                    std::future<sd::Tensor<float>>& out_future) {
+        SD_UNUSED(n_threads);
+        SD_UNUSED(latent_tensor);
+        SD_UNUSED(out_future);
+        return false;
+    }
     virtual int input_sample_rate() const {
         return output_sample_rate();
     }
