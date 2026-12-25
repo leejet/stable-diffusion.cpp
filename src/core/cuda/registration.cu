@@ -32,6 +32,7 @@ namespace SD_CUDA_NAMESPACE {
     void register_lora(ggml_backend_dev_t device);
     void register_sage_attention(ggml_backend_dev_t device);
     void register_sol_attention(ggml_backend_dev_t device);
+    void register_sol_vae_qkv_rope(ggml_backend_dev_t device);
 #endif
 
     void register_extensions(ggml_backend_dev_t device) {
@@ -60,6 +61,7 @@ namespace SD_CUDA_NAMESPACE {
         register_lora(device);
         register_sage_attention(device);
         register_sol_attention(device);
+        register_sol_vae_qkv_rope(device);
 #endif
 #ifdef SD_CUDA_CUTE_ATTENTION
         sd_ggml_register_cuda_i8_projection(device);

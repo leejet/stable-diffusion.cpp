@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -358,6 +359,29 @@ namespace MiniMaxH3VAE {
             auto to_out = std::dynamic_pointer_cast<Linear>(blocks["to_out"]);
             if (sol != nullptr) {
                 auto project_rows = [&](ggml_tensor* rows, ggml_tensor* local_pe) {
+#ifndef SD_USE_UPSTREAM_GGML
+                    static const bool fused_sol_qkv = [] {
+                        const char* v = std::getenv("SD_FUSED_SOL_VAE_QKV");
+                        return v == nullptr || std::atoi(v) != 0;
+                    }();
+                    if (fused_sol_qkv && ctx->backend && rows->ne[2] == 1 && rows->ne[3] == 1 && (dim % 64) == 0) {
+                        auto to_qkv         = std::dynamic_pointer_cast<Linear>(blocks["to_qkv"]);
+                        auto qkv_projection = to_qkv->forward(ctx, norm.forward(ctx, rows));
+                        sd_ggml_register_extensions(ctx->backend);
+                        ggml_tensor* inputs[2] = {
+                            ggml_is_contiguous(qkv_projection) ? qkv_projection : ggml_cont(ctx->ggml_ctx, qkv_projection),
+                            ggml_is_contiguous(local_pe) ? local_pe : ggml_cont(ctx->ggml_ctx, local_pe),
+                        };
+                        auto packed = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_sol_vae_qkv_rope_op(), inputs, 2, nullptr);
+                        if (packed && ggml_backend_supports_op(ctx->backend, packed)) {
+                            return std::array<ggml_tensor*, 3>{
+                                ggml_view_2d(ctx->ggml_ctx, packed, dim, rows->ne[1], packed->nb[1], 0),
+                                ggml_view_2d(ctx->ggml_ctx, packed, dim, rows->ne[1], packed->nb[1], packed->nb[2]),
+                                ggml_view_2d(ctx->ggml_ctx, packed, dim, rows->ne[1], packed->nb[1], 2 * packed->nb[2]),
+                            };
+                        }
+                    }
+#endif
                     auto [q, k, v] = project_sol(ctx, norm.forward(ctx, rows), local_pe);
                     auto as_rows   = [&](ggml_tensor* tensor) {
                         return ggml_reshape_2d(ctx->ggml_ctx, ggml_cont(ctx->ggml_ctx, tensor), dim, rows->ne[1]);
@@ -530,7 +554,9 @@ namespace MiniMaxH3VAE {
             }
             h = ggml_concat(ctx->ggml_ctx, h, registers, 1);
 
-            const int64_t rows_per_chunk = sol ? width * height + sol_global_rows : 0;
+            const char* no_chunk_env     = std::getenv("SD_SOL_VAE_NO_CHUNK");
+            const bool no_chunk          = no_chunk_env && no_chunk_env[0] == '1';
+            const int64_t rows_per_chunk = (sol && !no_chunk) ? width * height + sol_global_rows : 0;
             for (int i = 0; i < num_layers; ++i) {
                 auto block = std::dynamic_pointer_cast<DecoderBlock>(
                     blocks[(sol ? "blocks." : "transformer_blocks.") + std::to_string(i)]);

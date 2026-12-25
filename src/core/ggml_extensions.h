@@ -236,6 +236,9 @@ ggml_ext_op_t sd_ggml_sol_attn_op();
 
 bool sd_ggml_sol_attn_describe(const ggml_tensor* node, SDSolAttentionParams* params);
 
+ggml_ext_op_t sd_ggml_sol_vae_qkv_rope_op();
+bool sd_ggml_sol_vae_qkv_rope_describe(const ggml_tensor* node);
+
 ggml_ext_op_t sd_ggml_spark_attn_op();
 
 bool sd_ggml_spark_attn_describe(const ggml_tensor* node, SDSparkAttentionParams* params);

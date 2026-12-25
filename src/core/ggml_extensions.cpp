@@ -327,6 +327,39 @@ bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node) {
            swiglu_bias_infer(node->src, 2, nullptr, &out) && node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
 }
 
+static bool sol_vae_qkv_rope_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 2 || !inputs[0] || !inputs[1])
+        return false;
+    const auto* qkv = inputs[0];
+    const auto* pe  = inputs[1];
+    if (qkv->type != GGML_TYPE_F32 || pe->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(qkv) || !ggml_is_contiguous(pe) ||
+        qkv->ne[2] != 1 || qkv->ne[3] != 1 || qkv->ne[0] <= 0 || (qkv->ne[0] % 192) != 0 ||
+        qkv->ne[1] <= 0 || pe->ne[0] != 2 || pe->ne[1] != 2 ||
+        pe->ne[2] <= 0 || pe->ne[2] > 32 || pe->ne[3] != qkv->ne[1])
+        return false;
+    *out = {GGML_TYPE_F32, {qkv->ne[0] / 3, qkv->ne[1], 3, 1}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_sol_vae_qkv_rope_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.sol_vae_qkv_rope.v1", 0, sol_vae_qkv_rope_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_sol_vae_qkv_rope_describe(const ggml_tensor* node) {
+    if (ggml_ext_op_get(node) != sd_ggml_sol_vae_qkv_rope_op() || !ggml_is_contiguous(node))
+        return false;
+    ggml_ext_tensor_desc out;
+    return sol_vae_qkv_rope_infer(node->src, 2, nullptr, &out) &&
+           node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
+}
+
 bool sd_ggml_valid_convrot_group(int group) {
     return group == 1 || group == 4 || group == 16 || group == 64 || group == 256;
 }

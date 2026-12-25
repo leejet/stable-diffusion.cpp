@@ -714,8 +714,31 @@ namespace SD_CUDA_NAMESPACE {
                 return 0;
             const auto* mat = ggml_graph_node(g, first);
             SDI8Operation op;
-            if (!supports(device, mat, nullptr) || !sd_ggml_i8_describe(mat, &op) || !op.weight_scale || op.bias)
+            static const bool allow_gated_bias = [] {
+                const char* v = std::getenv("SD_I8_GATED_BIAS");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (!supports(device, mat, nullptr) || !sd_ggml_i8_describe(mat, &op) || !op.weight_scale)
                 return 0;
+            if (op.bias) {
+#ifdef SD_CUDA_I8_CUTLASS
+                if (!allow_gated_bias || op.codebook)
+                    return 0;
+                const auto* next_b = ggml_graph_node(g, first + 1);
+                if (next_b->op != GGML_OP_GLU || next_b->src[0] != mat || next_b->src[1] ||
+                    next_b->type != GGML_TYPE_F32 || !ggml_is_contiguous(next_b) ||
+                    ggml_get_glu_op(next_b) != GGML_GLU_OP_SWIGLU || next_b->op_params[1] != 0 ||
+                    !cutlass_compatible(op, next_b))
+                    return 0;
+                size_t ws_b     = 0;
+                auto* gemm_b    = sd_cuda_i8_gemm_prepare(device, ggml_nrows(mat), mat->ne[0], op.k(), SDI8GemmActivation::Swiglu, &ws_b);
+                const bool ok_b = gemm_b != nullptr;
+                sd_cuda_i8_gemm_free(gemm_b);
+                return ok_b ? 2 : 0;
+#else
+                return 0;
+#endif
+            }
 #ifdef SD_CUDA_I8_CUTLASS
             if (op.codebook && mat->ne[0] > decoded_chunk_cols(op.k()))
                 return 0;
@@ -845,7 +868,7 @@ namespace SD_CUDA_NAMESPACE {
 #ifdef SD_CUDA_I8_CUTLASS
                 size_t gemm_bytes = 0;
                 // Retain cuBLAS when I32 accumulation can overflow.
-                if (p->use_blas && cutlass_compatible(op, dst) && (!op.bias || p->kind == MAT) &&
+                if (p->use_blas && cutlass_compatible(op, dst) && (!op.bias || p->kind == MAT || (p->kind == GATED && !p->situ)) &&
                     (p->kind != CONCAT || ggml_nbytes(dst->src[0]) % 16 == 0)) {
                     if (op.codebook && p->kind == MAT)
                         prepare_decoded_chunks(device, *p, gemm_bytes);
