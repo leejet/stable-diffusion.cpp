@@ -8,6 +8,43 @@
 #include <type_traits>
 
 namespace sd_hip::sage {
+    constexpr int tile                = wave32::tile;
+    constexpr int tile_elements       = tile * tile;
+    constexpr int key_group           = 4 * tile;
+    constexpr int query_waves         = 4;
+    constexpr int query_block         = query_waves * tile;
+    constexpr int attention_threads   = query_waves * wave32::lanes;
+    constexpr int quant_threads       = 256;
+    constexpr int stats_waves         = 8;
+    constexpr int stats_threads       = stats_waves * wave32::lanes;
+    constexpr int stats_per_channel   = 4;
+    constexpr int transpose_threads   = tile / wave32::outputs * wave32::lanes;
+    constexpr int workspace_alignment = 256;
+    constexpr int small_dim           = 64;
+    constexpr int large_dim           = 128;
+
+    constexpr int head_width(int64_t dim) {
+        return dim <= small_dim ? small_dim : large_dim;
+    }
+
+    constexpr int64_t padded_queries(int64_t n) {
+        return (n + tile - 1) / tile * tile;
+    }
+
+    constexpr int64_t padded_keys(int64_t n) {
+        return (n + key_group - 1) / key_group * key_group;
+    }
+
+    template <int D>
+    constexpr int quant_rows = quant_threads / (D / wave32::outputs);
+
+    template <int D>
+    static __device__ __forceinline__ int quant_offset(int index, int row, int channel) {
+        static_assert(D % tile == 0);
+        // The plane is tile-aligned. Use the local row for the intra-tile offset.
+        return index / tile * (tile * D) + channel / tile * tile_elements + row % tile * tile + channel % tile;
+    }
+
     struct Input {
         const void* data;
         size_t token, head, batch;
@@ -37,13 +74,13 @@ namespace sd_hip::sage {
         size_t size = 0;
 
         Workspace(const Problem& p, Kernel kernel, char* base = nullptr) {
-            const size_t d  = p.dim <= 64 ? 64 : 128;
-            const size_t nq = size_t((p.lq + 15) / 16) * 16 * p.hq * p.batch;
-            const size_t nk = size_t((p.lk + 63) / 64) * 64 * p.hk * p.batch;
+            const size_t d  = head_width(p.dim);
+            const size_t nq = size_t(padded_queries(p.lq)) * p.hq * p.batch;
+            const size_t nk = size_t(padded_keys(p.lk)) * p.hk * p.batch;
             const size_t nc = d * p.hk * p.batch;
             auto reserve    = [&](size_t bytes) {
                 char* ptr = base ? base + size : nullptr;
-                size += (bytes + 255) & ~size_t(255);
+                size += (bytes + workspace_alignment - 1) & ~size_t(workspace_alignment - 1);
                 return ptr;
             };
             q       = reinterpret_cast<int8_t*>(reserve(nq * d));
@@ -72,19 +109,19 @@ namespace sd_hip::sage {
         }
     }
 
-    template <int D, Kernel Mode>
+    template <int D, Kernel Mode, bool ValuesOnly = false>
     static __global__ void channel_stats(Problem p, Workspace w, int first = 0) {
         const int plane = blockIdx.y;
-        const int chunk = blockIdx.x / (D / 32);
-        const int c     = blockIdx.x % (D / 32) * 32 + threadIdx.x % 32;
+        const int chunk = blockIdx.x / (D / wave32::lanes);
+        const int c     = blockIdx.x % (D / wave32::lanes) * wave32::lanes + threadIdx.x % wave32::lanes;
         const int dst   = plane * D + c;
-        const bool key  = blockIdx.z == 0;
+        const bool key  = !ValuesOnly && blockIdx.z == 0;
         float sum = 0.f, lo = INFINITY, hi = -INFINITY;
         if (c < p.dim) {
             const Input input = key ? p.k : p.v;
             const int end     = min(p.lk, (chunk + 1) * chunk_size);
 #pragma unroll 4
-            for (int i = chunk * chunk_size + threadIdx.x / 32; i < end; i += 8) {
+            for (int i = chunk * chunk_size + threadIdx.x / wave32::lanes; i < end; i += stats_waves) {
                 const float x = input.load(first + plane, p.hk, i, c);
                 sum += x;
                 lo = fminf(lo, x);
@@ -93,13 +130,13 @@ namespace sd_hip::sage {
         } else {
             lo = hi = 0.f;
         }
-        __shared__ float partial[3][256];
+        __shared__ float partial[3][stats_threads];
         const int tid   = threadIdx.x;
         partial[0][tid] = sum;
         partial[1][tid] = lo;
         partial[2][tid] = hi;
 #pragma unroll
-        for (int step = 128; step >= 32; step /= 2) {
+        for (int step = stats_threads / 2; step >= wave32::lanes; step /= 2) {
             __syncthreads();
             if (tid < step) {
                 partial[0][tid] += partial[0][tid + step];
@@ -107,13 +144,13 @@ namespace sd_hip::sage {
                 partial[2][tid] = fmaxf(partial[2][tid], partial[2][tid + step]);
             }
         }
-        if (tid < 32) {
-            if (p.lk <= chunk_size) {
+        if (tid < wave32::lanes) {
+            if (!ValuesOnly && p.lk <= chunk_size) {
                 store_stats<Mode>(w, dst, p.lk, key, partial[0][tid], partial[1][tid], partial[2][tid]);
             } else {
                 // Before packing K, its buffer has room for four FP32 statistics
                 // per channel per chunk, including a partial final chunk.
-                const int index = (plane * (gridDim.x / (D / 32)) + chunk) * 4 * D + c;
+                const int index = (plane * (gridDim.x / (D / wave32::lanes)) + chunk) * stats_per_channel * D + c;
                 auto* scratch   = reinterpret_cast<float*>(w.k) + index;
                 if (key) {
                     scratch[0] = partial[0][tid];
@@ -131,7 +168,7 @@ namespace sd_hip::sage {
         const int dst = blockIdx.x * D + threadIdx.x;
         float k_sum = 0.f, v_sum = 0.f, lo = INFINITY, hi = -INFINITY;
         for (int i = 0; i < chunks; ++i) {
-            const auto* scratch = reinterpret_cast<const float*>(w.k) + (blockIdx.x * chunks + i) * 4 * D + threadIdx.x;
+            const auto* scratch = reinterpret_cast<const float*>(w.k) + (blockIdx.x * chunks + i) * stats_per_channel * D + threadIdx.x;
             k_sum += scratch[0];
             if constexpr (Mode != Kernel::FP16) {
                 v_sum += scratch[D];
@@ -144,23 +181,30 @@ namespace sd_hip::sage {
             store_stats<Mode>(w, dst, p.lk, false, v_sum, lo, hi);
     }
 
+    template <bool Key>
+    static __device__ __forceinline__ void store_scale(const Workspace& w, int index, float scale) {
+        if constexpr (Key && replicate)
+            index = wave32::half_wave_index(index);
+        (Key ? w.k_scale : w.q_scale)[index] = scale;
+    }
+
     template <int D, bool Key>
     static __global__ void quantize_rows(Problem p, Workspace w, int padded, int first = 0) {
-        constexpr int width = D / 8;
+        constexpr int width = D / wave32::outputs;
         const int plane     = blockIdx.y;
         const int lane      = threadIdx.x % width;
-        const int row       = blockIdx.x * (256 / width) + threadIdx.x / width;
+        const int row       = blockIdx.x * quant_rows<D> + threadIdx.x / width;
         if (row >= padded)
             return;
-        const int c       = lane * 8;
+        const int c       = lane * wave32::outputs;
         const auto& input = Key ? p.k : p.q;
         const int heads   = Key ? p.hk : p.hq;
         Float8 x          = {};
         if (row < (Key ? p.lk : p.lq)) {
             const size_t offset = input.offset(first + plane, heads, row, c);
-            if (c + 8 <= p.dim) {
+            if (c + wave32::outputs <= p.dim) {
                 if (input.f16) {
-                    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+                    using Half8 = _Float16 __attribute__((ext_vector_type(wave32::outputs)));
                     Half8 h;
                     __builtin_memcpy(&h, static_cast<const _Float16*>(input.data) + offset, sizeof(h));
                     x = __builtin_convertvector(h, Float8);
@@ -171,29 +215,29 @@ namespace sd_hip::sage {
                     x -= *reinterpret_cast<const Float8*>(w.k_mean + plane * D + c);
             } else {
 #pragma unroll
-                for (int i = 0; i < 8; ++i)
+                for (int i = 0; i < wave32::outputs; ++i)
                     if (c + i < p.dim)
                         x[i] = input.load(first + plane, heads, row, c + i) - (Key ? w.k_mean[plane * D + c + i] : 0.f);
             }
         }
         float peak = 1e-12f;
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < wave32::outputs; ++i)
             peak = fmaxf(peak, fabsf(x[i]));
 #pragma unroll
         for (int step = width / 2; step > 0; step /= 2)
             peak = fmaxf(peak, __shfl_xor(peak, step, width));
         const int index = plane * padded + row;
         if (lane == 0)
-            (Key ? w.k_scale : w.q_scale)[index] = peak / 127.f;
+            store_scale<Key>(w, index, peak / 127.f);
 
-        using Packed = int8_t __attribute__((ext_vector_type(8)));
+        using Packed = int8_t __attribute__((ext_vector_type(wave32::outputs)));
         Packed bytes;
 #pragma unroll
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < wave32::outputs; ++i)
             bytes[i] = int8_t(rintf(x[i] * (127.f / peak)));
         // Each 16x16 operand occupies a contiguous tile in the WMMA load order.
-        const int offset = (index / 16) * (16 * D) + (c / 16) * 256 + (row % 16) * 16 + c % 16;
+        const int offset = quant_offset<D>(index, row, c);
 
         *reinterpret_cast<Packed*>((Key ? w.k : w.q) + offset) = bytes;
     }
@@ -201,15 +245,17 @@ namespace sd_hip::sage {
     template <int D, Kernel Mode>
     static __global__ void transpose_values(Problem p, Workspace w, int padded) {
         const int plane   = blockIdx.y;
-        const int row     = blockIdx.x / (D / 32) * 16;
-        const int c       = blockIdx.x % (D / 32) * 32 + threadIdx.x % 32;
-        const int y       = threadIdx.x / 32;
+        const int row     = blockIdx.x / (D / wave32::lanes) * tile;
+        const int c       = blockIdx.x % (D / wave32::lanes) * wave32::lanes + threadIdx.x % wave32::lanes;
+        const int y       = threadIdx.x / wave32::lanes;
         const int channel = plane * D + c;
-        const int offset  = (plane * padded + row) * D + c * 16 + y * 8;
+        // Interleave V rows so gfx11's even/odd PV accumulators hold contiguous output channels.
+        const int dst    = replicate ? c / tile * tile + (c % wave32::outputs) * 2 + c % tile / wave32::outputs : c;
+        const int offset = (plane * padded + row) * D + dst * tile + y * wave32::outputs;
         Float8 x;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int token = row + y * 8 + i;
+        for (int i = 0; i < wave32::outputs; ++i) {
+            const int token = row + y * wave32::outputs + i;
             float value     = token < p.lk && c < p.dim ? p.v.load(plane, p.hk, token, c) : 0.f;
             if constexpr (Mode == Kernel::FP16)
                 value *= p.v_scale;
@@ -223,7 +269,7 @@ namespace sd_hip::sage {
             *reinterpret_cast<Bytes*>(static_cast<int8_t*>(w.v) + offset) = pack_fp8(x);
         } else {
             using Value = std::conditional_t<Mode == Kernel::FP16, _Float16, int8_t>;
-            using Pack  = Value __attribute__((ext_vector_type(8)));
+            using Pack  = Value __attribute__((ext_vector_type(wave32::outputs)));
 
             *reinterpret_cast<Pack*>(static_cast<Value*>(w.v) + offset) = __builtin_convertvector(x, Pack);
         }
@@ -238,73 +284,73 @@ namespace sd_hip::sage {
     }
 
     template <int D, Kernel Mode>
-    static __global__ __launch_bounds__(128) void attention(Problem p, Workspace w, int nq, int nk) {
+    static __global__ __launch_bounds__(attention_threads) void attention(Problem p, Workspace w, int nq, int nk) {
         // FP16 V fragments take twice as many registers as packed FP8/INT8.
-        constexpr int tiles     = Mode == Kernel::FP16 && D == 128 ? 2 : 4;
-        constexpr bool wide_fp8 = Mode == Kernel::FP8 && D == 128;
+        constexpr int tiles     = Mode == Kernel::FP16 && D == large_dim ? 2 : 4;
+        constexpr bool wide_fp8 = Mode == Kernel::FP8 && D == large_dim;
+        constexpr bool wide_i8  = Mode == Kernel::INT8 && D == large_dim;
         const int plane         = blockIdx.y;
         const int kv            = plane / (p.hq / p.hk);
-        const int lane          = threadIdx.x % 16;
-        const int offset        = lane * 16 + (replicate ? 0 : (threadIdx.x / 16 % 2) * 8);
-        const int row           = (blockIdx.x * 4 + threadIdx.x / 32) * 16 + lane;
+        const int lane          = threadIdx.x % tile;
+        const int first         = threadIdx.x / tile % 2 * wave32::outputs;
+        const int offset        = lane * tile + (replicate ? 0 : first);
+        const int row           = (blockIdx.x * query_waves + threadIdx.x / wave32::lanes) * tile + lane;
         // All lanes participate in WMMA for a partially filled query tile.
-        if (row / 16 >= nq / 16)
+        if (row / tile >= nq / tile)
             return;
         const int query       = plane * nq + row;
         constexpr float log2e = 1.44269504089f;
         const float q_scale   = w.q_scale[query] * (p.scale * log2e);
-        Bytes q[D / 16];
-        Float8 out[D / 16] = {};
+        Bytes q[D / tile];
+        Float8 out[D / tile] = {};
 #pragma unroll
-        for (int d = 0; d < D / 16; ++d)
-            q[d] = *reinterpret_cast<const Bytes*>(w.q + (query / 16) * (16 * D) + d * 256 + offset);
+        for (int d = 0; d < D / tile; ++d)
+            q[d] = *reinterpret_cast<const Bytes*>(w.q + (query / tile) * (tile * D) + d * tile_elements + offset);
 
         float maximum = -INFINITY;
         float sum     = 0.f;
-        for (int base = 0; base < p.lk; base += tiles * 16) {
+        for (int base = 0; base < p.lk; base += tiles * tile) {
             // Widen once so each unrolled tile uses a constant byte offset.
-            const std::conditional_t<wide_fp8, size_t, int> key = kv * nk + base;
+            const std::conditional_t<wide_fp8 || (wide_i8 && !replicate), size_t, int> key = kv * nk + base;
             Float8 scores[tiles];
             float peak = -INFINITY;
 #pragma unroll
             for (int t = 0; t < tiles; ++t) {
-                Float8 scales;
-                if constexpr (replicate) {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i)
-                        scales[i] = w.k_scale[key + 16 * t + acc_index(i)];
-                } else {
-                    scales = *reinterpret_cast<const Float8*>(w.k_scale + key + 16 * t + acc_index(0));
+                // Hoisting the last K tile alongside vector scales can spill Q on gfx11.
+                if constexpr (replicate && wide_i8) {
+                    if (t == tiles - 1)
+                        __builtin_amdgcn_sched_barrier(0);
                 }
-                Int8 dot = {};
+                const auto scales = *reinterpret_cast<const Float8*>(w.k_scale + key + tile * t + first);
+                Int8 dot          = {};
 #pragma unroll
-                for (int d = 0; d < D / 16; ++d) {
-                    const auto k = *reinterpret_cast<const Bytes*>(w.k + size_t(key + 16 * t) * D + d * 256 + offset);
+                for (int d = 0; d < D / tile; ++d) {
+                    const auto k = *reinterpret_cast<const Bytes*>(w.k + size_t(key + tile * t) * D + d * tile_elements + offset);
                     dot          = mul_i8<true>(k, q[d], dot);
                 }
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
+                for (int i = 0; i < wave32::outputs; ++i) {
                     scores[t][i] = float(dot[i]) * scales[i];
                 }
             }
-            if (base + tiles * 16 > p.lk) {
+            if (base + tiles * tile > p.lk) {
 #pragma unroll
                 for (int t = 0; t < tiles; ++t)
 #pragma unroll
-                    for (int i = 0; i < 8; ++i)
-                        if (base + t * 16 + acc_index(i) >= p.lk)
+                    for (int i = 0; i < wave32::outputs; ++i)
+                        if (base + t * tile + acc_index(i) >= p.lk)
                             scores[t][i] = -INFINITY;
             }
 #pragma unroll
             for (int t = 0; t < tiles; ++t)
 #pragma unroll
-                for (int i = 0; i < 8; ++i)
+                for (int i = 0; i < wave32::outputs; ++i)
                     peak = fmaxf(peak, scores[t][i]);
             // A positive query scale preserves the maximum. Fold it into the
             // exponent's FMA, shifting the FP8 probabilities into range.
             constexpr float shift = Mode == Kernel::FP8 ? 8.f : 0.f;
             peak                  = fmaf(peak, q_scale, -shift);
-            peak                  = fmaxf(peak, __shfl_xor(peak, 16, 32));
+            peak                  = fmaxf(peak, __shfl_xor(peak, wave32::lanes / 2, wave32::lanes));
             const float next_max  = fmaxf(maximum, peak);
             const float rescale   = fast_exp2(maximum - next_max);
             maximum               = next_max;
@@ -319,7 +365,7 @@ namespace sd_hip::sage {
             for (int t = 0; t < tiles; ++t) {
                 Float8 values;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
+                for (int i = 0; i < wave32::outputs; ++i) {
                     float x = fast_exp2(fmaf(scores[t][i], q_scale, -origin));
                     if constexpr (Mode == Kernel::INT8)
                         x = fminf(255.f, rintf(x * 255.f));
@@ -327,12 +373,11 @@ namespace sd_hip::sage {
                     values[i] = x;
                 }
                 if constexpr (Mode == Kernel::FP16) {
-                    prob[t] = pack_probabilities<Halves>(values);
+                    prob[t] = wave32::pack_probabilities<_Float16, Halves>(values);
                 } else if constexpr (Mode == Kernel::FP8) {
                     prob[t] = pack_fp8(values);
                 } else {
-                    using U8 = uint8_t __attribute__((ext_vector_type(elements)));
-                    prob[t]  = __builtin_bit_cast(Bytes, pack_probabilities<U8>(values));
+                    prob[t] = wave32::pack_probabilities<uint8_t, Bytes>(values);
                 }
             }
             sum = sum * rescale + tile_sum * weight;
@@ -340,18 +385,23 @@ namespace sd_hip::sage {
                 // On long sequences most tiles leave the running maximum unchanged.
                 if (rescale != 1.f) {
 #pragma unroll
-                    for (int d = 0; d < D / 16; ++d)
+                    for (int d = 0; d < D / tile; ++d)
                         out[d] *= rescale;
                 }
             }
 #pragma unroll
-            for (int d = 0; d < D / 16; ++d) {
+            for (int d = 0; d < D / tile; ++d) {
+                // Replicated V fragments can evict the persistent Q registers if all loads move ahead of PV.
+                if constexpr (replicate && tiles == 4 && (Mode == Kernel::FP16 || D == large_dim)) {
+                    if (d % 2 == 0)
+                        __builtin_amdgcn_sched_barrier(0);
+                }
                 if constexpr (!wide_fp8)
                     out[d] *= rescale;
                 Int8 dot = {};
 #pragma unroll
                 for (int t = 0; t < tiles; ++t) {
-                    const auto v = static_cast<const Fragment*>(w.v)[size_t(key + t * 16) * (D / elements) + d * (256 / elements) + offset / elements];
+                    const auto v = static_cast<const Fragment*>(w.v)[size_t(key + t * tile) * (D / elements) + d * (tile_elements / elements) + offset / elements];
                     if constexpr (Mode == Kernel::FP16)
                         out[d] = mul_fp16(v, prob[t], out[d]);
                     else if constexpr (Mode == Kernel::FP8)
@@ -364,27 +414,30 @@ namespace sd_hip::sage {
             }
         }
         // Both half-waves use the same running maximum, so merge their sums only once.
-        sum += __shfl_xor(sum, 16, 32);
+        sum += __shfl_xor(sum, wave32::lanes / 2, wave32::lanes);
         if (row < p.lq) {
             const int dst   = ((plane / p.hq * p.lq + row) * p.hq + plane % p.hq) * p.dim;
             const float inv = 1.f / (Mode == Kernel::FP16 ? sum * p.v_scale : sum);
-            if constexpr (wide_fp8) {
+            if constexpr (Mode == Kernel::FP16 || wide_fp8 || wide_i8) {
                 if (p.dim == D) {
 #pragma unroll
-                    for (int d = 0; d < D / 16; ++d) {
-                        const int c       = d * 16 + acc_index(0);
-                        const auto scales = *reinterpret_cast<const Float8*>(w.v_scale + kv * D + c);
-                        const Float8 x    = out[d] * inv * scales;
+                    for (int d = 0; d < D / tile; ++d) {
+                        const int c = d * tile + first;
+                        Float8 x    = out[d] * inv;
+                        if constexpr (Mode != Kernel::FP16)
+                            x *= *reinterpret_cast<const Float8*>(w.v_scale + kv * D + c);
+                        if constexpr (wide_i8)
+                            x += *reinterpret_cast<const Float8*>(w.v_mean + kv * D + c);
                         __builtin_memcpy(p.out + dst + c, &x, sizeof(x));
                     }
                     return;
                 }
             }
 #pragma unroll
-            for (int d = 0; d < D / 16; ++d) {
+            for (int d = 0; d < D / tile; ++d) {
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int c = d * 16 + acc_index(i);
+                for (int i = 0; i < wave32::outputs; ++i) {
+                    const int c = d * tile + first + i;
                     if (c < p.dim) {
                         float x = out[d][i] * inv;
                         if constexpr (Mode != Kernel::FP16)
@@ -504,21 +557,21 @@ namespace sd_hip::sage {
             if (use_fp8_packing<D>(p, nk))
                 return quantize_fp8<D>(stream, p, w, nq, nk);
         }
-        channel_stats<D, Mode><<<dim3(chunks * (D / 32), kv, Mode == Kernel::FP16 ? 1 : 2), 256, 0, stream>>>(p, w);
+        channel_stats<D, Mode><<<dim3(chunks * (D / wave32::lanes), kv, Mode == Kernel::FP16 ? 1 : 2), stats_threads, 0, stream>>>(p, w);
         if (chunks > 1)
             reduce_stats<D, Mode><<<kv, D, 0, stream>>>(p, w, chunks);
-        constexpr int rows = 256 / (D / 8);
-        quantize_rows<D, false><<<dim3((nq + rows - 1) / rows, p.hq * p.batch), 256, 0, stream>>>(p, w, nq);
-        quantize_rows<D, true><<<dim3(nk / rows, kv), 256, 0, stream>>>(p, w, nk);
-        transpose_values<D, Mode><<<dim3(nk / 16 * (D / 32), kv), 64, 0, stream>>>(p, w, nk);
+        constexpr int rows = quant_rows<D>;
+        quantize_rows<D, false><<<dim3((nq + rows - 1) / rows, p.hq * p.batch), quant_threads, 0, stream>>>(p, w, nq);
+        quantize_rows<D, true><<<dim3(nk / rows, kv), quant_threads, 0, stream>>>(p, w, nk);
+        transpose_values<D, Mode><<<dim3(nk / tile * (D / wave32::lanes), kv), transpose_threads, 0, stream>>>(p, w, nk);
     }
 
     template <int D, Kernel Mode>
     static void launch(hipStream_t stream, Problem p, Workspace w) {
-        const int nq = (p.lq + 15) / 16 * 16;
-        const int nk = (p.lk + 63) / 64 * 64;
+        const int nq = padded_queries(p.lq);
+        const int nk = padded_keys(p.lk);
         quantize<D, Mode>(stream, p, w, nq, nk);
-        attention<D, Mode><<<dim3((nq + 63) / 64, p.hq * p.batch), 128, 0, stream>>>(p, w, nq, nk);
+        attention<D, Mode><<<dim3((nq + query_block - 1) / query_block, p.hq * p.batch), attention_threads, 0, stream>>>(p, w, nq, nk);
     }
 
     template <int D>

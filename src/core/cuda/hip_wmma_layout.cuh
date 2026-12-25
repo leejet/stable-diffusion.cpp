@@ -1,19 +1,30 @@
 #pragma once
 #include "bf16.h"
+#include "hip_wmma_wave32.cuh"
 
 namespace sd_hip {
     namespace wmma {
-        using Block = short __attribute__((ext_vector_type(8)));
-        using Acc   = float __attribute__((ext_vector_type(8)));
+        constexpr int fragment            = wave32::tile;
+        constexpr int block_elements      = wave32::outputs;
+        constexpr int fragments           = 4;
+        constexpr int panel_rows          = fragments * fragment;
+        constexpr int blocks_per_fragment = fragment * fragment / block_elements;
+        constexpr int blocks_per_panel    = fragments * blocks_per_fragment;
+        constexpr int blocks_per_row      = fragment / block_elements;
+        static_assert(blocks_per_row == 2 && blocks_per_fragment == wave32::lanes);
+
+        using Block = short __attribute__((ext_vector_type(block_elements)));
+        using Acc   = float __attribute__((ext_vector_type(block_elements)));
 
         // Each wave reads a 16x16 fragment in lane order, with four
         // consecutive fragments covering 64 rows at the same K position.
         static __device__ int panel(int row, int col, int k) {
-            return row / 64 * (8 * k) + col / 16 * 128 + row % 64 / 16 * 32 + col / 8 % 2 * 16 + row % 16;
+            return row / panel_rows * ((panel_rows / block_elements) * k) + col / fragment * blocks_per_panel +
+                   row % panel_rows / fragment * blocks_per_fragment + col / block_elements % blocks_per_row * fragment + row % fragment;
         }
 
         inline size_t panel_size(int m, int k) {
-            return size_t((m + 63) / 64) * 64 * (k / 8);
+            return size_t((m + panel_rows - 1) / panel_rows) * panel_rows * (k / block_elements);
         }
 
         template <bool fp16>

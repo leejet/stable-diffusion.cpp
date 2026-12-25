@@ -50,7 +50,7 @@ namespace SD_CUDA_NAMESPACE {
             int group;
         };
         static bool fused_group(int group) {
-            return group == 256 || group == 1;
+            return group == rotation_group || group == 1;
         }
 
         static bool vector_rms_input(const ggml_tensor* input, int64_t width) {
@@ -74,7 +74,7 @@ namespace SD_CUDA_NAMESPACE {
             op.k              = value->ne[0];
             op.rows           = ggml_nrows(value);
             op.input          = first->src[0];
-            if (!f32(op.input) || !f32(first) || op.k > INT_MAX || op.k % 256 || op.rows > INT_MAX)
+            if (!f32(op.input) || !f32(first) || op.k > INT_MAX || op.k % rotation_group || op.rows > INT_MAX)
                 return false;
             op.stride    = op.input->ne[0];
             op.up_stride = op.k;
@@ -160,8 +160,7 @@ namespace SD_CUDA_NAMESPACE {
             return true;
         }
         static bool supported(const Operation& op, const ggml_ext_gpu_device_info& device) {
-            const size_t extra = op.kind == NORM || op.kind == NORM_MOD ? 384 : op.kind == RMS_MOD || op.kind == RMS_MOD_VEC ? 256
-                                                                                                                             : 128;
+            const size_t extra = scratch_bytes(op.kind == NORM || op.kind == NORM_MOD, op.kind == RMS_MOD || op.kind == RMS_MOD_VEC);
             return device.device >= 0 && size_t(op.k) * sizeof(float) + extra <= device.shared_memory;
         }
         static int match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
@@ -275,8 +274,7 @@ namespace SD_CUDA_NAMESPACE {
         template <bool Rotate, bool Swiglu, bool Normalize, bool Scaled, bool Sigmoid, bool RMS, bool Modulate, bool Situ, bool Gelu, bool RMSVec>
         static CUDAError launch_quantize(Plan& p, const Operation& op, int8_t* output, CUDAStream stream) {
             constexpr bool warp = Scaled || RMS || (Modulate && !Normalize) || Gelu;
-            constexpr int extra = Normalize ? 384 : RMS ? 256
-                                                        : 128;
+            constexpr int extra = scratch_bytes(Normalize, RMS);
             if (!p.configured) {
                 auto status = cuda_set_shared_memory(quantize<Swiglu, false, Normalize, Scaled, warp, float, Sigmoid, RMS, Modulate, Situ, Gelu, RMSVec, Rotate>,
                                                      int(p.device.shared_memory - extra));
@@ -284,12 +282,30 @@ namespace SD_CUDA_NAMESPACE {
                     return status;
                 p.configured = true;
             }
-            const int threads    = Normalize ? 1024 : RMS                                                                   ? (op.k <= 1024 ? 128 : op.k <= 6144 ? 256
-                                                                                                                                                : op.k <= 8192   ? 512
-                                                                                                                                                                 : 1024)
-                                                  : (Situ ? op.k >= 8192 : (Gelu || (Swiglu && !Sigmoid)) && op.k >= 16384) ? 512
-                                                                                                                            : 256;
-            const int64_t padded = (op.rows + 3) / 4 * 4;
+            constexpr int medium_threads = 256;
+            constexpr int large_threads  = 512;
+            constexpr int max_threads    = 1024;
+            int threads                  = medium_threads;
+            if constexpr (Normalize) {
+                threads = max_threads;
+            } else if constexpr (RMS) {
+                if (op.k <= 1024)
+                    threads = 128;
+                else if (op.k > 6144)
+                    threads = op.k <= 8192 ? large_threads : max_threads;
+#if defined(SD_CUDA_VENDOR_HIP)
+                // Keep at most two H256 groups per wave before moving to the next block size.
+                if constexpr (Rotate && !RMSVec) {
+                    constexpr int groups_per_wave = 2;
+                    constexpr int capacity        = groups_per_wave * (medium_threads / logical_warp) * rotation_group;
+                    if (p.device.warp_size == logical_warp && threads == medium_threads && op.k > capacity)
+                        threads = large_threads;
+                }
+#endif
+            } else if (Situ ? op.k >= 8192 : (Gelu || (Swiglu && !Sigmoid)) && op.k >= 16384) {
+                threads = large_threads;
+            }
+            const int64_t padded = padded_rows(op.rows);
             auto data            = [](const ggml_tensor* t) { return t ? static_cast<const float*>(t->data) : nullptr; };
             quantize<Swiglu, false, Normalize, Scaled, warp, float, Sigmoid, RMS, Modulate, Situ, Gelu, RMSVec, Rotate><<<unsigned(op.rows), threads, size_t(op.k) * sizeof(float), stream>>>(
                 data(op.input) + op.gate_offset, output, reinterpret_cast<float*>(output + op.k * padded), op.k, op.rows, op.k,
@@ -317,7 +333,7 @@ namespace SD_CUDA_NAMESPACE {
             for (const auto* input : {op.input, op.up, op.modulation, op.weight, op.shift, op.indices})
                 alias |= overlaps(dst, input);
             auto* output         = static_cast<int8_t*>(alias ? ggml_backend_buffer_get_base(execution->workspace) : dst->data);
-            const int64_t padded = (op.rows + 3) / 4 * 4;
+            const int64_t padded = padded_rows(op.rows);
             if (padded > op.rows && cuda_memset_async(output + op.k * op.rows, 0, size_t(op.k) * (padded - op.rows), stream) != cuda_success)
                 return GGML_STATUS_FAILED;
             CUDAError error;

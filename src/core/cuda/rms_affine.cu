@@ -12,6 +12,18 @@
 
 namespace SD_CUDA_NAMESPACE {
     namespace sd_rms_affine {
+        constexpr int reduction_width  = 32;
+        constexpr int small_threads    = 256;
+        constexpr int wide_threads     = 1024;
+        constexpr int items_per_thread = 8;
+        constexpr int max_width        = wide_threads * items_per_thread;
+        static_assert(wide_threads <= reduction_width * reduction_width);
+        static_assert(wide_threads <= small_threads * items_per_thread);
+
+        static bool supported_width(int64_t width) {
+            return width >= reduction_width && width <= max_width;
+        }
+
         static bool disabled() {
             static const bool value = [] {
                 const char* fusion = std::getenv("GGML_CUDA_DISABLE_FUSION");
@@ -36,7 +48,7 @@ namespace SD_CUDA_NAMESPACE {
                 (!indexed && !sd_ggml_modulate_describe(modulate)) || modulate->src[0] != affine)
                 return 0;
             const auto* x = norm->src[0];
-            if (!f32(x) || !f32(norm) || !f32(affine) || x->ne[0] < 32 || x->ne[0] > 8192 ||
+            if (!f32(x) || !f32(norm) || !f32(affine) || !supported_width(x->ne[0]) ||
                 ggml_nrows(x) > INT_MAX || !ggml_are_same_shape(x, norm) || !ggml_are_same_shape(x, affine))
                 return 0;
             for (const auto* parameter : {affine->src[1], modulate->src[1], modulate->src[2]}) {
@@ -46,7 +58,7 @@ namespace SD_CUDA_NAMESPACE {
                     (!f32(parameter) || parameter->ne[0] != x->ne[0] || ggml_nelements(parameter) != x->ne[0]))
                     return 0;
             }
-            return affine->src[1] ? 3 : 0;
+            return affine->src[1] ? modulate_nodes : 0;
         }
 
         static int match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
@@ -64,11 +76,11 @@ namespace SD_CUDA_NAMESPACE {
             const auto* x        = norm->src[0];
             const auto* residual = add->src[0] == mul ? add->src[1] : add->src[0];
             return f32(x) && f32(affine->src[1]) && f32(mul->src[1]) && f32(residual) && f32(add) &&
-                           x->ne[0] >= 32 && x->ne[0] <= 8192 && ggml_nrows(x) <= INT_MAX &&
+                           supported_width(x->ne[0]) && ggml_nrows(x) <= INT_MAX &&
                            ggml_nelements(affine->src[1]) == x->ne[0] && ggml_nelements(mul->src[1]) == x->ne[0] &&
                            affine->src[1]->ne[0] == x->ne[0] && mul->src[1]->ne[0] == x->ne[0] &&
                            residual != mul && ggml_are_same_shape(residual, x) && ggml_are_same_shape(add, x)
-                       ? 4
+                       ? residual_nodes
                        : 0;
         }
 
@@ -98,8 +110,8 @@ namespace SD_CUDA_NAMESPACE {
         }
 
         static __device__ __forceinline__ float warp_sum(float value) {
-            for (int offset = 16; offset > 0; offset >>= 1)
-                value = __fadd_rn(value, cuda_shuffle_xor(value, offset, 32));
+            for (int offset = reduction_width / 2; offset > 0; offset >>= 1)
+                value = __fadd_rn(value, cuda_shuffle_xor(value, offset, reduction_width));
             return value;
         }
 
@@ -126,7 +138,7 @@ namespace SD_CUDA_NAMESPACE {
             op.gate   = nodes[2]->src[1];
             op.output = nodes[count - 1];
             std::memcpy(&op.eps, nodes[0]->op_params, sizeof(op.eps));
-            if (count == 3) {
+            if (count == modulate_nodes) {
                 op.kind    = Kind::Modulate;
                 op.shift   = op.output->src[2];
                 op.indices = op.output->src[3];
@@ -151,9 +163,9 @@ namespace SD_CUDA_NAMESPACE {
                     shift += offset;
                 }
             }
-            float values[Groups][8];
-            __shared__ float sums[32];
-            const int lane = col0 % 32;
+            float values[Groups][items_per_thread];
+            __shared__ float sums[wide_threads / reduction_width];
+            const int lane = col0 % reduction_width;
 #pragma unroll
             for (int group = 0; group < Groups; ++group) {
                 float sum = 0.f;
@@ -163,11 +175,11 @@ namespace SD_CUDA_NAMESPACE {
                 }
                 sum = warp_sum(sum);
                 if (lane == 0)
-                    sums[(col0 + group * Block) / 32] = sum;
+                    sums[(col0 + group * Block) / reduction_width] = sum;
             }
             // Groups preserve the native reduction tree when using fewer physical threads.
             __syncthreads();
-            const float sum   = warp_sum(lane < Block * Groups / 32 ? sums[lane] : 0.f);
+            const float sum   = warp_sum(lane < Block * Groups / reduction_width ? sums[lane] : 0.f);
             const float scale = rsqrtf(sum / width + eps);
 #pragma unroll
             for (int group = 0; group < Groups; ++group) {
@@ -182,8 +194,11 @@ namespace SD_CUDA_NAMESPACE {
                         value         = __fadd_rn(__fmul_rn(value, gate[col]), r);
                     }
 #if defined(SD_CUDA_VENDOR_HIP)
+                    // Keep the FP32 rounding before narrowing the residual to half.
+                    if constexpr (Op != Kind::Modulate && std::is_same_v<T, half>)
+                        asm("" : "+v"(value));
                     if constexpr (Op == Kind::Modulate && !std::is_same_v<T, float>)
-                        dst[wmma::panel(blockIdx.x, col, width) * 8 + col % 8] = T(value);
+                        dst[wmma::panel(blockIdx.x, col, width) * wmma::block_elements + col % wmma::block_elements] = T(value);
                     else
 #endif
                         dst[base + col] = T(value);
@@ -226,15 +241,16 @@ namespace SD_CUDA_NAMESPACE {
 
         template <typename T, Kind Op>
         static CUDAError launch(CUDAStream stream, const Operation& op, T* output) {
-            auto compute = kernel<256, 1, Op, T>;
-            int threads  = 256;
-            if (op.input->ne[0] >= 1024) {
+            auto compute = kernel<small_threads, 1, Op, T>;
+            int threads  = small_threads;
+            if (op.input->ne[0] >= wide_threads) {
                 if constexpr (Op == Kind::Modulate) {
-                    compute = kernel<512, 2, Op, T>;
-                    threads = 512;
+                    constexpr int groups = 2;
+                    compute              = kernel<wide_threads / groups, groups, Op, T>;
+                    threads              = wide_threads / groups;
                 } else {
-                    compute = kernel<1024, 1, Op, T>;
-                    threads = 1024;
+                    compute = kernel<wide_threads, 1, Op, T>;
+                    threads = wide_threads;
                 }
             }
             compute<<<unsigned(ggml_nrows(op.input)), threads, 0, stream>>>(
@@ -280,7 +296,7 @@ namespace SD_CUDA_NAMESPACE {
     }
 
     ggml_status rms_modulate_pack(CUDAStream stream, ggml_tensor* const* nodes, void* output, bool fp16) {
-        const auto op    = sd_rms_affine::describe(nodes, 3);
+        const auto op    = sd_rms_affine::describe(nodes, sd_rms_affine::modulate_nodes);
         const auto error = fp16 ? sd_rms_affine::launch<half, sd_rms_affine::Kind::Modulate>(stream, op, static_cast<half*>(output))
                                 : sd_rms_affine::launch<CUDABFloat16, sd_rms_affine::Kind::Modulate>(stream, op, static_cast<CUDABFloat16*>(output));
         return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
@@ -291,13 +307,22 @@ namespace SD_CUDA_NAMESPACE {
         return sd_rms_affine::match(nullptr, graph, first, nullptr);
     }
 
-    ggml_status rms_affine_pack(CUDAStream stream, ggml_tensor* const* nodes, void* output) {
-        const auto op    = sd_rms_affine::describe(nodes, 4);
-        auto* dst        = static_cast<CUDABFloat16*>(output);
+    template <typename T>
+    static ggml_status pack_residual(CUDAStream stream, const sd_rms_affine::Operation& op, T* dst) {
         const auto error = op.kind == sd_rms_affine::Kind::SelfResidual
-                               ? sd_rms_affine::launch<CUDABFloat16, sd_rms_affine::Kind::SelfResidual>(stream, op, dst)
-                               : sd_rms_affine::launch<CUDABFloat16, sd_rms_affine::Kind::Residual>(stream, op, dst);
+                               ? sd_rms_affine::launch<T, sd_rms_affine::Kind::SelfResidual>(stream, op, dst)
+                               : sd_rms_affine::launch<T, sd_rms_affine::Kind::Residual>(stream, op, dst);
         return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
+
+    ggml_status rms_affine_pack(CUDAStream stream, ggml_tensor* const* nodes, void* output, ggml_type type) {
+        const auto op = sd_rms_affine::describe(nodes, sd_rms_affine::residual_nodes);
+#if defined(SD_CUDA_VENDOR_HIP)
+        if (type == GGML_TYPE_F16)
+            return pack_residual(stream, op, static_cast<half*>(output));
+#endif
+        GGML_ASSERT(type == GGML_TYPE_BF16);
+        return pack_residual(stream, op, static_cast<CUDABFloat16*>(output));
     }
 
     void register_rms_affine(ggml_backend_dev_t device) {

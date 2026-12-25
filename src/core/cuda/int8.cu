@@ -634,7 +634,7 @@ namespace SD_CUDA_NAMESPACE {
         }
         static bool convrot_supports(ggml_backend_dev_t device, const ggml_tensor* node, void*) {
             int group;
-            if (!sd_ggml_convrot_describe(node, &group) || (group != 1 && group != 64 && group != 256) || !aligned(node) || !aligned(node->src[0]))
+            if (!sd_ggml_convrot_describe(node, &group) || (group != 1 && group != 64 && group != sd_convrot::rotation_group) || !aligned(node) || !aligned(node->src[0]))
                 return false;
             const int64_t k = node->ne[0], rows = ggml_nrows(node->src[0]);
             return k <= INT_MAX && rows <= INT_MAX && (group == 1 || rows <= INT_MAX / (k / group)) && cuda_device_info(device).device >= 0;
@@ -754,8 +754,8 @@ namespace SD_CUDA_NAMESPACE {
             if (first + 2 < ggml_graph_n_nodes(g)) {
                 const auto* quant = ggml_graph_node(g, first + 2);
                 int group;
-                if (quant->src[0] == next && sd_ggml_convrot_describe(quant, &group) && group == 256 && convrot_supports(device, quant, nullptr) &&
-                    size_t(next->ne[0]) * sizeof(float) + 128 <= cuda_device_info(device).shared_memory) {
+                if (quant->src[0] == next && sd_ggml_convrot_describe(quant, &group) && group == sd_convrot::rotation_group && convrot_supports(device, quant, nullptr) &&
+                    size_t(next->ne[0]) * sizeof(float) + sd_convrot::reduction_bytes <= cuda_device_info(device).shared_memory) {
 #ifdef SD_CUDA_I8_CUTLASS
                     if (!next->data && !next->buffer && !next->view_src && cutlass_compatible(op, next)) {
                         size_t workspace          = 0;
@@ -832,7 +832,7 @@ namespace SD_CUDA_NAMESPACE {
             p->k        = mat ? op.k() : dst->ne[0];
             p->n        = mat ? nodes[0]->ne[0] : 0;
             p->rows     = mat ? ggml_nrows(nodes[0]) : ggml_nrows(dst->src[0]);
-            p->padded   = (p->rows + 3) / 4 * 4;
+            p->padded   = sd_convrot::padded_rows(p->rows);
             p->group    = mat ? op.group_size : 0;
             p->situ     = (p->kind == GATED || p->kind == SWIGLU_QUANTIZE) && ggml_get_glu_op(nodes[1]) == GGML_GLU_OP_SITU;
             if (!mat)
@@ -863,7 +863,7 @@ namespace SD_CUDA_NAMESPACE {
                 const bool intermediate = !p->gemm || p->kind == SWIGLU_QUANTIZE || (p->kind == GATED && !p->fused_activation);
                 p->accum                = reserve(total, intermediate ? size_t(p->fused_activation ? p->n / 2 : p->n) * p->padded * sizeof(float) : 0);
             }
-            const bool large_rotation = (!mat || (op.input->type == GGML_TYPE_F32 && op.group_size == 256)) && size_t(p->k) * sizeof(float) + 128 > p->device.shared_memory;
+            const bool large_rotation = (!mat || (op.input->type == GGML_TYPE_F32 && op.group_size == sd_convrot::rotation_group)) && size_t(p->k) * sizeof(float) + sd_convrot::reduction_bytes > p->device.shared_memory;
             p->partial                = reserve(total, p->group == 64 ? size_t(p->rows) * (p->k / 64) * sizeof(float) : large_rotation ? size_t(p->rows) * (p->k / 256) * sizeof(float)
                                                                                                                                        : 0);
             // Custom/concat outputs and packed GLU cannot reuse their input storage.
@@ -1002,7 +1002,7 @@ namespace SD_CUDA_NAMESPACE {
                 return GGML_STATUS_FAILED;
             auto* output         = alias ? reinterpret_cast<float*>(scratch + p.output) : static_cast<float*>(dst->data);
             const auto* input    = static_cast<const int8_t*>(gate.input->data);
-            const int64_t padded = (ggml_nrows(dst) + 3) / 4 * 4;
+            const int64_t padded = sd_convrot::padded_rows(ggml_nrows(dst));
             const auto* scales   = gate.packed ? reinterpret_cast<const float*>(input + gate.weight->ne[0] * padded) : static_cast<const float*>(gate.input_scale->data);
             auto status          = sd_cuda_i8_gemm_execute_split(p.gemm, input, static_cast<const int8_t*>(gate.weight->data), static_cast<const int8_t*>(up.weight->data),
                                                                  scales, static_cast<const float*>(gate.weight_scale->data), static_cast<const float*>(up.weight_scale->data),
@@ -1012,7 +1012,8 @@ namespace SD_CUDA_NAMESPACE {
             return GGML_STATUS_SUCCESS;
         }
 #endif
-        static CUDAError convrot_launch(const Plan& p, CUDAStream stream, const float* src, int8_t* dst, float* scales, float* partial) {
+        static CUDAError convrot_launch(const Plan& p, CUDAStream stream, const ggml_tensor* input, int8_t* dst, float* scales, float* partial) {
+            const auto* src = static_cast<const float*>(input->data);
             if (p.padded > p.rows) {
                 auto error = cuda_memset_async(dst + p.k * p.rows, 0, size_t(p.k) * (p.padded - p.rows), stream);
                 if (error != cuda_success)
@@ -1030,7 +1031,7 @@ namespace SD_CUDA_NAMESPACE {
                 convrot_h64<true><<<unsigned(p.rows * groups), 16, 0, stream>>>(src, dst, partial, scales, p.k);
                 return cuda_last_error();
             }
-            if (shared + 128 <= p.device.shared_memory) {
+            if (shared + sd_convrot::reduction_bytes <= p.device.shared_memory) {
                 static std::mutex mutex;
                 static std::unordered_map<int, bool> configured;
                 {
@@ -1044,6 +1045,16 @@ namespace SD_CUDA_NAMESPACE {
                 }
                 int threads = p.k <= 1024 ? 128 : p.k <= 8192 ? 256
                                                               : 1024;
+#if defined(SD_CUDA_VENDOR_HIP)
+                // Keep the fused SwiGLU epilogue's butterfly order when WMMA
+                // materializes the activation but skips its packed projection.
+                if (input->op == GGML_OP_GLU && ggml_get_glu_op(input) == GGML_GLU_OP_SWIGLU && !input->src[1] && !input->src[0]->data &&
+                    ggml_ext_op_get(input->src[0]) == sd_ggml_i8_op()) {
+                    sd_convrot::quantize<false, false, false, false, true><<<unsigned(p.rows), threads, shared, stream>>>(
+                        src, dst, scales, p.k, p.rows, p.k, nullptr, p.k, p.k);
+                    return cuda_last_error();
+                }
+#endif
                 quantize_convrot<<<unsigned(p.rows), threads, shared, stream>>>(src, dst, scales, p.k, p.rows, p.k);
             } else {
                 const int64_t groups = p.k / 256, total_groups = p.rows * groups;
@@ -1138,7 +1149,7 @@ namespace SD_CUDA_NAMESPACE {
             if (!mat) {
                 auto* quant  = static_cast<int8_t*>(output);
                 auto* scales = reinterpret_cast<float*>(quant + p.k * p.padded);
-                error        = convrot_launch(p, stream, static_cast<const float*>(dst->src[0]->data), quant, scales, reinterpret_cast<float*>(scratch_at(p.partial)));
+                error        = convrot_launch(p, stream, dst->src[0], quant, scales, reinterpret_cast<float*>(scratch_at(p.partial)));
             } else {
                 auto* quant = reinterpret_cast<int8_t*>(scratch_at(p.quant));
                 const float* scales;
@@ -1146,7 +1157,7 @@ namespace SD_CUDA_NAMESPACE {
                     auto* temporary_scales = reinterpret_cast<float*>(scratch_at(p.scales));
                     scales                 = temporary_scales;
                     if (op.group_size)
-                        error = convrot_launch(p, stream, static_cast<const float*>(op.input->data), quant, temporary_scales, reinterpret_cast<float*>(scratch_at(p.partial)));
+                        error = convrot_launch(p, stream, op.input, quant, temporary_scales, reinterpret_cast<float*>(scratch_at(p.partial)));
                     else {
                         if (p.padded > p.rows)
                             error = cuda_memset_async(quant + p.k * p.rows, 0, size_t(p.k) * (p.padded - p.rows), stream);
@@ -1320,9 +1331,9 @@ namespace SD_CUDA_NAMESPACE {
             int group;
             if (!blas_supported(device, cuda_device_info(device), nodes[2]->ne[0]) ||
                 !split_describe(device, nodes, gate, up) || !gate.packed ||
-                nodes[3]->src[0] != nodes[2] || !sd_ggml_convrot_describe(nodes[3], &group) || group != 256 ||
+                nodes[3]->src[0] != nodes[2] || !sd_ggml_convrot_describe(nodes[3], &group) || group != sd_convrot::rotation_group ||
                 !convrot_supports(device, nodes[3], nullptr) ||
-                size_t(nodes[2]->ne[0]) * sizeof(float) + 128 <= cuda_device_info(device).shared_memory)
+                size_t(nodes[2]->ne[0]) * sizeof(float) + sd_convrot::reduction_bytes <= cuda_device_info(device).shared_memory)
                 return 0;
             return 4;
         }
@@ -1334,7 +1345,7 @@ namespace SD_CUDA_NAMESPACE {
             auto* p         = new SplitConvrotPlan{};
             *state          = p;
             p->rows         = ggml_nrows(nodes[2]);
-            p->padded       = (p->rows + 3) / 4 * 4;
+            p->padded       = sd_convrot::padded_rows(p->rows);
             p->n            = nodes[2]->ne[0];
             p->k            = op.weight->ne[0];
             size_t total    = 2 * size_t(p->n) * p->padded * sizeof(int32_t);
