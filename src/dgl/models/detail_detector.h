@@ -1,6 +1,7 @@
 #ifndef __SD_DGL_MODELS_DETAIL_DETECTOR_H__
 #define __SD_DGL_MODELS_DETAIL_DETECTOR_H__
 
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -10,6 +11,8 @@
 #include "dgl/models/model_base.h"
 #include "stable-diffusion.h"
 
+struct GGMLRunner;
+struct RetinaFaceRunner;
 struct YOLOv8Runner;
 
 namespace sd::dgl::models {
@@ -21,6 +24,12 @@ namespace sd::dgl::models {
         float y2         = 0.f;
         float confidence = 0.f;
         int class_id     = 0;
+    };
+
+    struct FaceDetection {
+        DetailDetection box;
+        // x and y of the left eye, right eye, nose and both mouth corners, as seen in the image.
+        std::array<float, 10> landmarks{};
     };
 
     struct DetectionOptions {
@@ -40,6 +49,7 @@ namespace sd::dgl::models {
     struct DetailDetector final : public Model {
         SDBackendManager backend_manager;
         std::shared_ptr<YOLOv8Runner> detector;
+        std::shared_ptr<RetinaFaceRunner> face_detector;
         std::vector<std::string> class_names;
 
         DetailDetector(std::shared_ptr<ModelManager> manager, std::shared_ptr<SDBackendPool> backends);
@@ -48,8 +58,11 @@ namespace sd::dgl::models {
         bool init(DetailDetectorParams params);
         std::vector<DetailDetection> predict(sd::Image image,
                                              const DetectionOptions& params);
+        // Requires RetinaFace weights; YOLOv8 has no landmarks.
+        std::vector<FaceDetection> predict_faces(sd::Image image, const DetectionOptions& params);
 
     private:
+        GGMLRunner* runner() const;
         DetailDetectorParams params_;
         bool build(ModelLoader loader);
         bool build_variant(const Model& base, ModelLoader loader) override;

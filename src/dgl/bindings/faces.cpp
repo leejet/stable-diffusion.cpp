@@ -1,0 +1,100 @@
+#include "dgl/bindings/faces.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "dgl/bindings/conversion.h"
+#include "dgl/models/detail_detector.h"
+#include "dgl/ops/detailer.h"
+#include "dgl/ops/face.h"
+
+namespace sd::dgl {
+    // Copies a small tensor supplied by a script after checking type, shape and values.
+    static std::vector<float> read_floats(const Value& value, const std::vector<int64_t>& shape, const char* name) {
+        const auto& tensor = *value.as<sd_tensor_t>();
+        if (tensor.type != SD_TENSOR_F32 || tensor.shape() != shape)
+            throw std::runtime_error(std::string(name) + " has an unexpected type or shape");
+        const auto* data = static_cast<const float*>(tensor.data());
+        std::vector<float> result(data, data + tensor.as<float>().numel());
+        if (!std::all_of(result.begin(), result.end(), [](float item) { return std::isfinite(item); }))
+            throw std::runtime_error(std::string(name) + " must be finite");
+        return result;
+    }
+
+    static sd::Image color_image(const Value& value) {
+        const auto image = image_view(value);
+        if (image.channel < 3)
+            throw std::runtime_error("faces require an RGB or RGBA image");
+        return image;
+    }
+
+    // Tensor shapes list the innermost axis first: {3, 2} is a 2x3 matrix.
+    static sd::AffineMatrix read_matrix(const Value& value) {
+        const auto values = read_floats(value, {3, 2}, "matrix");
+        sd::AffineMatrix matrix;
+        std::copy(values.begin(), values.end(), matrix.begin());
+        return matrix;
+    }
+
+    Value detect_faces(Values& args, RunState&) {
+        const auto image = color_image(args.at("image"));
+        models::DetectionOptions options;
+        options.input_size     = int(get_int(args, "input_size"));
+        options.confidence     = float(get_number(args, "confidence"));
+        options.nms_threshold  = float(get_number(args, "nms"));
+        options.max_detections = int(get_int(args, "max_faces"));
+        const auto faces       = object<models::DetailDetector>(args, "detector")->predict_faces(image, options);
+
+        // Reuse the ordering of detections::filter for the selection.
+        std::vector<models::DetailDetection> boxes;
+        for (const auto& face : faces)
+            boxes.push_back(face.box);
+        ops::DetectionFilter filter;
+        const auto select = get_string(args, "select");
+        if (select == "center")
+            filter.sort_by = ops::DetectionSort::CenterToEdge;
+        else if (select == "largest")
+            filter.sort_by = ops::DetectionSort::Area;
+        auto indices = ops::filter_detection_indices(boxes, int(image.width), int(image.height), filter);
+        if (select != "all" && indices.size() > 1)
+            indices.resize(1);
+
+        std::vector<Value> result;
+        for (const auto index : indices) {
+            const auto& face = faces[size_t(index)];
+            const std::array<float, 4> box{face.box.x1, face.box.y1, face.box.x2, face.box.y2};
+            result.push_back(Value::dict({
+                {"box", Value::object(make_tensor(SD_TENSOR_F32, std::vector<int64_t>{4}, box.data(), sizeof(box)))},
+                {"landmarks", Value::object(make_tensor(SD_TENSOR_F32, std::vector<int64_t>{2, 5}, face.landmarks.data(), sizeof(face.landmarks)))},
+                {"score", Value::literal(double(face.box.confidence))},
+            }));
+        }
+        return Value::list(std::move(result), Kind::Dict);
+    }
+
+    Value align_face(Values& args, RunState&) {
+        const auto image     = color_image(args.at("image"));
+        const auto landmarks = read_floats(args.at("landmarks"), {2, 5}, "landmarks");
+        const int size       = int(get_int(args, "size"));
+        std::array<float, 10> points;
+        std::copy(landmarks.begin(), landmarks.end(), points.begin());
+        const auto matrix = ops::face_alignment(points, size);
+        std::array<float, 6> values;
+        std::copy(matrix.begin(), matrix.end(), values.begin());
+        // Use the stored precision for sampling so that paste applies the exact inverse.
+        const sd::AffineMatrix stored{values[0], values[1], values[2], values[3], values[4], values[5]};
+        return Value::dict({
+            {"image", Value::object(ops::align_face(image, stored, size))},
+            {"matrix", Value::object(make_tensor(SD_TENSOR_F32, std::vector<int64_t>{3, 2}, values.data(), sizeof(values)))},
+        });
+    }
+
+    Value paste_face(Values& args, RunState&) {
+        return Value::object(ops::paste_face(color_image(args.at("image")), color_image(args.at("face")), read_matrix(args.at("matrix")),
+                                             float(get_number(args, "opacity")), float(get_number(args, "feather"))));
+    }
+}

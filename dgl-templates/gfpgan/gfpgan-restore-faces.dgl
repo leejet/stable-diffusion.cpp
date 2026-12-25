@@ -1,0 +1,35 @@
+# version: 0.0.0
+# docs/models/gfpgan.md — Restore the faces of an existing image
+
+var {
+    # @input {"type":"text","label":"GFPGAN weights"}
+    restorer_path = "models/upscale_models/GFPGANv1.4.pth"
+    # @input {"type":"text","label":"Face detector"}
+    detector_path = "models/detectors/detection_Resnet50_Final.pth"
+
+    # @input {"type":"image","label":"Input image"}
+    input_path = "input/input.png"
+    # @output {"label":"Output image","compare":"input_path"}
+    output_path = "output/gfpgan-restore-faces_%05d.png"
+
+    # @input {"type":"select","label":"Faces","options":["all","center","largest"]}
+    select = "all"
+    # @input {"type":"number","label":"Opacity"}
+    opacity = 0.8
+}
+
+fn restore_face(canvas, face, image, restorer, opacity) {
+    aligned = faces::align(image, face.landmarks)
+    restored = upscale(restorer, aligned.image)
+    return faces::paste(canvas, restored, aligned.matrix, opacity = opacity)
+}
+
+fn main() {
+    detector = load_detector(detector_path)
+    restorer = load_upscaler(restorer_path)
+    image = image::load(input_path)
+    faces = faces::detect(detector, image, select = select)
+    output = fold(faces, image, process = restore_face, image = image, restorer = restorer, opacity = opacity)
+    saved_path = image::save(output_path, output)
+    return {output_path = saved_path}
+}
