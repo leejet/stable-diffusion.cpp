@@ -1690,7 +1690,7 @@ Output format behavior:
 - `output_format` defaults to the first available video format
 - `webp` means animated WebP
 - `avi` means MJPG AVI
-- `webm` uses built-in WebM support when available and otherwise requires FFmpeg
+- `webm` uses built-in silent VP8 WebM when available; WebM with audio requires FFmpeg (VP9/Opus) and fails with an actionable error when FFmpeg is unavailable
 - `mp4` uses FFmpeg and returns fragmented H.264/AAC MP4
 
 ### Result Payload

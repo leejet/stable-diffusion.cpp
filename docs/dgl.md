@@ -1386,8 +1386,11 @@ AVI defaults to MJPEG with `codec="auto"`. Set `codec="rgb"` for
 uncompressed RGB. Quality ranges from 1 to 100. AVI output supports odd
 dimensions and has a 4 GiB limit. For AVI, `audio_format` selects float32
 or PCM16. The built-in WebM encoder writes silent independent VP8 frames.
-WebM with audio uses FFmpeg and Opus. Select `codec="vp9"` to use the FFmpeg
-encoder for silent WebM as well.
+WebM with audio uses FFmpeg and Opus. Without FFmpeg, saving WebM with audio
+fails and writes no file; save as `.avi` instead. With FFmpeg but without its
+`libvpx-vp9`/`libopus` encoders, saving WebM with audio also fails; `.mp4`
+(when FFmpeg provides `libx264`) or `.avi` work instead. Select
+`codec="vp9"` to use the FFmpeg encoder for silent WebM as well.
 The FFmpeg MP4 encoder uses H.264/AAC and pads odd dimensions to even values.
 Animated WebP uses the built-in WebP encoder and supports video only.
 Frame boundaries are rounded to the nearest millisecond. Encoding fails if

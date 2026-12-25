@@ -51,9 +51,10 @@ namespace sd::dgl::ops {
         if (format == "webm" && !options.vp9) {
             try {
                 return encode_webm(frames, options);
-            } catch (const UnsupportedMedia&) {
+            } catch (const UnsupportedMedia& error) {
                 if (!ffmpeg_available(true))
-                    throw;
+                    throw UnsupportedMedia(std::string(error.what()) +
+                                           "; install FFmpeg with libvpx-vp9 and libopus on PATH or set SD_FFMPEG_PATH, or save as .avi");
                 return encode_video_with_ffmpeg(frames, options, format);
             }
         }
