@@ -62,6 +62,7 @@ variant; a VAE or TAE selection must match that model.
 - [Iris-3B](iris.md)
 - [Krea2](krea2.md)
 - [Lens](lens.md)
+- [LiliPixel V1](lilipixel.md)
 - [LLaDA-Image](llada_image.md)
 - [LongCat Image](longcat_image.md)
 - [Mage-Flow](mage_flow.md)

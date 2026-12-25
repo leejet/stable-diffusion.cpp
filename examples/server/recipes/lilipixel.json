@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "id": "lilipixel",
+  "name": "LiliPixel V1",
+  "size_multiple": 1,
+  "description": "Pixel-space sprite and scene model: 16/32/64 RGBA output denoised directly in pixel space, no VAE required.",
+  "model_url": "https://huggingface.co/Pinkstack/LiliPixel-V1-190M",
+  "slots": [
+    {
+      "id": "diffusion_model",
+      "required": true,
+      "label": "diffusion_pytorch_model.safetensors"
+    },
+    {
+      "id": "llm",
+      "required": true,
+      "label": "voyage-4-nano"
+    },
+    {
+      "id": "tokenizer",
+      "required": true,
+      "label": "voyage-4-nano tokenizer.json"
+    }
+  ],
+  "defaults": {
+    "cfg_scale": 3,
+    "steps": 30,
+    "width": 32,
+    "height": 32,
+    "sampling_method": "euler"
+  },
+  "disabled_features": [
+    "img2img",
+    "init_image",
+    "mask_image",
+    "preview",
+    "vae_tiling",
+    "cache",
+    "cache_dit"
+  ]
+}

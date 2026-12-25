@@ -1,0 +1,57 @@
+# version: 0.0.0
+# docs/models/lilipixel.md -- Text to image
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/lilipixel/LiliPixel-V1-190M/transformer/diffusion_pytorch_model.safetensors"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/lilipixel/voyage-4-nano/model.safetensors"
+    # @input {"type":"file","label":"Tokenizer","category":"tokenizers"}
+    tokenizer_path = "models/lilipixel/voyage-4-nano/tokenizer.json"
+
+    # @output {"label":"Output image"}
+    output_path = "output/lilipixel-txt2img_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    # Sprites (16/32) look best with ", transparent background" appended.
+    prompt = "a lovely cat, transparent background"
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 96
+    # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
+    rng_type = "cpu"
+    # @input {"type":"select","label":"Canvas","options":[16,32,64]}
+    width = 32
+    height = 32
+
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 30
+    # @input {"type":"number","label":"CFG scale"}
+    cfg_scale = 3.0
+}
+
+fn main() {
+    model = load_dit(model_path, family = "lilipixel")
+    text = load_text_encoder(text_path, family = "lilipixel", tokenizer = tokenizer_path)
+    # LiliPixel denoises RGBA pixels in [-1, 1] directly; there is no VAE.
+    base = tensor::zeros([width, height, 4, 1])
+
+    positive = encode_prompt(text, prompt, width = width, height = height)
+    # The unconditional CFG branch swaps in the model's learned null caption
+    # when the text mask is all zero, so a zeroed vector is the whole
+    # negative condition; --negative-prompt has no effect on this model.
+    negative = zero_out(positive, fields = ["vector"])
+    pos = predictor(model, positive)
+    neg = predictor(model, negative)
+    guided = cfg(pos, neg, scale = cfg_scale)
+    # The model's exact uniform 1 -> 0 sigma ladder comes from its flow
+    # denoiser; Euler steps follow the reference rectified-flow update.
+    sigmas = make_sigmas(guided, latent = base, steps = steps, scheduler = "discrete")
+    rng = make_rng(rng_type, seed = seed)
+    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = guided, method = "euler", rng = rng)
+    pixels = tensor::clamp(tensor::affine(latent, scale = 0.5, offset = 0.5), 0, 1)
+    image = image::to_u8(pixels)
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}
