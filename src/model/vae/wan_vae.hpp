@@ -1353,8 +1353,9 @@ namespace WAN {
             return vae_output;
         }
 
-        std::pair<sd::Tensor<float>, sd::Tensor<float>> get_latents_mean_std(const sd::Tensor<float>& latents) {
-            int channel_dim = latents.dim() == 5 ? 3 : 2;
+        static std::pair<sd::Tensor<float>, sd::Tensor<float>> get_latents_mean_std(const sd::Tensor<float>& latents,
+                                                                                    SDVersion version,
+                                                                                    int channel_dim) {
             std::vector<int64_t> stats_shape(static_cast<size_t>(latents.dim()), 1);
             if (latents.shape()[channel_dim] == 16) {  // Wan2.1 VAE
                 stats_shape[static_cast<size_t>(channel_dim)] = 16;
@@ -1417,7 +1418,7 @@ namespace WAN {
             if (version == VERSION_MING_IMAGE) {
                 return latents / 8.0064f;
             }
-            auto [mean_tensor, std_tensor] = get_latents_mean_std(latents);
+            auto [mean_tensor, std_tensor] = get_latents_mean_std(latents, version, latents.dim() == 5 ? 3 : 2);
             return (latents * std_tensor) / scale_factor + mean_tensor;
         }
 
@@ -1425,7 +1426,7 @@ namespace WAN {
             if (version == VERSION_MING_IMAGE) {
                 return latents * 8.0064f;
             }
-            auto [mean_tensor, std_tensor] = get_latents_mean_std(latents);
+            auto [mean_tensor, std_tensor] = get_latents_mean_std(latents, version, latents.dim() == 5 ? 3 : 2);
             return ((latents - mean_tensor) * scale_factor) / std_tensor;
         }
 
