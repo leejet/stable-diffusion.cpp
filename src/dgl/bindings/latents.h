@@ -11,6 +11,7 @@ namespace sd::dgl {
     Value encode_ip_adapter(Values& args, RunState&);
     Value upscale_latent(Values& args, RunState&);
     Value audio_vae_encode(Values& args, RunState&);
+    Value audio_vae_prefetch(Values& args, RunState&);
     Value audio_vae_decode(Values& args, RunState&);
     Value execute_audio_latent_shape(Values& args, RunState&);
     Value execute_ltx_video_positions(Values& args, RunState&);

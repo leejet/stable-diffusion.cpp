@@ -87,6 +87,14 @@ namespace sd::dgl {
         return tensor_value(std::move(result));
     }
 
+    Value audio_vae_prefetch(Values& args, RunState&) {
+        auto& engine = *object<AudioVAE>(args, "vae");
+        Model::ExecutionScope scope(engine);
+        scope.require_ready();
+        const bool started = engine.prefetch_ltx_audio_latent(float_tensor(args, "latent"));
+        return Value::literal(started);
+    }
+
     Value audio_vae_decode(Values& args, RunState&) {
         auto& engine = *object<AudioVAE>(args, "vae");
         Model::ExecutionScope scope(engine);

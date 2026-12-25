@@ -2,6 +2,8 @@
 #define __SD_MODEL_VAE_MINIMAX_H3_AUDIO_VAE_HPP__
 
 #include <array>
+#include <cstdlib>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -430,6 +432,8 @@ namespace MiniMaxH3 {
     struct AudioVAERunner : public ::AudioVAERunner {
         AudioVAE model;
         std::string weight_prefix;
+        ggml_backend_t async_backend_ = nullptr;
+        ggml_gallocr_t async_allocr_  = nullptr;
 
         AudioVAERunner(ggml_backend_t backend,
                        const String2TensorStorage& tensor_storage_map,
@@ -438,6 +442,17 @@ namespace MiniMaxH3 {
             : ::AudioVAERunner(backend, weight_manager),
               weight_prefix(prefix) {
             model.init(params_ctx, tensor_storage_map, prefix);
+        }
+
+        ~AudioVAERunner() override {
+            if (async_allocr_ != nullptr) {
+                ggml_gallocr_free(async_allocr_);
+                async_allocr_ = nullptr;
+            }
+            if (async_backend_ != nullptr) {
+                ggml_backend_free(async_backend_);
+                async_backend_ = nullptr;
+            }
         }
 
         void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) override {
@@ -480,6 +495,123 @@ namespace MiniMaxH3 {
                 return graph;
             };
             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), 4);
+        }
+
+        bool start_async_decode(int n_threads,
+                                const sd::Tensor<float>& latent_tensor,
+                                std::future<sd::Tensor<float>>& out_future) override {
+            SD_UNUSED(n_threads);
+            const char* env_p = std::getenv("SD_PARALLEL_AUDIO");
+            if (env_p && env_p[0] == '0') {
+                return false;
+            }
+            if (runtime_backend == nullptr || !sd_backend_is(runtime_backend, "CUDA") || latent_tensor.empty()) {
+                return false;
+            }
+            std::map<std::string, ggml_tensor*> pmap;
+            get_param_tensors(pmap);
+            if (pmap.empty()) {
+                return false;
+            }
+            for (const auto& kv : pmap) {
+                ggml_tensor* t = kv.second;
+                if (t == nullptr || t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer)) {
+                    return false;
+                }
+            }
+            if (async_backend_ == nullptr) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(runtime_backend);
+                if (dev == nullptr) {
+                    return false;
+                }
+                async_backend_ = ggml_backend_dev_init(dev, nullptr);
+                if (async_backend_ == nullptr) {
+                    return false;
+                }
+                async_allocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(async_backend_));
+                if (async_allocr_ == nullptr) {
+                    ggml_backend_free(async_backend_);
+                    async_backend_ = nullptr;
+                    return false;
+                }
+            }
+
+            constexpr size_t kGraphNodes = 655360;
+            const size_t ctx_mem         = ggml_tensor_overhead() * 131072 + ggml_graph_overhead_custom(kGraphNodes, false);
+            auto ctx_buf                 = std::make_shared<std::vector<uint8_t>>(ctx_mem);
+            ggml_init_params init_p{ctx_mem, ctx_buf->data(), true};
+            ggml_context* ctx = ggml_init(init_p);
+            if (ctx == nullptr) {
+                return false;
+            }
+
+            ggml_tensor* one_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            ggml_set_name(one_t, "ggml_runner_build_in_tensor:one");
+            ggml_set_input(one_t);
+
+            ggml_tensor* zero_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            ggml_set_name(zero_t, "ggml_runner_build_in_tensor:zero_int");
+            ggml_set_input(zero_t);
+
+            ggml_tensor* latent = sd::make_ggml_tensor(ctx, latent_tensor, false);
+            ggml_set_input(latent);
+
+            ggml_cgraph* graph = ggml_new_graph_custom(ctx, kGraphNodes, false);
+            GGMLRunnerContext rctx;
+            rctx.ggml_ctx     = ctx;
+            rctx.graph        = graph;
+            rctx.backend      = async_backend_;
+            rctx.attn_type    = attn_type;
+            rctx.conv_scale   = conv_scale;
+            rctx.linear_scale = linear_scale;
+            rctx.attn_scale   = attn_scale;
+            std::vector<std::pair<ggml_tensor*, const void*>> extra_inputs;
+            rctx.set_backend_tensor_data = [&](ggml_tensor* t, const void* d) {
+                ggml_set_input(t);
+                extra_inputs.emplace_back(t, d);
+            };
+
+            ggml_tensor* waveform = model.decode(&rctx, latent);
+            if (waveform == nullptr) {
+                ggml_free(ctx);
+                return false;
+            }
+            ggml_set_output(waveform);
+            ggml_build_forward_expand(graph, waveform);
+            ggml_build_forward_expand(graph, one_t);
+            ggml_build_forward_expand(graph, zero_t);
+
+            if (!ggml_gallocr_alloc_graph(async_allocr_, graph)) {
+                ggml_free(ctx);
+                return false;
+            }
+
+            static const float kOne   = 1.0f;
+            static const int32_t kZer = 0;
+            ggml_backend_tensor_set(one_t, &kOne, 0, sizeof(float));
+            ggml_backend_tensor_set(zero_t, &kZer, 0, sizeof(int32_t));
+            ggml_backend_tensor_set(latent, latent_tensor.data(), 0, ggml_nbytes(latent));
+            for (const auto& kv : extra_inputs) {
+                if (kv.first && kv.second && kv.first->buffer) {
+                    ggml_backend_tensor_set(kv.first, kv.second, 0, ggml_nbytes(kv.first));
+                }
+            }
+
+            ggml_backend_t backend = async_backend_;
+            out_future             = std::async(std::launch::async, [backend, ctx, ctx_buf, graph, waveform]() -> sd::Tensor<float> {
+                sd::Tensor<float> out;
+                try {
+                    const ggml_status st = ggml_backend_graph_compute(backend, graph);
+                    if (st == GGML_STATUS_SUCCESS) {
+                        out = restore_trailing_singleton_dims(sd::make_sd_tensor_from_ggml<float>(waveform), 4);
+                    }
+                } catch (...) {
+                    out = {};
+                }
+                ggml_free(ctx);
+                return out;
+            });
+            return true;
         }
     };
 
