@@ -12,6 +12,7 @@
 #include "dgl/run_events.h"
 #include "model/vae/auto_encoder_kl.hpp"
 #include "model/vae/ltx_vae.hpp"
+#include "model/vae/turbo_vaed.hpp"
 #include "model/vae/vae.hpp"
 #include "model_definition.h"
 
@@ -128,9 +129,10 @@ namespace sd::dgl::models {
     void VAE::validate_vae_latent(const Tensor<float>& latent) const {
         const auto* kl      = dynamic_cast<const AutoEncoderKL*>(first_stage_model.get());
         const auto* ltx     = dynamic_cast<const LTXVideoVAE*>(first_stage_model.get());
+        const auto* turbo   = dynamic_cast<const TURBOVAED::TurboVAEDRunner*>(first_stage_model.get());
         const auto rank     = latent.dim();
         const auto channels = kl ? kl->ae.get_latent_channels() : get_latent_channel();
-        if ((rank != 4 && rank != 5) || (kl && rank != 4) || (ltx && rank != 5) ||
+        if ((rank != 4 && rank != 5) || (kl && rank != 4) || ((ltx || turbo) && rank != 5) ||
             latent.shape()[rank == 5 ? 3 : 2] != channels ||
             (rank == 5 && latent.shape().back() != 1)) {
             throw std::runtime_error("latent shape does not match the VAE");
@@ -140,6 +142,8 @@ namespace sd::dgl::models {
     sd::Tensor<float> VAE::encode_vae_latents(const sd::Tensor<float>& x, bool posterior_mode, const std::shared_ptr<RNG>& rng) {
         if (decode_only_)
             throw std::runtime_error("this TAE was loaded with decode_only and cannot encode");
+        if (!first_stage_model->can_encode())
+            throw std::runtime_error("this VAE is decode-only; pass an encode-capable VAE to vae_encode");
         report_run_progress("vae_encode");
         // Qwen 2.1 expands each vision slot into four reference latent tokens.
         const auto alignment = version() == VERSION_QWEN_IMAGE_2_1 ? 32 : get_vae_scale_factor();

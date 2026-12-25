@@ -5,7 +5,7 @@ images, audio, and VACE conditioning.
 
 ## Model files
 
-| Component | Weights and downloads | CLI option | Requirement |
+| Component | Weights and downloads | CLI option / DGL loader | Requirement |
 | --- | --- | --- | --- |
 | Wan2.1 T2V 1.3B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/tree/main/split_files/diffusion_models) | `--diffusion-model` | Match the task and variant |
 | Wan2.1 T2V 14B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/city96/Wan2.1-T2V-14B-gguf/tree/main) | `--diffusion-model` | Match the task and variant |
@@ -16,12 +16,15 @@ images, audio, and VACE conditioning.
 | Wan2.1 VACE 14B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/QuantStack/Wan2.1_14B_VACE-GGUF/tree/main) | `--diffusion-model` | Match the task and variant |
 | Wan2.2 TI2V 5B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/QuantStack/Wan2.2-TI2V-5B-GGUF/tree/main) | `--diffusion-model` | Match the task and variant |
 | FastWan2.2 TI2V 5B FullAttn | [Diffusers safetensors](https://huggingface.co/FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers) | `--diffusion-model` | Wan2.2 TI2V architecture; use the three-step sampling preset below |
+| HummingbirdXT TI2V 5B | [safetensors](https://huggingface.co/amd/HummingbirdXT/tree/main/hm_2.2_5B) | `load_dit` (DGL) | Use the HummingbirdXT three-step sampling preset below |
 | Wan2.2 T2V A14B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/QuantStack/Wan2.2-T2V-A14B-GGUF/tree/main) | `--diffusion-model` | Match the task and variant |
 | Wan2.2 I2V A14B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/QuantStack/Wan2.2-I2V-A14B-GGUF/tree/main) | `--diffusion-model` | Match the task and variant |
 | Wan2.2 S2V 14B | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/tree/main/split_files/diffusion_models)<br>[gguf](https://huggingface.co/QuantStack/Wan2.2-S2V-14B-GGUF/tree/main)<br>[int8_convrot safetensors](https://huggingface.co/noctrex/Wan2.2-S2V-14B-int8_convrot) | `--diffusion-model` | Match the task and variant |
 | Wan2.2 VACE-Fun A14B | [safetensors](https://huggingface.co/alibaba-pai/Wan2.2-VACE-Fun-A14B)<br>[gguf](https://huggingface.co/QuantStack/Wan2.2-VACE-Fun-A14B-GGUF/tree/main) | `--diffusion-model` | Match the task and variant |
 | wan_2.1_vae (for all the wan model except Wan2.2 TI2V 5B) | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/blob/main/split_files/vae/wan_2.1_vae.safetensors) | `--vae` | Match the model family |
 | wan_2.2_vae (for Wan2.2 TI2V 5B only) | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/blob/main/split_files/vae/wan2.2_vae.safetensors) | `--vae` | Match the model family |
+| TurboVAED (`wan22_v1_tiling_16_12`) | [safetensors](https://huggingface.co/amd/HummingbirdXT/tree/main/vae/wan22_v1_tiling_16_12) | `load_vae` (DGL) | Decode-only Wan2.2 TI2V VAE; canonical HummingbirdXT decoder |
+| Wan2.2 VAE encoder | Wan 2.2 VAE safetensors above | `load_vae` (DGL) | Required for I2V when decoding with TurboVAED |
 | umt5_xxl | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/blob/main/split_files/text_encoders/umt5_xxl_fp16.safetensors)<br>[gguf](https://huggingface.co/city96/umt5-xxl-encoder-gguf/tree/main) | `--t5xxl` | Required for the indicated task |
 | clip_vison_h (for Wan2.1 I2V/FLF2V only) | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/blob/main/split_files/clip_vision/clip_vision_h.safetensors) | `--clip_vision` | Required for the indicated task |
 | audio_encoder (for Wan2.2 S2V only) | [safetensors](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/blob/main/split_files/audio_encoders/wav2vec2_large_english_fp16.safetensors) | `--audio-encoder` | Required for the indicated task |
@@ -82,6 +85,8 @@ CLI and C API generation through dgl.
 | [TI2V 5B: image to video](../../dgl-templates/wan/wan2-2-ti2v-5b-img2video.dgl) | Condition the initial frame. |
 | [FastWan TI2V 5B: text to video](../../dgl-templates/wan/wan2-2-ti2v-5b-fastwan-txt2video.dgl) | Three-step preset with Q8_0 weights. |
 | [FastWan TI2V 5B: image to video](../../dgl-templates/wan/wan2-2-ti2v-5b-fastwan-img2video.dgl) | Three-step preset with Wan first-frame conditioning. |
+| [HummingbirdXT: text to video](../../dgl-templates/wan/wan2-2-ti2v-5b-hummingbird-txt2video.dgl) | Three-step preset with TurboVAED decoding. |
+| [HummingbirdXT: image to video](../../dgl-templates/wan/wan2-2-ti2v-5b-hummingbird-img2video.dgl) | Separate Wan encoder and TurboVAED decoder. |
 | [First/last-frame conditioning, A14B](../../dgl-templates/wan/wan2-2-first-last-frame-a14b.dgl) | Use the Wan 2.2 I2V experts. |
 
 #### VACE
@@ -122,6 +127,64 @@ The FastWan examples use `family = "wan2_2_ti2v"`, only the positive prompt,
 `method = "lcm"`, and the explicit sigma list `[1.0, 0.757, 0.522, 0.0]`.
 Edit the paths and prompts in their `var` blocks. Keep this sampling setup for
 the distilled checkpoint; ordinary Wan weights use their own settings.
+
+#### HummingbirdXT and TurboVAED
+
+HummingbirdXT TI2V 5B uses the Wan2.2 TI2V architecture. The DGL examples use
+`family = "wan2_2_ti2v"`, the positive prompt, flow-aware LCM, and sigmas
+`[1.0, 0.9677419355, 0.9090909091, 0.0]`. These are the trained step labels
+`1000,750,500` after flow shift 10; pass the shifted values directly, without
+applying another shift. Sampling settings are explicit, as for FastWan above.
+
+TurboVAED is detected from its weights and decodes Wan2.2 TI2V latents. It has
+no encoder: the I2V example loads the existing Wan2.2 VAE safetensors separately.
+Pass that full VAE to `vae_encode` and `vae_to_dit_latents`, and TurboVAED to
+`dit_to_vae_latents` and `vae_decode`. The same separate-encoder setup can be
+used with FastWan and TurboVAED.
+
+TurboVAED does not support circular padding; decode and decoder-preview calls
+reject `circular_x=true` or `circular_y=true`.
+
+Edit the paths and prompts in the scripts' `var` blocks, then run from the
+repository root. The examples use 1280x704, 121 frames at 24 fps, and seed 123.
+
+**Windows (PowerShell)**
+
+```powershell
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\wan\wan2-2-ti2v-5b-hummingbird-txt2video.dgl --max-vram 8
+.\build\bin\Release\sd-cli.exe -M dgl --script .\dgl-templates\wan\wan2-2-ti2v-5b-hummingbird-img2video.dgl --max-vram 8
+```
+
+**Linux/macOS**
+
+```sh
+./build/bin/sd-cli -M dgl --script dgl-templates/wan/wan2-2-ti2v-5b-hummingbird-txt2video.dgl --max-vram 8
+./build/bin/sd-cli -M dgl --script dgl-templates/wan/wan2-2-ti2v-5b-hummingbird-img2video.dgl --max-vram 8
+```
+
+[▶ HummingbirdXT 5B T2V](../../assets/hummingbird/HummingbirdXT_5B_t2v.mp4)
+[▶ HummingbirdXT 5B I2V](../../assets/hummingbird/HummingbirdXT_5B_i2v.mp4)
+
+Input images use center-crop/nearest-resize preprocessing. The canonical
+reference uses Lanczos resizing; preprocess the image externally when matching
+that input.
+
+The examples use unquantized weights and automatic segmented compute with an
+8 GiB managed budget. TurboVAED defaults to 16-frame temporal tiles with
+4-frame overlap when temporal tiling is enabled; smaller tiles reduce memory
+at the cost of additional blending. Decode retries can enable temporal and
+spatial tiling after an allocation failure. See the shared
+[backend guide](../guides/backend.md) for backend budgets and tiling options.
+
+Multi-tile TurboVAED decoding requires at least two latent frames per tile.
+A zero temporal overlap is increased to one latent frame to keep all output
+frames covered. Single-frame input remains supported.
+
+Only the TI2V 5B checkpoint and TurboVAED decoder are supported, not the XTX
+autoregressive model or `sr_v3.pth` super-resolution module. Sampling draws
+fresh re-noise each step; the upstream pipeline reuses its seeded noise, so
+the bundled reference videos are visual examples rather than bit-exact targets.
+Use DGL for this separate-encoder/TurboVAED workflow.
 
 ### Legacy CLI
 
