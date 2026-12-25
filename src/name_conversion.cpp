@@ -119,6 +119,9 @@ std::string convert_open_clip_to_hf_clip_name(std::string name) {
         if (name.find(open_clip_resblock_prefix) == 0) {
             std::string remain = name.substr(open_clip_resblock_prefix.length());
             std::string idx    = remain.substr(0, remain.find("."));
+            if (idx.length() == remain.length()) {
+                return;
+            }
             std::string suffix = remain.substr(idx.length() + 1);
 
             if (open_clip_to_hf_clip_resblock.find(suffix) != open_clip_to_hf_clip_resblock.end()) {
