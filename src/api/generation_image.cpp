@@ -180,8 +180,7 @@ namespace sd::api {
     static void image_strength(GenerationTemplate& request, prediction_t prediction) {
         request.flags["strength_as_noise_level"] = false;
         request.flags["force_first_sigma"]       = false;
-        const float strength                     = request.image.strength;
-        if (!request.image.init_image.data || !(strength < 1.f))
+        if (!request.image.init_image.data)
             return;
         bool as_noise_level = false;
         bool force_first    = false;
@@ -193,25 +192,26 @@ namespace sd::api {
         }
         if (!as_noise_level)
             return;
+        // The strength is not read here because a DGL var can still change after rendering. slice_sigmas_by_strength
+        // checks its range when it runs, and these expressions turn its noise level `level` into the target sigma.
         // x_noised = K * lerp(x, noise, noise_level) with K = 1 and sigma = noise_level for flow models,
         // K = 1 + sigma and noise_level = sigma / (1 + sigma) for diffusion models.
-        // The sigma is a one-element F32 tensor so that it rounds like the F32 sigma plan.
-        const std::string noise_level = "tensor::vector([strength], dtype = \"f32\")";
         switch (prediction) {
             case EPS_PRED:
             case V_PRED:
             case EDM_V_PRED:
-                request.fields["strength_sigma"] = "tensor::div(" + noise_level + ", tensor::affine(" + noise_level + ", scale = -1, offset = 1))";
+                request.fields["strength_sigma"] = "tensor::div(level, tensor::affine(level, scale = -1, offset = 1))";
                 break;
             case MINIT2I_FLOW_PRED:
             case SENSENOVA_U1_FLOW_PRED:
+                // As in noise_level_to_sigma() of their denoisers, which start from pure noise.
                 request.fields["strength_sigma"] = "tensor::vector([1], dtype = \"f32\")";
                 break;
             default:
-                request.fields["strength_sigma"] = noise_level;
+                request.fields["strength_sigma"] = "level";
         }
         request.flags["strength_as_noise_level"] = true;
-        request.flags["force_first_sigma"]       = force_first && strength > 0.f;
+        request.flags["force_first_sigma"]       = force_first;
     }
 
     void prepare_image_program(GenerationTemplate& request) {
