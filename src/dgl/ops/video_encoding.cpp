@@ -99,6 +99,14 @@ namespace sd::dgl::ops {
         if (!track || !video || !segment.CuesTrack(track))
             throw std::runtime_error("cannot create WebM VP8 track");
         video->set_codec_id("V_VP8");
+        // libwebp converts RGB with BT.601. Without a label, players may assume BT.709.
+        mkvmuxer::Colour colour;
+        colour.set_matrix_coefficients(mkvmuxer::Colour::kSmpte170MMc);
+        colour.set_range(mkvmuxer::Colour::kBroadcastRange);
+        colour.set_transfer_characteristics(mkvmuxer::Colour::kIec6196621);
+        colour.set_primaries(mkvmuxer::Colour::kIturBt709P);
+        if (!video->SetColour(colour))
+            throw std::runtime_error("cannot set WebM video colors");
         video->set_frame_rate(double(options.fps_num) / options.fps_den);
         const VideoSampling clock{{options.fps_num, options.fps_den}, size_t(frames.shape()[3])};
         video->set_default_duration(uint64_t(clock.time_ns(1)));
