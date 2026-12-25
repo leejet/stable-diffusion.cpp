@@ -76,6 +76,12 @@ namespace sd::dgl::ops {
                 throw std::runtime_error("cannot write FFmpeg temporary input");
         }
 
+        void write_bytes(const std::vector<uint8_t>& data) const {
+            std::ofstream file(path_, std::ios::binary);
+            if (!file || !file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size())) || (file.close(), !file))
+                throw std::runtime_error("cannot write FFmpeg temporary binary input");
+        }
+
         void write(MediaInput& input) const {
             std::ofstream file(path_, std::ios::binary);
             if (!file)
@@ -248,9 +254,69 @@ namespace sd::dgl::ops {
 
     std::vector<uint8_t> encode_video_with_ffmpeg(const sd_tensor_t& frames, const VideoSaveOptions& options, const std::string& format, const std::filesystem::path* path) {
         const bool audio = options.audio.samples && options.audio.samples->bytes;
-        auto args        = ffmpeg_args();
+        const auto crf   = std::to_string(40 - options.quality * 22 / 100);
+        if (!ffmpeg_available(true))
+            throw UnsupportedMedia("video output format '" + format + "' requires FFmpeg");
+
+        // Zero-AVI-copy raw RGB24 pipe path for MP4: skips intermediate AVI buffer allocation and RGB->BGR loop.
+        const auto& fshape = frames.shape();
+        if (format == "mp4" && frames.type == SD_TENSOR_U8 && fshape.size() == 4 && fshape[0] == 3) {
+            const int64_t width  = fshape[1];
+            const int64_t height = fshape[2];
+            const auto fps_str   = std::to_string(options.fps_num > 0 ? options.fps_num : 24) + "/" +
+                                   std::to_string(options.fps_den > 0 ? options.fps_den : 1);
+            auto args = ffmpeg_args();
+            args.insert(args.end(), {
+                "-f", "rawvideo", "-pix_fmt", "rgb24",
+                "-s", std::to_string(width) + "x" + std::to_string(height),
+                "-r", fps_str,
+                "-i", "pipe:0",
+            });
+            int next_input = 1;
+            int audio_idx  = -1;
+            int meta_idx   = -1;
+            std::optional<TemporaryMediaInput> audio_tmp;
+            std::optional<TemporaryMediaInput> metadata;
+            if (audio) {
+                audio_tmp.emplace("audio.wav");
+                audio_tmp->write_bytes(encode_wav(*options.audio.samples, options.audio.sample_rate, true));
+                args.insert(args.end(), {"-i", audio_tmp->path()});
+                audio_idx = next_input++;
+            }
+            if (!options.metadata.empty()) {
+                metadata.emplace("metadata.txt");
+                metadata->write(ffmetadata("dgl", options.metadata));
+                args.insert(args.end(), {"-f", "ffmetadata", "-i", metadata->path()});
+                meta_idx = next_input++;
+            }
+            args.insert(args.end(), {"-map", "0:v:0"});
+            if (audio_idx >= 0)
+                args.insert(args.end(), {"-map", std::to_string(audio_idx) + ":a:0"});
+            if (meta_idx >= 0)
+                args.insert(args.end(), {"-map_metadata", std::to_string(meta_idx)});
+            args.insert(args.end(), {"-c:v", "libx264", "-preset", "superfast", "-crf", crf});
+            if ((width % 2) != 0 || (height % 2) != 0)
+                args.insert(args.end(), {"-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"});
+            args.insert(args.end(), {"-pix_fmt", "yuv420p"});
+            if (audio_idx >= 0) {
+                args.insert(args.end(), {"-c:a", "aac"});
+                if (options.trim_audio)
+                    args.emplace_back("-shortest");
+            }
+            args.insert(args.end(), {"-movflags", path ? "+faststart+use_metadata_tags" : "+frag_keyframe+empty_moov+default_base_moof+use_metadata_tags"});
+            args.insert(args.end(), {"-f", "mp4"});
+            if (path)
+                args.insert(args.end(), {"-y", std::filesystem::absolute(*path)});
+            else
+                args.emplace_back("pipe:1");
+            auto converted = run_ffmpeg_raw(args, static_cast<const uint8_t*>(frames.data()), frames.bytes, media_decode_limit);
+            if (!converted.available)
+                throw UnsupportedMedia("video output format 'mp4' requires FFmpeg");
+            return std::move(converted.bytes);
+        }
+
+        auto args = ffmpeg_args();
         args.insert(args.end(), {"-f", "avi", "-i", "pipe:0"});
-        // The AVI tag name would carry over; pass the source under its own key.
         std::optional<TemporaryMediaInput> metadata;
         if (!options.metadata.empty()) {
             metadata.emplace("metadata.txt");
@@ -260,9 +326,8 @@ namespace sd::dgl::ops {
         args.insert(args.end(), {"-map", "0:v:0"});
         if (audio)
             args.insert(args.end(), {"-map", "0:a:0?"});
-        const auto crf = std::to_string(40 - options.quality * 22 / 100);
         if (format == "mp4") {
-            args.insert(args.end(), {"-c:v", "libx264", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p"});
+            args.insert(args.end(), {"-c:v", "libx264", "-preset", "superfast", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p"});
             if (audio)
                 args.insert(args.end(), {"-c:a", "aac"});
             args.insert(args.end(), {"-movflags", path ? "+faststart+use_metadata_tags" : "+frag_keyframe+empty_moov+default_base_moof+use_metadata_tags"});
@@ -273,8 +338,6 @@ namespace sd::dgl::ops {
         } else {
             throw UnsupportedMedia("unsupported video output format '" + format + "'");
         }
-        if (!ffmpeg_available(true))
-            throw UnsupportedMedia("video output format '" + format + "' requires FFmpeg");
         args.insert(args.end(), {"-f", format});
         if (path)
             args.insert(args.end(), {"-y", std::filesystem::absolute(*path)});

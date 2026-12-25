@@ -80,6 +80,7 @@ struct AsyncGenerationJob {
     std::vector<std::string> result_images_b64;
     json result_generation_info;
     std::string result_media_b64;
+    std::vector<uint8_t> result_media_bytes;
     std::string result_media_mime_type;
     int result_frame_count = 0;
     int result_fps         = 0;
@@ -119,7 +120,7 @@ void purge_expired_jobs(AsyncJobManager& manager);
 size_t count_pending_jobs(const AsyncJobManager& manager);
 std::string make_async_job_id(AsyncJobManager& manager);
 bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job);
-json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job);
+json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job, bool omit_media = false);
 bool parse_native_job_request(const json& body, ServerRuntime& runtime, AsyncGenerationJob& job, std::string& error_message);
 bool decode_native_job_control_video(ServerRuntime& runtime,
                                      AsyncGenerationJob& job,
@@ -132,7 +133,7 @@ bool execute_img_gen_job(ServerRuntime& runtime,
                          std::string& error_message);
 bool execute_vid_gen_job(ServerRuntime& runtime,
                          AsyncGenerationJob& job,
-                         std::string& output_media_b64,
+                         std::vector<uint8_t>& output_media_bytes,
                          std::string& output_media_mime_type,
                          int& output_frame_count,
                          int& output_fps,

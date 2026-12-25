@@ -2,6 +2,8 @@
 
 #include "async_jobs.h"
 
+extern "C" SD_API void sd_h3_set_skip_audio_decode(bool skip);
+
 #include <algorithm>
 #include <chrono>
 #include <cwctype>
@@ -279,6 +281,7 @@ bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
     job.result_images_b64.clear();
     job.result_generation_info = nullptr;
     job.result_media_b64.clear();
+    job.result_media_bytes.clear();
     job.result_media_mime_type.clear();
     job.result_frame_count = 0;
     job.result_fps         = 0;
@@ -288,7 +291,7 @@ bool cancel_queued_job(AsyncJobManager& manager, AsyncGenerationJob& job) {
     return true;
 }
 
-json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job) {
+json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJob& job, bool omit_media) {
     json result;
     result["id"]               = job.id;
     result["kind"]             = async_job_kind_name(job.kind);
@@ -339,14 +342,18 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
         } else if (job.kind == AsyncJobKind::DglDownload) {
             result["result"] = {{"paths", job.download_paths}};
         } else if (job.kind == AsyncJobKind::VidGen) {
-            result["result"] = {
+            json vid_res = {
                 {"output_format", job.vid_gen.output_format},
                 {"mime_type", job.result_media_mime_type},
                 {"fps", job.result_fps},
                 {"frame_count", job.result_frame_count},
-                {"b64_json", job.result_media_b64},
+                {"media_size", job.result_media_bytes.size()},
                 {"generation_info", job.result_generation_info},
             };
+            if (!omit_media) {
+                vid_res["b64_json"] = !job.result_media_b64.empty() ? job.result_media_b64 : base64_encode(job.result_media_bytes);
+            }
+            result["result"] = std::move(vid_res);
         } else {
             json images = json::array();
             for (size_t i = 0; i < job.result_images_b64.size(); ++i) {
@@ -485,7 +492,7 @@ bool execute_img_gen_job(ServerRuntime& runtime,
 
 bool execute_vid_gen_job(ServerRuntime& runtime,
                          AsyncGenerationJob& job,
-                         std::string& output_media_b64,
+                         std::vector<uint8_t>& output_media_bytes,
                          std::string& output_media_mime_type,
                          int& output_frame_count,
                          int& output_fps,
@@ -510,6 +517,10 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
         }
         PromptImageCallbackGuard prompt_images(runtime.sd_ctx, job.vid_gen.gen_params);
         JobCancellationMonitor cancellation(runtime.sd_ctx, job);
+        struct SkipAudioGuard {
+            explicit SkipAudioGuard(bool skip) { sd_h3_set_skip_audio_decode(skip); }
+            ~SkipAudioGuard() { sd_h3_set_skip_audio_decode(false); }
+        } skip_audio_guard(job.vid_gen.no_audio);
         sd_result_t* generated = nullptr;
         if (generate_sd_video(runtime.sd_ctx, params, &generated)) {
             output_fps      = sd_result_get_fps(generated);
@@ -549,7 +560,7 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
         return false;
     }
 
-    output_media_b64   = base64_encode(video_bytes);
+    output_media_bytes = std::move(video_bytes);
     output_frame_count = num_results;
     return true;
 }
@@ -949,7 +960,7 @@ void async_job_worker(ServerRuntime& runtime) {
 
         std::vector<std::string> output_images;
         json output_info;
-        std::string output_media_b64;
+        std::vector<uint8_t> output_media_bytes;
         std::string output_media_mime_type;
         int output_frame_count = 0;
         int output_fps         = 0;
@@ -963,7 +974,7 @@ void async_job_worker(ServerRuntime& runtime) {
         } else if (job->kind == AsyncJobKind::VidGen) {
             ok = execute_vid_gen_job(runtime,
                                      *job,
-                                     output_media_b64,
+                                     output_media_bytes,
                                      output_media_mime_type,
                                      output_frame_count,
                                      output_fps,
@@ -998,7 +1009,8 @@ void async_job_worker(ServerRuntime& runtime) {
                 job->status                 = AsyncJobStatus::Completed;
                 job->result_images_b64      = std::move(output_images);
                 job->result_generation_info = std::move(output_info);
-                job->result_media_b64       = std::move(output_media_b64);
+                job->result_media_b64.clear();
+                job->result_media_bytes     = std::move(output_media_bytes);
                 job->result_media_mime_type = std::move(output_media_mime_type);
                 job->result_frame_count     = output_frame_count;
                 job->result_fps             = output_fps;
@@ -1012,6 +1024,7 @@ void async_job_worker(ServerRuntime& runtime) {
                 job->result_images_b64.clear();
                 job->result_generation_info = nullptr;
                 job->result_media_b64.clear();
+                job->result_media_bytes.clear();
                 job->result_media_mime_type.clear();
                 job->result_frame_count = 0;
                 job->result_fps         = 0;
