@@ -11,6 +11,7 @@
 #include "dgl/bindings/condition.h"
 #include "dgl/bindings/detailer.h"
 #include "dgl/bindings/detections.h"
+#include "dgl/bindings/faces.h"
 #include "dgl/bindings/image.h"
 #include "dgl/bindings/latents.h"
 #include "dgl/bindings/lora.h"
@@ -782,6 +783,34 @@ namespace sd::dgl {
             plan_mask_crops);
     }
 
+    static void register_face_operations(Registry& registry) {
+        registry["faces::detect"] = make_operation(
+            {
+                required("detector", Kind::Detector),
+                required("image", Kind::Tensor),
+                integer("input_size", 32, 4096, 640),
+                number("confidence", 0, 1, 0.97),
+                number("nms", 0, 1, 0.4),
+                integer("max_faces", 1, 4096, 100),
+                choice("select", {"all", "center", "largest"}, "all"),
+            },
+            {{Kind::List, Kind::Dict}, {{"box", {Kind::Tensor}}, {"landmarks", {Kind::Tensor}}, {"score", {Kind::Number}}}},
+            detect_faces);
+        registry["faces::align"] = make_operation(
+            {required("image", Kind::Tensor), required("landmarks", Kind::Tensor), integer("size", 64, 4096, 512)},
+            {{Kind::Dict}, {{"image", {Kind::Tensor}}, {"matrix", {Kind::Tensor}}}},
+            align_face);
+        registry["faces::paste"] = make_operation(
+            {
+                required("image", Kind::Tensor),
+                required("face", Kind::Tensor),
+                required("matrix", Kind::Tensor),
+                number("opacity", 0, 1, 1),
+                number("feather", 0, 0.5, 0.1),
+            },
+            {Kind::Tensor}, paste_face);
+    }
+
     void register_builtin_operations(Registry& registry) {
         registry["media::supported_formats"] = make_operation(
             {}, {{Kind::Dict}, {{"image", {Kind::List, Kind::String}}, {"video", {Kind::List, Kind::String}}, {"audio", {Kind::List, Kind::String}}}},
@@ -800,6 +829,7 @@ namespace sd::dgl {
         register_latent_operations(registry);
         register_video_restoration_operations(registry);
         register_detailer_operations(registry);
+        register_face_operations(registry);
         for (const auto* name : {"latent_shape", "audio_latent_shape", "make_sigmas", "t_to_sigma", "denoiser_scalings", "relayvsr::latent_shape",
                                  "add_noise", "vae_to_dit_latents", "dit_to_vae_latents", "list::replace", "list::concat", "zero_out"})
             if (auto found = registry.find(name); found != registry.end())
@@ -807,7 +837,7 @@ namespace sd::dgl {
         for (const auto* name : {"controlnet::apply", "ip_adapter::apply", "pulid::apply"})
             registry.at(name).model_use = Operation::ModelUse::Capture;
         registry.at("preview").model_use = Operation::ModelUse::Preview;
-        for (const auto* name : {"audio_vae_decode", "audio_vae_encode", "detections::detect", "encode_audio", "encode_prompt", "encode_vision",
+        for (const auto* name : {"audio_vae_decode", "audio_vae_encode", "detections::detect", "encode_audio", "encode_prompt", "encode_vision", "faces::detect",
                                  "ip_adapter::project", "photomaker::apply", "photomaker::encode_images", "photomaker::encode_prompt",
                                  "relayvsr::decode", "sample", "sefi::sample", "upscale", "upscale_latent", "vae_decode", "vae_encode"})
             registry.at(name).log_duration = true;
