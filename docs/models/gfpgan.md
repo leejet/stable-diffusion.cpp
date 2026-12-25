@@ -43,8 +43,10 @@ and the server's file-access rules.
 ## Options
 
 * `faces::detect`: `input_size` is the length of the short image side used for
-  detection. `select` keeps all faces, the one closest to the center, or the largest.
-  `max_faces` limits `all` to the most confident faces.
+  detection. The long side is limited to four times this value, so very elongated
+  images are searched at a lower resolution. `select` keeps all faces, the one
+  closest to the center, or the largest. `max_faces` limits `all` to the most
+  confident faces.
 * `faces::paste`: `opacity` mixes the restored face with the original. `feather`
   is the width of the soft border relative to the crop.
 
