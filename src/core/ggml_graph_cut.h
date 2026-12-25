@@ -59,6 +59,8 @@ namespace sd::ggml_graph_cut {
     bool is_graph_cut_tensor(const ggml_tensor* tensor);
     std::string make_graph_cut_name(const std::string& group, const std::string& output);
     void mark_graph_cut(ggml_tensor* tensor, const std::string& group, const std::string& output);
+    // Use the returned tensor for all consumers of the shared read-only input.
+    [[nodiscard]] ggml_tensor* retain_input(ggml_context* ctx, ggml_tensor* tensor, const std::string& group, const std::string& output);
     int leaf_count(ggml_cgraph* gf);
     ggml_tensor* leaf_tensor(ggml_cgraph* gf, int leaf_index);
     ggml_backend_buffer_t tensor_buffer(const ggml_tensor* tensor);
