@@ -1,0 +1,32 @@
+# version: 0.0.0
+# docs/models/wan.md — HummingbirdXT three-step T2V preset
+
+var {
+    model_path = "models/HummingbirdXT/hm_2.2_5B/diffusion_pytorch_model.safetensors"
+    text_path = "models/text_encoders/umt5_xxl_fp16.safetensors"
+    vae_path = "models/HummingbirdXT/vae/wan22_v1_tiling_16_12/diffusion_pytorch_model.safetensors"
+    output_path = "hummingbird-t2v.avi"
+    prompt = "A stylish woman walks down a Tokyo street filled with warm glowing neon and animated city signage. She wears a black leather jacket, a long red dress, and black boots, and carries a black purse. She wears sunglasses and red lipstick. She walks confidently and casually. The street is damp and reflective, creating a mirror effect of the colorful lights. Many pedestrians walk about."
+    seed = 123
+    rng_type = "cuda"
+    width = 1280
+    height = 704
+    frames = 121
+    fps = 24
+}
+
+fn main() {
+    model = load_dit(model_path, family = "wan2_2_ti2v", params_backend = "cpu", flash_attn_mode = "on")
+    text = load_text_encoder(text_path, family = "wan2_2_ti2v", params_backend = "cpu", t5_path = text_path, flash_attn_mode = "off")
+    vae = load_vae(vae_path, family = "wan2_2_ti2v", params_backend = "cpu", flash_attn_mode = "off")
+    base = tensor::zeros(latent_shape(vae, width = width, height = height, frames = frames))
+    positive = encode_prompt(text, prompt, width = width, height = height)
+    predict = predictor(model, positive)
+    sigmas = tensor::vector([1.0, 0.9677419355, 0.9090909091, 0.0])
+    rng = make_rng(rng_type, seed = seed)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = "lcm", rng = rng)
+    output_frames = vae_decode(vae, dit_to_vae_latents(vae, latent), tiling = tiling(enabled = false, temporal_tiling = true, extra_args = "temporal_tile_frames=16,temporal_tile_overlap=4"))
+    video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1})
+    return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = latent}
+}
