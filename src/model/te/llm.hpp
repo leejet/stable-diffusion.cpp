@@ -54,6 +54,7 @@ namespace LLM {
         LLADA2_MOE,
         BAILING_MOE,
         QWEN2,
+        QWEN3_BIDIRECTIONAL,
         ARCH_COUNT,
     };
 
@@ -71,6 +72,7 @@ namespace LLM {
         "llada2_moe",
         "bailing_moe",
         "qwen2",
+        "qwen3_bidirectional",
     };
 
     enum class MLPActivation {
@@ -206,7 +208,7 @@ namespace LLM {
                 config.vision.out_hidden_size         = 4096;
                 config.vision.patch_size              = 16;
                 config.vision.num_position_embeddings = 2304;
-            } else if (arch == LLMArch::QWEN3 || arch == LLMArch::QWEN3_VL) {
+            } else if (arch == LLMArch::QWEN3 || arch == LLMArch::QWEN3_VL || arch == LLMArch::QWEN3_BIDIRECTIONAL) {
                 config.head_dim     = 128;
                 config.num_heads    = 32;
                 config.num_kv_heads = 8;
@@ -217,6 +219,9 @@ namespace LLM {
                     config.max_position_embeddings = 262144;
                     config.rope_thetas             = {5000000.f};
                     config.vision.arch             = LLMVisionArch::QWEN3_VL;
+                }
+                if (arch == LLMArch::QWEN3_BIDIRECTIONAL) {
+                    config.bidirectional = true;
                 }
             } else if (arch == LLMArch::GEMMA3_12B) {
                 config.head_dim                = 256;
@@ -403,6 +408,20 @@ namespace LLM {
             }
             if ((arch == LLMArch::QWEN3 || arch == LLMArch::QWEN3_VL) && config.num_layers == 28) {
                 config.num_heads = 16;
+            }
+            if (arch == LLMArch::QWEN3_BIDIRECTIONAL) {
+                // The small embedding towers are not all 32-head; derive the head counts
+                // from the unfused projection shapes (storage is [in, out]).
+                for (const auto& [name, tensor_storage] : tensor_storage_map) {
+                    if (!starts_with(name, prefix)) {
+                        continue;
+                    }
+                    if (ends_with(name, "self_attn.q_proj.weight") && tensor_storage.n_dims == 2) {
+                        config.num_heads = static_cast<int>(tensor_storage.ne[1] / config.head_dim);
+                    } else if (ends_with(name, "self_attn.k_proj.weight") && tensor_storage.n_dims == 2) {
+                        config.num_kv_heads = static_cast<int>(tensor_storage.ne[1] / config.head_dim);
+                    }
+                }
             }
             if (arch == LLMArch::QWEN3_5) {
                 config.qwen35_gguf  = tensor_storage_map.count(prefix + ".model.layers.0.linear_attn.A") > 0;
@@ -1699,7 +1718,7 @@ namespace LLM {
             } else if (arch == LLMArch::MINISTRAL_3_3B) {
                 q = ggml_rope_ext(ctx->ggml_ctx, q, input_pos, nullptr, 128, GGML_ROPE_TYPE_NEOX, 262144, 1000000.f, 1.f, 0.f, 1.f, 32.f, 1.f);
                 k = ggml_rope_ext(ctx->ggml_ctx, k, input_pos, nullptr, 128, GGML_ROPE_TYPE_NEOX, 262144, 1000000.f, 1.f, 0.f, 1.f, 32.f, 1.f);
-            } else if (arch == LLMArch::QWEN3 || arch == LLMArch::QWEN2) {
+            } else if (arch == LLMArch::QWEN3 || arch == LLMArch::QWEN2 || arch == LLMArch::QWEN3_BIDIRECTIONAL) {
                 q = ggml_rope_ext(ctx->ggml_ctx, q, input_pos, nullptr, 128, GGML_ROPE_TYPE_NEOX, 40960, 1000000.f, 1.f, 0.f, 1.f, 32.f, 1.f);
                 k = ggml_rope_ext(ctx->ggml_ctx, k, input_pos, nullptr, 128, GGML_ROPE_TYPE_NEOX, 40960, 1000000.f, 1.f, 0.f, 1.f, 32.f, 1.f);
             } else if (arch == LLMArch::GPT_OSS_20B) {
@@ -2532,6 +2551,7 @@ namespace LLM {
             if (config.arch == LLMArch::MISTRAL_SMALL_3_2 ||
                 config.arch == LLMArch::MINISTRAL_3_3B ||
                 config.arch == LLMArch::QWEN3 ||
+                config.arch == LLMArch::QWEN3_BIDIRECTIONAL ||
                 (config.arch == LLMArch::QWEN3_5 && image_grids.empty()) ||
                 config.arch == LLMArch::GEMMA3_12B ||
                 config.arch == LLMArch::GEMMA4_12B ||
@@ -2955,7 +2975,7 @@ namespace LLM {
                 for (int token : tokens) {
                     const bool reference = reference_index < reference_embeds.size() &&
                                            reference_embeds[reference_index].first == result.expanded_length;
-                    const int count      = reference ? static_cast<int>(reference_embeds[reference_index].second.shape()[1]) : 1;
+                    const int count = reference ? static_cast<int>(reference_embeds[reference_index].second.shape()[1]) : 1;
                     if (count > max_length - result.expanded_length) {
                         LOG_ERROR("Multimodal prompt exceeds the %d-token context", max_length);
                         return false;
@@ -3034,7 +3054,7 @@ namespace LLM {
                     for (int64_t pixel = 0; pixel < int64_t(w) * h; ++pixel) {
                         float& value = image[pixel + int64_t(channel) * w * h];
                         value        = (std::clamp(value, 0.f, 1.f) - (qwen25 ? means[channel] : 0.5f)) /
-                                       (qwen25 ? stds[channel] : 0.5f);
+                                (qwen25 ? stds[channel] : 0.5f);
                     }
                 }
                 auto outputs = encode_image_outputs(n_threads, image, false);

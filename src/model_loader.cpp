@@ -344,7 +344,7 @@ bool ModelLoader::init_from_safetensors_index_file(const std::string& file_path,
         const auto expected = (std::filesystem::u8path(file_path).parent_path() /
                                std::filesystem::u8path(entry.value().get<std::string>()))
                                   .lexically_normal();
-        bool found          = false;
+        bool found = false;
         for (const auto& shard : parsed_tensor_names_) {
             if (std::filesystem::u8path(shard.first).lexically_normal() == expected) {
                 found = shard.second.count(entry.key()) != 0;
@@ -459,6 +459,13 @@ SDVersion ModelLoader::get_sd_version() const {
         if (prefix != "flash." && tensor_storage_map.count(prefix + "encoder.conv_out.bias") &&
             tensor_storage_map.count(prefix + "decoder.up_blocks.0.upsamplers.0.upscale_conv.weight"))
             return VERSION_SEEDVR2;
+    }
+
+    for (const std::string prefix : {"", "model.diffusion_model.", "inner.", "model.diffusion_model.inner."}) {
+        if (tensor_storage_map.count(prefix + "null_txt") &&
+            tensor_storage_map.count(prefix + "x_projs.1.weight") &&
+            tensor_storage_map.count(prefix + "blocks.0.table"))
+            return VERSION_LILI_PIXEL;
     }
 
     if (tensor_storage_map.count("model.diffusion_model.perceiver.latent_queries")) {

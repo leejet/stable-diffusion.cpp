@@ -10,6 +10,13 @@
 #include "runtime/guidance.h"
 
 namespace sd::api {
+
+    static int lilipixel_canvas(int requested) {
+        if (requested != 16 && requested != 32 && requested != 64) {
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "LiliPixel supports square canvases of 16, 32 or 64 pixels");
+        }
+        return requested;
+    }
     std::string GenerationTemplate::render(const std::string& name, const nlohmann::json& overrides) const {
         nlohmann::json parameters     = fields;
         parameters["flags"]           = flags;
@@ -189,7 +196,9 @@ namespace sd::api {
         if (vae_path.empty())
             vae_path = text(settings.model_path).empty() ? primary : text(settings.model_path);
         auto text_options = loader_options(settings, SDBackendModule::TE, definition);
-        for (const auto& [key, path] : std::map<std::string, const char*>{{"tokenizer", settings.tokenizer}, {"vision_path", settings.llm_vision_path}, {"connectors_path", settings.embeddings_connectors_path}, {"t5_path", settings.t5xxl_path}, {"clip_l_path", settings.clip_l_path}, {"clip_g_path", settings.clip_g_path}})
+        const std::pair<const char*, const char*> text_option_keys[] = {
+            {"tokenizer", settings.tokenizer}, {"vision_path", settings.llm_vision_path}, {"connectors_path", settings.embeddings_connectors_path}, {"t5_path", settings.t5xxl_path}, {"clip_l_path", settings.clip_l_path}, {"clip_g_path", settings.clip_g_path}};
+        for (const auto& [key, path] : text_option_keys)
             if (path && *path)
                 text_options[key] = path;
         if (sd_version_is_ltxav(definition.version) || definition.version == VERSION_P_H3_IMAGE)
@@ -237,10 +246,14 @@ namespace sd::api {
         const auto vae_version = definition.traits.vae_format_override && !components.tae ? sd::vae::version_for_format(settings.vae_format, definition.version) : definition.version;
         const int scale        = sd_version_is_pid(definition.version) ? 1 : sd::vae::spatial_scale(vae_version);
         const int multiple     = scale * definition.geometry.diffusion_down_factor;
-        values["width"]        = sd_version_is_minit2i(definition.version) ? 512 : sd::align_image_dimension(image.width, multiple);
-        values["height"]       = sd_version_is_minit2i(definition.version) ? 512 : sd::align_image_dimension(image.height, multiple);
-        const auto axes        = tiling_options(image.vae_tiling_params, image.circular_x, image.circular_y);
-        auto schedule_options  = nlohmann::json::object();
+        values["width"]       = sd_version_is_minit2i(definition.version)      ? 512
+                                : sd_version_is_lili_pixel(definition.version) ? lilipixel_canvas(image.width)
+                                                                               : sd::align_image_dimension(image.width, multiple);
+        values["height"]      = sd_version_is_minit2i(definition.version)      ? 512
+                                : sd_version_is_lili_pixel(definition.version) ? lilipixel_canvas(image.height)
+                                                                               : sd::align_image_dimension(image.height, multiple);
+        const auto axes       = tiling_options(image.vae_tiling_params, image.circular_x, image.circular_y);
+        auto schedule_options = nlohmann::json::object();
         if (std::isfinite(image.sample_params.flow_shift))
             schedule_options["flow_shift"] = image.sample_params.flow_shift;
         if (image.sample_params.extra_sample_args && *image.sample_params.extra_sample_args)
@@ -325,7 +338,7 @@ namespace sd::api {
         request.flags["encode_negative"] = image.sample_params.guidance.txt_cfg != 1.f || use_apg || request.flags.value("image_guidance", false) ||
                                            method == EULER_CFG_PP_SAMPLE_METHOD || method == EULER_A_CFG_PP_SAMPLE_METHOD ||
                                            std::any_of(guidance_schedule.begin(), guidance_schedule.end(), [](float scale) { return scale != 1.f; });
-        request.flags["shared_rng"]      = sampler_type == settings.rng_type;
+        request.flags["shared_rng"] = sampler_type == settings.rng_type;
         if (sampler_type != settings.rng_type)
             values["sampler_rng_type"] = sd_rng_type_name(sampler_type);
         prepare_hires_program(request);

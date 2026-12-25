@@ -121,6 +121,7 @@ static constexpr const char* prediction_to_str[] = {
     "flux3_flow",
     "h3_av_flow",
     "ming_image_flow",
+    "lilipixel_flow",
 };
 
 const char* sd_prediction_name(enum prediction_t prediction) {
