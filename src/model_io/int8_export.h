@@ -10,7 +10,7 @@
 #include "streaming_writer.h"
 #include "tensor_storage.h"
 
-// ComfyUI `int8_tensorwise` export with ConvRot. Format: docs/guides/int8_convrot.md.
+// Writes ComfyUI's int8_tensorwise format with ConvRot, as described in docs/guides/int8_convrot.md.
 
 constexpr int INT8_CONVROT_GROUP = 256;
 
@@ -20,10 +20,8 @@ struct Int8Outputs {
     size_t marker = 0;
 };
 
-// With `explicit_rule`, any unquantized 2D `.weight` is eligible.
 bool int8_export_eligible(const TensorStorage& tensor_storage, bool explicit_rule);
 
-// 0 when the input width is no multiple of INT8_CONVROT_GROUP (no rotation).
 int int8_convrot_group(const TensorStorage& tensor_storage);
 
 void int8_append_output_plans(const std::string& weight_name,
@@ -32,8 +30,8 @@ void int8_append_output_plans(const std::string& weight_name,
                               std::vector<TensorWritePlan>& plans,
                               Int8Outputs* outputs);
 
-// A weight that already has a scale is stored scaled, so its values alone are not the
-// weight, and the new scale would take the same name.
+// A weight that already has a scale is stored scaled. Its values alone are not the
+// weight, and the new scale would take the name of the existing one.
 bool int8_check_weight_unscaled(const std::set<std::string>& tensor_names,
                                 const std::string& weight_name,
                                 std::string* error);

@@ -37,7 +37,6 @@ enum class ExportQuant {
     Int8,
 };
 
-// Shared by the streaming writer and the LoRA merge.
 struct ExportEntry {
     TensorStorage storage;  // storage.name is the source name
     std::string output_name;
@@ -62,8 +61,8 @@ struct TensorExportJob {
     bool success = false;
 };
 
-// `<module>.weight.<n>` is a part of a weight the runtime registers as one fused tensor
-// (qkv from separate to_q, to_k, to_v): returns `<module>.weight`, or "" for any other name.
+// The name conversion maps the parts of a fused weight to `<module>.weight`, `<module>.weight.1`
+// and so on, for example to_q, to_k and to_v to qkv. Returns the base of a numbered part.
 static std::string split_weight_base(const std::string& name) {
     const size_t dot = name.rfind('.');
     if (dot == std::string::npos || dot + 1 == name.size() ||
@@ -90,13 +89,12 @@ static ModelComponent component_for_tensor_name(const std::string& name) {
     return ModelComponent::Diffusion;
 }
 
-// INT8 weights the runtime cannot load as INT8, by source name. The checkpoint is named and
-// its family detected as the runtime's diffusion model loader does it (`model_file`, given
-// with -m, gets the runtime's prefix), and the runtime's own model is built over it to read
-// the weight type each layer takes.
-//  - `split`: a weight the name conversion splits into parts (to_q, to_k and to_v of a fused
-//    qkv). The runtime reads one scale for the whole fused weight, so the group stays as it is.
-//  - `f32`: a layer the runtime keeps in F32 (Linear with force_f32). It would assert on I8.
+// The input gets the tensor names and model family that the diffusion model loader would give
+// it, and the runtime's own model is built over it to read the weight type each layer expects.
+// Both sets hold source names.
+// `split` gets the parts of a fused weight, such as to_q, to_k and to_v of qkv. The runtime
+// reads one scale for the whole fused weight, so all parts keep their source type.
+// `f32` gets the weights of layers that the runtime keeps in F32, which would assert on I8.
 static bool find_int8_runtime_exclusions(const ModelLoader& model_loader,
                                          const std::optional<ModelLoader::FileId>& model_file,
                                          const std::vector<ExportEntry>& entries,
@@ -107,19 +105,19 @@ static bool find_int8_runtime_exclusions(const ModelLoader& model_loader,
     SDVersion version        = probe.get_sd_version();
     const std::string prefix = model_file ? sd::dgl::models::diffusion_file_prefix(probe.file_tensors(*model_file)) : "";
     if (model_file && !probe.set_file_prefix(*model_file, prefix)) {
-        *error = "failed to name the input tensors as the runtime does";
+        *error = "failed to set the diffusion model prefix of the input file";
         return false;
     }
     if (version == VERSION_COUNT) {
         version = probe.get_sd_version();
     }
     if (version == VERSION_COUNT) {
-        *error = "INT8 export needs a model family the runtime recognizes, and none was found in the input";
+        *error = "cannot identify the model family of the input, which the INT8 export needs";
         return false;
     }
     probe.convert_tensors_name(version);
 
-    // Per tensor, so that two source tensors with the same runtime name both count.
+    // One name per entry, so two source tensors with the same runtime name are both checked.
     std::vector<std::string> runtime_names;
     std::set<std::string> split_bases;
     for (const ExportEntry& entry : entries) {
@@ -148,7 +146,7 @@ static bool find_int8_runtime_exclusions(const ModelLoader& model_loader,
         }
         auto runtime = typed.find(name);
         if (runtime != typed.end()) {
-            // F16 is what a layer takes from its weight unless it forces F32.
+            // With F16 here, only a layer that forces F32 builds an F32 parameter.
             runtime->second.expected_type = GGML_TYPE_F16;
             candidates.emplace(name, entry.storage.name);
         }
@@ -220,7 +218,7 @@ static ExportEntry make_export_entry(ModelLoader& model_loader,
     ggml_type dst_type = type;
     bool explicit_rule = false;
 
-    // Rules and the selection see the output name, with or without a LoRA merge.
+    // Type rules and the INT8 selection match the output name, with or without a LoRA merge.
     TensorStorage named = tensor_storage;
     named.name          = output_name;
     for (const auto& tensor_type_rule : tensor_type_rules) {
@@ -242,7 +240,6 @@ static ExportEntry make_export_entry(ModelLoader& model_loader,
     } else if (model_loader.tensor_should_be_converted(named, dst_type)) {
         entry.output_type = dst_type;
     }
-    // INT8 weights are read as F32 rows and quantized afterwards.
     entry.load_type = entry.quant == ExportQuant::Int8 ? GGML_TYPE_F32 : entry.output_type;
     return entry;
 }
@@ -256,7 +253,6 @@ static void keep_source_type(ExportEntry& entry) {
 
 static bool build_output_plans(ExportPlan& plan, std::string* error);
 
-// Rejects what cannot be written correctly.
 static bool build_export_plan(ModelLoader& model_loader,
                               const std::optional<ModelLoader::FileId>& model_file,
                               ggml_type type,
@@ -280,7 +276,7 @@ static bool build_export_plan(ModelLoader& model_loader,
         return entry.quant == ExportQuant::Int8;
     });
     if (!output_is_safetensors && (type == GGML_TYPE_I8 || int8_selected)) {
-        *error = "INT8 ConvRot (--type i8) is a safetensors format: give an output path ending in .safetensors";
+        *error = "INT8 ConvRot (i8) is a safetensors format: give an output path ending in .safetensors";
         return false;
     }
     std::set<std::string> source_names;
@@ -325,7 +321,6 @@ static bool build_export_plan(ModelLoader& model_loader,
     return build_output_plans(plan, error);
 }
 
-// Positions of every output tensor in the file. Rejects two outputs with the same name.
 static bool build_output_plans(ExportPlan& plan, std::string* error) {
     plan.outputs.reserve(plan.entries.size());
     for (ExportEntry& entry : plan.entries) {
@@ -358,7 +353,7 @@ static size_t export_tensor_nbytes(const ExportEntry& entry) {
     TensorStorage output_storage = entry.storage;
     output_storage.type          = entry.load_type;
     const size_t bytes           = static_cast<size_t>(output_storage.nbytes());
-    // An INT8 weight is quantized from F32 rows into an I8 buffer; the budget counts both.
+    // An INT8 weight holds its F32 rows and its I8 codes at the same time.
     return entry.quant == ExportQuant::Int8 ? bytes + bytes / 4 : bytes;
 }
 
@@ -435,7 +430,7 @@ static bool export_tensor_from_memory(const ExportEntry& entry,
         return false;
     }
     const TensorStorage& storage = entry.storage;
-    // INT8: the F32 rows only; export_tensor_nbytes also budgets the I8 output.
+    // An INT8 weight needs only its F32 rows here. The I8 codes are allocated when it is written.
     out.resize(entry.quant == ExportQuant::Int8 ? static_cast<size_t>(storage.nelements()) * sizeof(float)
                                                 : export_tensor_nbytes(entry));
     if (out.size() > 0) {
@@ -682,14 +677,13 @@ static std::vector<ModelManager::LoraSpec> build_lora_specs(const sd_lora_t* lor
     return specs;
 }
 
-// Type of the in-memory tensor the LoRAs are merged into.
 static ggml_type merge_type_for(const ExportEntry& entry) {
     const TensorStorage& storage = entry.storage;
     const bool quant_src         = ggml_is_quantized(storage.type);
     const bool quant_dst         = ggml_is_quantized(entry.output_type);
     const bool half_src          = storage.type == GGML_TYPE_F16 || storage.type == GGML_TYPE_BF16;
     if (entry.quant == ExportQuant::Int8) {
-        // INT8 is quantized from the merged weight in F32.
+        // The INT8 quantizer reads F32 rows, so an F32 merge adds no rounding step before it.
         return GGML_TYPE_F32;
     }
     if (quant_src && quant_dst) {

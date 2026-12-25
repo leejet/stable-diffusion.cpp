@@ -616,7 +616,7 @@ ArgOptions SDContextParams::get_options() {
             return -1;
         }
         const char* arg = argv[index];
-        // ComfyUI's name for the INT8 tensorwise ConvRot checkpoints that -M convert writes.
+        // ComfyUI calls the INT8 tensorwise ConvRot format int8_convrot.
         wtype = strcmp(arg, "int8_convrot") == 0 ? SD_TYPE_I8 : str_to_sd_type(arg);
         if (wtype == SD_TYPE_COUNT) {
             LOG_ERROR("error: invalid weight format %s",

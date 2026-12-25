@@ -7,8 +7,8 @@
 #include "core/ggml_extensions.h"
 #include "core/util.h"
 
-// Without a rule, only linear weights inside the repeated transformer blocks, as in
-// ComfyUI's INT8 ConvRot checkpoints and the comfy-quants recipes ("*blocks.*", no norms).
+// Without an explicit rule, only the linear weights of the repeated blocks are selected, as in
+// ComfyUI's INT8 ConvRot checkpoints and Comfy-Org's comfy-quants recipes.
 bool int8_export_eligible(const TensorStorage& tensor_storage, bool explicit_rule) {
     const std::string& name = tensor_storage.name;
     if (tensor_storage.n_dims != 2 || !ends_with(name, ".weight") || tensor_storage.is_int8_tensorwise ||
@@ -28,7 +28,7 @@ int int8_convrot_group(const TensorStorage& tensor_storage) {
 }
 
 static std::string marker_json(int convrot_group) {
-    // Byte-identical to ComfyUI's own save path (json.dumps defaults, insertion order).
+    // The same bytes as ComfyUI's json.dumps output, with its default separators and key order.
     if (convrot_group == 0) {
         return "{\"format\": \"int8_tensorwise\"}";
     }
@@ -53,7 +53,7 @@ void int8_append_output_plans(const std::string& weight_name,
     TensorWritePlan scale;
     scale.name     = module + ".weight_scale";
     scale.type     = GGML_TYPE_F32;
-    scale.n_dims   = 2;  // [out_features, 1], as ComfyUI writes it
+    scale.n_dims   = 2;  // ComfyUI stores the scale as [out_features, 1]
     scale.ne[0]    = 1;
     scale.ne[1]    = tensor_storage.ne[1];
     outputs->scale = plans.size();
@@ -72,7 +72,7 @@ void int8_append_output_plans(const std::string& weight_name,
 bool int8_check_weight_unscaled(const std::set<std::string>& tensor_names,
                                 const std::string& weight_name,
                                 std::string* error) {
-    // Loading a model renames .scale_weight to .weight_scale.
+    // Some checkpoints name the scale .scale_weight, which the name conversion maps to .weight_scale.
     for (const char* suffix : {".weight_scale", ".scale_weight"}) {
         const std::string scale_name = module_name_of_weight(weight_name) + suffix;
         if (tensor_names.count(scale_name) != 0) {
@@ -84,8 +84,7 @@ bool int8_check_weight_unscaled(const std::set<std::string>& tensor_names,
     return true;
 }
 
-// Per-row scale = amax / 127, codes rounded half to even. The rotation is the runtime's
-// own, so weights and activations turn by the same matrix. Rotates `values` in place.
+// The rotation is the runtime's own, so weights and activations are rotated by the same matrix.
 static bool quantize_rows(float* values,
                           int64_t rows,
                           int64_t width,
@@ -97,7 +96,7 @@ static bool quantize_rows(float* values,
         sd_ggml_rotate_convrot(w, width, convrot_group);
         float amax = 0.f;
         for (int64_t i = 0; i < width; i++) {
-            // std::max drops a NaN, and the rotation spreads one over the whole row: check every value.
+            // std::max ignores a NaN, and the rotation spreads a non-finite input over the whole row.
             if (!std::isfinite(w[i])) {
                 return false;
             }
@@ -126,7 +125,7 @@ bool int8_write_tensor(const StreamingModelWriter& writer,
     std::vector<int8_t> quant(static_cast<size_t>(width * count));
     std::vector<float> scales(static_cast<size_t>(count));
     if (!quantize_rows(rows, count, width, convrot_group, quant.data(), scales.data())) {
-        *error = "tensor '" + tensor_storage.name + "' has a non-finite value; INT8 needs finite weights";
+        *error = "tensor '" + tensor_storage.name + "' contains a NaN or infinite value and cannot be quantized to INT8";
         return false;
     }
     const std::string marker = marker_json(convrot_group);

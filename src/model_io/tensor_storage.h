@@ -151,8 +151,8 @@ struct TensorWritePlan {
     ggml_type type          = GGML_TYPE_F32;
     int64_t ne[SD_MAX_DIMS] = {1, 1, 1, 1, 1};
     int n_dims              = 0;
-    // Safetensors dtype written instead of the one derived from `type`, for byte
-    // tensors without a ggml type (the U8 `.comfy_quant` marker of INT8 ConvRot).
+    // Overrides the dtype derived from `type`. The U8 `.comfy_quant` marker of INT8 ConvRot
+    // has no ggml type.
     std::string safetensors_dtype;
 
     int64_t nelements() const {
