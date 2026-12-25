@@ -231,6 +231,18 @@ namespace sd::ggml_graph_cut {
         ggml_set_name(tensor, name.c_str());
     }
 
+    ggml_tensor* retain_input(ggml_context* ctx, ggml_tensor* tensor, const std::string& group, const std::string& output) {
+        if (tensor == nullptr || tensor->buffer != nullptr) {
+            return tensor;
+        }
+        // Only computed nodes can be cut outputs. Materialize a leaf once in the producer segment.
+        if (tensor->op == GGML_OP_NONE) {
+            tensor = ggml_dup(ctx, tensor);
+        }
+        mark_graph_cut(tensor, group, output);
+        return tensor;
+    }
+
     int leaf_count(ggml_cgraph* gf) {
         GGML_ASSERT(gf != nullptr);
         return ggml_graph_n_leafs(gf);
