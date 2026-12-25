@@ -1526,6 +1526,12 @@ std::string convert_sep_to_dot(std::string name, SDVersion version) {
         "output_proj",
         "token_refiner",
     };
+    if (sd_version_is_anima(version) && (starts_with(name, "te_") || starts_with(name, "te1_"))) {
+        for (const char* token : {"down_proj", "gate_proj", "up_proj", "o_proj", "q_norm", "k_norm",
+                                  "input_layernorm", "post_attention_layernorm", "embed_tokens"}) {
+            protected_tokens.push_back(token);
+        }
+    }
     if (sd_version_is_krea2(version)) {
         protected_tokens.push_back("text_fusion");
         protected_tokens.push_back("layerwise_blocks");
@@ -1727,6 +1733,31 @@ static std::string convert_connector_name(std::string name, SDVersion version) {
     return name;
 }
 
+static std::string convert_tiny_flux2_tae_name(const std::string& name) {
+    // Raw TAESD checkpoints (e.g. tiny_klein3_*.safetensors) keep nn.Sequential
+    // indices instead of the repacked ".layers." names the TAE blocks expect.
+    // Decoder indices are offset by one: index 0 there is the parameter-free
+    // Clamp module, which has no weights to convert.
+    const bool is_decoder = starts_with(name, "tae.decoder.");
+    if (!is_decoder && !starts_with(name, "tae.encoder."))
+        return name;
+    const std::string prefix = is_decoder ? "tae.decoder." : "tae.encoder.";
+    const std::string rest   = name.substr(prefix.size());
+    if (starts_with(rest, "layers."))
+        return name;
+    const size_t dot = rest.find('.');
+    if (dot == std::string::npos || dot == 0)
+        return name;
+    for (size_t i = 0; i < dot; i++) {
+        if (rest[i] < '0' || rest[i] > '9')
+            return name;
+    }
+    const int index = atoi(rest.substr(0, dot).c_str());
+    if (is_decoder && index == 0)
+        return name;
+    return prefix + "layers." + std::to_string(is_decoder ? index - 1 : index) + rest.substr(dot);
+}
+
 std::string convert_tensor_name(std::string name, SDVersion version) {
     if (version == VERSION_ESRGAN) {
         return convert_esrgan_tensor_name(std::move(name));
@@ -1734,6 +1765,11 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
 
     if (starts_with(name, "ip_adapter.") || starts_with(name, "image_proj.")) {
         return convert_ip_adapter_name(std::move(name), version);
+    }
+
+    if (sd_version_uses_flux2_vae(version) && version != VERSION_SEFI_IMAGE &&
+        (starts_with(name, "tae.decoder.") || starts_with(name, "tae.encoder."))) {
+        name = convert_tiny_flux2_tae_name(name);
     }
 
     bool is_lora                             = false;
@@ -1862,12 +1898,27 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
         prefix_map["te1."] = "text_encoders.clip_l.transformer.";
     }
 
+    if (is_lora && sd_version_is_anima(version)) {
+        for (const std::string prefix : {"te.", "te1.", "text_encoder."}) {
+            prefix_map[prefix] = starts_with(name, prefix + "model.") ? "text_encoders.llm." : "text_encoders.llm.model.";
+        }
+    }
+
     if (sd_version_is_unet(version)) {
         prefix_map["clip_l."] = "cond_stage_model.transformer.";
         prefix_map["clip_g."] = "cond_stage_model.1.transformer.";
     } else {
         prefix_map["clip_l."] = "text_encoders.clip_l.transformer.";
         prefix_map["clip_g."] = "text_encoders.clip_g.transformer.";
+    }
+
+    if (sd_version_is_sdxl(version)) {
+        if (starts_with(name, "te.1."))
+            name = "cond_stage_model.1.transformer." + name.substr(sizeof("te.1.") - 1);
+        else if (starts_with(name, "te.2."))
+            name = "cond_stage_model.1.transformer." + name.substr(sizeof("te.2.") - 1);
+        else if (starts_with(name, "text_encoder.2."))
+            name = "cond_stage_model.1.transformer." + name.substr(sizeof("text_encoder.2.") - 1);
     }
 
     replace_with_prefix_map(name, prefix_map);

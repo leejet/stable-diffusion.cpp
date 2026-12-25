@@ -1,12 +1,23 @@
 #version 450
 
 #extension GL_EXT_control_flow_attributes : require
+#include "rms_limits.h"
+
+#ifdef RMS_AFFINE
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+#ifdef INDEXED
+layout(binding = 6) readonly buffer I {
+    uint ids[];
+};
+#endif
 
 layout(constant_id = 0) const uint K         = 4096;
 layout(constant_id = 1) const bool AFFINE    = false;
 layout(constant_id = 2) const bool HAS_SHIFT = true;
 layout(constant_id = 3) const bool ROTATE    = true;
-layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = SD_RMS_THREADS, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) readonly buffer X {
     float data_x[];
 };
@@ -35,10 +46,11 @@ layout(push_constant) uniform parameter {
     float eps;
     uint k;
     uint w_offset;
+    uint table_stride, table_rows;
 }
 p;
 shared float values[K];
-shared vec2 sums[512];
+shared vec2 sums[SD_RMS_THREADS];
 
 uint quantize(float value, float inv_scale) {
     return uint(clamp(int(roundEven(value * inv_scale)), -127, 127)) & 0xffu;
@@ -48,7 +60,7 @@ uint quantize(float value, float inv_scale) {
 // Keep RMS arithmetic outside the scope of precise on the quantized output.
 float rms_row(uint row, uint tid) {
     float sum = 0.0;
-    [[unroll]] for (uint col = tid, iter = 0; iter < 12; col += 512, ++iter) {
+    [[unroll]] for (uint col = tid, iter = 0; iter < SD_RMS_ITERATIONS; col += SD_RMS_THREADS, ++iter) {
         float x = 0.0;
         if (col < p.k) {
             x           = data_x[p.x_offset + row * K + col];
@@ -56,16 +68,13 @@ float rms_row(uint row, uint tid) {
         }
         sum += x * x;
     }
-    sums[tid].x = sum;
+    // Keep the same reduction order as the subgroup RMSNorm kernel.
+    sum = subgroupAdd(sum);
+    if (subgroupElect())
+        sums[gl_SubgroupID].x = sum;
     barrier();
-    [[unroll]] for (uint stride = 256; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            sum += sums[tid + stride].x;
-            sums[tid].x = sum;
-        }
-        barrier();
-    }
-    return inversesqrt(sums[0].x / p.k + p.eps);
+    sum = subgroupAdd(gl_SubgroupInvocationID < gl_NumSubgroups ? sums[gl_SubgroupInvocationID].x : 0.0);
+    return inversesqrt(sum / p.k + p.eps);
 }
 
 float rms_weight(float scale, float value, float weight) {
@@ -81,7 +90,7 @@ void main() {
         float mean    = 0.0;
 #else
         vec2 sum = vec2(0.0);
-        [[unroll]] for (uint col = tid; col < K; col += 512) {
+        [[unroll]] for (uint col = tid; col < K; col += SD_RMS_THREADS) {
             const float x = data_x[p.x_offset + row * K + col];
             values[col]   = x;
             if (!AFFINE) {
@@ -94,7 +103,7 @@ void main() {
         if (!AFFINE) {
             sums[tid] = sum;
             barrier();
-            [[unroll]] for (uint stride = 256; stride > 0; stride >>= 1) {
+            [[unroll]] for (uint stride = SD_RMS_THREADS / 2; stride > 0; stride >>= 1) {
                 if (tid < stride)
                     sums[tid] += sums[tid + stride];
                 barrier();
@@ -105,27 +114,32 @@ void main() {
             inv_std              = inversesqrt(variance + p.eps);
         }
 #endif
-        [[unroll]] for (uint col = tid; col < K; col += 512) {
+#ifdef INDEXED
+        const uint offset = min(ids[row], p.table_rows - 1) * p.table_stride;
+#else
+        const uint offset = 0;
+#endif
+        [[unroll]] for (uint col = tid; col < K; col += SD_RMS_THREADS) {
             precise float value;
 #ifdef RMS_AFFINE
             values[col] = rms_weight(inv_std, values[col], data_w[p.w_offset + col]);
 #endif
             if (AFFINE) {
-                precise float modulated = values[col] * data_m[p.m_offset + col];
+                precise float modulated = values[col] * data_m[p.m_offset + offset + col];
                 value                   = values[col] + modulated;
                 if (HAS_SHIFT) {
-                    value += data_h[p.h_offset + col];
+                    value += data_h[p.h_offset + offset + col];
                 }
             } else {
                 value = (values[col] - mean) * inv_std;
-                value *= data_m[p.m_offset + col];
+                value *= data_m[p.m_offset + offset + col];
             }
             values[col] = ROTATE ? value * (1.0 / 16.0) : value;
         }
         barrier();
         if (ROTATE) {
             [[unroll]] for (uint stride = 1; stride < 256; stride *= 4) {
-                for (uint i = tid; i < K / 4; i += 512) {
+                for (uint i = tid; i < K / 4; i += SD_RMS_THREADS) {
                     const uint group          = i / 64;
                     const uint lane           = i % 64;
                     const uint base           = group * 256 + (lane / stride) * 4 * stride + lane % stride;
@@ -142,12 +156,12 @@ void main() {
             }
         }
         float maximum = 0.0;
-        [[unroll]] for (uint col = tid; col < K; col += 512) {
+        [[unroll]] for (uint col = tid; col < K; col += SD_RMS_THREADS) {
             maximum = max(maximum, abs(values[col]));
         }
         sums[tid].x = maximum;
         barrier();
-        [[unroll]] for (uint stride = 256; stride > 0; stride >>= 1) {
+        [[unroll]] for (uint stride = SD_RMS_THREADS / 2; stride > 0; stride >>= 1) {
             if (tid < stride) {
                 sums[tid].x = max(sums[tid].x, sums[tid + stride].x);
             }
@@ -158,7 +172,7 @@ void main() {
         if (tid == 0) {
             data_s[row] = scale;
         }
-        for (uint i = tid; i < K / 4; i += 512) {
+        for (uint i = tid; i < K / 4; i += SD_RMS_THREADS) {
             data_d[row * (K / 4) + i] = quantize(values[i * 4], inv_scale) | (quantize(values[i * 4 + 1], inv_scale) << 8) | (quantize(values[i * 4 + 2], inv_scale) << 16) | (quantize(values[i * 4 + 3], inv_scale) << 24);
         }
         barrier();

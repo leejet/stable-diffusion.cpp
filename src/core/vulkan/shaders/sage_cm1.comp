@@ -1,0 +1,547 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#if defined(NATIVE_FP8) && DEPTH == 16 && !defined(PROBE_FP8)
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#define FP8_K16
+#endif
+#ifdef NATIVE_FP8
+#extension GL_EXT_float_e4m3 : require
+#endif
+
+#define ACC(T) coopmat<T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define DOT ACC(int32_t)
+#define FP ACC(float)
+
+#if defined(PROBE) || defined(PROBE_FP8)
+layout(local_size_x = 32) in;
+layout(binding = 0, std430) writeonly buffer Result {
+    uint layouts[];
+};
+#ifdef PROBE_FP8
+shared uint8_t tags[2 * 16 * DEPTH];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint size = 16 * DEPTH;
+    for (uint i = lane; i < size; i += 32) {
+        tags[i]        = uint8_t(32 + i / DEPTH);
+        tags[i + size] = uint8_t(32 + i % DEPTH);
+    }
+    barrier();
+#if DEPTH == 32
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, DEPTH, gl_MatrixUseA> rows, cols;
+    const int order    = gl_CooperativeMatrixLayoutRowMajor;
+    const int kv_order = gl_CooperativeMatrixLayoutColumnMajor;
+    coopmat<int8_t, gl_ScopeSubgroup, DEPTH, 16, gl_MatrixUseB> kr, kc;
+    coopmat<floate4m3_t, gl_ScopeSubgroup, DEPTH, 16, gl_MatrixUseB> vr, vc;
+#else
+    coopmat<floate4m3_t, gl_ScopeSubgroup, DEPTH, 16, gl_MatrixUseB> rows, cols;
+    const int order    = gl_CooperativeMatrixLayoutColumnMajor;
+    const int kv_order = gl_CooperativeMatrixLayoutRowMajor;
+    coopmat<int8_t, gl_ScopeSubgroup, 16, DEPTH, gl_MatrixUseA> kr, kc;
+    coopmat<floate4m3_t, gl_ScopeSubgroup, 16, DEPTH, gl_MatrixUseA> vr, vc;
+#endif
+    coopMatLoad(rows, tags, 0, DEPTH, order);
+    coopMatLoad(cols, tags, size, DEPTH, order);
+    coopMatLoad(kr, tags, 0, DEPTH, kv_order);
+    coopMatLoad(kc, tags, size, DEPTH, kv_order);
+    coopMatLoad(vr, tags, 0, DEPTH, kv_order);
+    coopMatLoad(vc, tags, size, DEPTH, kv_order);
+    bool match_layout = rows.length() == DEPTH / 2;
+    bool match_kv     = kr.length() == rows.length() && vr.length() == rows.length();
+    for (uint i = 0; i < rows.length(); ++i) {
+#if DEPTH == 32
+        const uint row = lane / 4 + (i / 8) * 8;
+        const uint col = lane % 4 * 4 + i % 4 + (i / 4 % 2) * 16;
+#else
+        const uint row = lane % 16;
+        const uint col = lane / 16 * 8 + i;
+#endif
+        if (floate4m3BitsToUintEXT(rows[i]) != 32 + row || floate4m3BitsToUintEXT(cols[i]) != 32 + col)
+            match_layout = false;
+        if (i >= kr.length() || i >= vr.length() || uint(kr[i]) != 32 + row || uint(kc[i]) != 32 + col ||
+            floate4m3BitsToUintEXT(vr[i]) != 32 + row || floate4m3BitsToUintEXT(vc[i]) != 32 + col)
+            match_kv = false;
+    }
+    layouts[lane] = uint(match_layout) | (uint(match_kv) << 1);
+}
+#else
+shared int indices[256];
+shared float coords[256];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    for (uint i = lane; i < 256; i += 32) {
+        indices[i] = int(i);
+        coords[i]  = float(i);
+    }
+    barrier();
+    DOT a;
+    FP b;
+    coopMatLoad(a, indices, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, coords, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    uint bits = a.length() == 8 && b.length() == 8 ? 7 : 0;
+    for (int i = 0; i < a.length(); ++i) {
+        const int row = a[i] / 16;
+        const int col = a[i] % 16;
+        if (row != int(lane / 4) + (i / 4) * 8 || col != int(lane % 4) * 2 + i % 2 + (i / 2 % 2) * 8)
+            bits &= ~1u;
+        if (col != int(lane % 16) || row != int(lane / 16) * 8 + i)
+            bits &= ~2u;
+        if (col != int(lane % 16) || row != int(lane / 16) + 2 * i)
+            bits &= ~4u;
+        if (i >= b.length() || float(a[i]) != b[i])
+            bits = 0;
+    }
+    layouts[lane] = bits;
+}
+#endif
+#else
+#ifdef DIRECT_KV
+layout(local_size_x = 256) in;
+#else
+layout(local_size_x = 128) in;
+#endif
+layout(constant_id = 0) const uint D           = 128;
+layout(constant_id = 1) const bool INTERLEAVED = false;
+#ifdef NATIVE_FP8
+layout(constant_id = 2) const bool REGISTER_P = false;
+#else
+const bool REGISTER_P = false;
+#endif
+#ifdef FP8_K16
+layout(constant_id = 3) const bool PAIRED_KV = false;
+#else
+const bool PAIRED_KV = false;
+#endif
+layout(binding = 0, std430) readonly buffer Q {
+    uvec4 q[];
+};
+layout(binding = 1, std430) readonly buffer K {
+    uvec4 k[];
+};
+layout(binding = 2, std430) readonly buffer V {
+    uvec4 v[];
+};
+layout(binding = 3, std430) readonly buffer QS {
+    float q_scale[];
+};
+layout(binding = 4, std430) readonly buffer KS {
+    float k_scale[];
+};
+layout(binding = 5, std430) readonly buffer VS {
+    vec2 v_stats[];
+};
+layout(binding = 6, std430) readonly buffer Bias {
+    int correction[];
+};
+layout(binding = 7, std430) writeonly buffer Dst {
+    float dst[];
+};
+#ifdef FP8_K16
+layout(binding = 7, std430) writeonly buffer Dst4 {
+    vec4 dst4[];
+};
+#endif
+layout(push_constant) uniform Parameters {
+    uint dim, queries, keys, heads, queries_per_kv;
+    float scale, v_scale;
+}
+p;
+
+// Keep each query's reduction within four lanes on MMA and two on WMMA.
+// Transpose both products for the column-oriented WMMA accumulator.
+#if DEPTH == 32
+#define QUERY(T, N) coopmat<T, gl_ScopeSubgroup, 16, N, gl_MatrixUseA>
+#define KEY(T, N) coopmat<T, gl_ScopeSubgroup, N, 16, gl_MatrixUseB>
+#define MUL(A, B, C) coopMatMulAdd(A, B, C)
+#define Q_LAYOUT gl_CooperativeMatrixLayoutRowMajor
+#define K_LAYOUT gl_CooperativeMatrixLayoutColumnMajor
+const uint ROWS = 2;
+uint row_index(uint lane, uint r) {
+    return lane / 4 + r * 8;
+}
+uint column_index(uint lane, uint i) {
+    return lane % 4 * 2 + i % 2 + i / 2 * 8;
+}
+uint element(uint r, uint i) {
+    return r * 4 + i;
+}
+#else
+#define QUERY(T, N) coopmat<T, gl_ScopeSubgroup, N, 16, gl_MatrixUseB>
+#define KEY(T, N) coopmat<T, gl_ScopeSubgroup, 16, N, gl_MatrixUseA>
+#define MUL(A, B, C) coopMatMulAdd(B, A, C)
+#define Q_LAYOUT gl_CooperativeMatrixLayoutColumnMajor
+#define K_LAYOUT gl_CooperativeMatrixLayoutRowMajor
+const uint ROWS = 1;
+uint row_index(uint lane, uint r) {
+    return lane % 16;
+}
+uint column_index(uint lane, uint i) {
+    return INTERLEAVED ? lane / 16 + i * 2 : lane / 16 * 8 + i;
+}
+uint element(uint r, uint i) {
+    return i;
+}
+#endif
+
+const uint QK_VEC = D / 16;
+#ifdef INT8_PV
+#define VALUE int8_t
+#define PV_DEPTH DEPTH
+#elif defined(NATIVE_FP8)
+#define VALUE floate4m3_t
+#define PV_DEPTH DEPTH
+#else
+#define VALUE float16_t
+#define PV_DEPTH 16
+#endif
+#ifdef INT8_PV
+#define OUTPUT DOT
+#elif defined(HALF_ACC)
+#define OUTPUT ACC(float16_t)
+#else
+#define OUTPUT FP
+#endif
+const uint COLS = 8 / ROWS;
+#if defined(INT8_PV) || defined(NATIVE_FP8)
+const uint VEC = 4;
+#else
+const uint VEC = 8;
+#endif
+// K has 64 rows and transposed V has D. Reserve padding for the larger
+// row count so each row can shift cooperative loads by one bank group.
+shared uvec4 panel[D * VEC + (D < 64 ? 64 : D)];
+const uint PITCH = 64 + 64 / VEC;
+shared VALUE prob[4 * 16 * PITCH];
+
+float row_max(float x, uint lane) {
+#if DEPTH == 32
+    x = max(x, subgroupShuffle(x, lane ^ 1));
+    return max(x, subgroupShuffle(x, lane ^ 2));
+#else
+    return max(x, subgroupShuffle(x, lane ^ 16));
+#endif
+}
+
+void main() {
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint first = (gl_WorkGroupID.x * (gl_WorkGroupSize.x / 32) + gl_SubgroupID) * 16;
+    const uint plane = gl_WorkGroupID.y;
+    const uint kv    = plane / p.queries_per_kv;
+    const uint base  = plane * ((p.queries + 15) / 16 * 16);
+#ifdef DIRECT_KV
+    if (first >= p.queries)
+        return;
+    const uint qbase = base + first;
+#else
+    // Tail subgroups still participate in the workgroup barriers.
+    const uint qbase = base + min(first, (p.queries - 1) / 16 * 16);
+#endif
+    const uint tiles   = (p.keys + 63) / 64;
+    const uint scratch = gl_SubgroupID * 16 * PITCH;
+    QUERY(int8_t, DEPTH)
+    query[D / DEPTH];
+    [[unroll]] for (uint d = 0; d < D / DEPTH; ++d)
+        coopMatLoad(query[d], q, qbase * QK_VEC + d * (DEPTH / 16), QK_VEC, Q_LAYOUT);
+
+    float scale[ROWS], maximum[ROWS], sum[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        scale[r]   = q_scale[qbase + row_index(lane, r)] * (p.scale * 1.44269504089);
+        maximum[r] = -1.0 / 0.0;
+        sum[r]     = 0.0;
+    }
+    FP result[D / 16];
+    [[unroll]] for (uint d = 0; d < D / 16; ++d)
+        result[d] = FP(0);
+
+    for (uint tile = 0; tile < tiles; ++tile) {
+        const uint key = (kv * tiles + tile) * 64;
+#ifndef DIRECT_KV
+        barrier();
+        [[unroll]] for (uint j = 0; j < QK_VEC / 2; ++j) {
+            const uint idx = gl_LocalInvocationIndex + j * 128;
+            if (PAIRED_KV) {
+                panel[idx] = v[(kv * tiles + tile) * D * VEC + idx];
+                continue;
+            }
+            uint row = idx / QK_VEC;
+#if DEPTH == 32
+            // Match the accumulator's two pairs of keys to four consecutive FP8 inputs.
+            if (REGISTER_P)
+                row = (row & ~14u) | ((row & 12u) >> 1) | ((row & 2u) << 2);
+#endif
+            panel[row * (QK_VEC + 1) + idx % QK_VEC] = k[key * QK_VEC + idx];
+        }
+        if (!PAIRED_KV)
+            barrier();
+#endif
+        float scores[4][8];
+        // Interleave QK products to hide WMMA latency. With four or fewer depth
+        // steps the extra live accumulators cost as much as the stalls they avoid.
+        const uint group_size = PAIRED_KV && D > 4 * DEPTH ? 4 : 1;
+        [[unroll]] for (uint start = 0; start < 4; start += group_size) {
+            DOT dots[group_size];
+            [[unroll]] for (uint b = 0; b < group_size; ++b)
+                dots[b] = DOT(0);
+            [[unroll]] for (uint d = 0; d < D / DEPTH; ++d) {
+                [[unroll]] for (uint b = 0; b < group_size; ++b) {
+                    const uint t = start + b;
+                    KEY(int8_t, DEPTH)
+                    keys;
+#ifdef DIRECT_KV
+                    const uvec4 data = k[key * QK_VEC + (t * (D / DEPTH) + d) * 32 + lane];
+                    [[unroll]] for (uint j = 0; j < 16; ++j)
+                        keys[j] = int8_t(unpack8(data[j / 4])[j % 4]);
+#else
+                    if (PAIRED_KV) {
+                        const uvec4 data = k[key * QK_VEC + (t * (D / 32) + d / 2) * 32 + lane];
+                        [[unroll]] for (uint j = 0; j < 8; ++j)
+                            keys[j] = int8_t(unpack8(data[d % 2 * 2 + j / 4])[j % 4]);
+                    } else {
+                        coopMatLoad(keys, panel, t * 16 * (QK_VEC + 1) + d * (DEPTH / 16), QK_VEC + 1, K_LAYOUT);
+                    }
+#endif
+                    dots[b] = MUL(query[d], keys, dots[b]);
+                }
+            }
+            [[unroll]] for (uint b = 0; b < group_size; ++b) {
+                const uint t = start + b;
+                [[unroll]] for (uint i = 0; i < COLS; ++i) {
+                    const uint col = t * 16 + (DEPTH == 32 && REGISTER_P ? lane % 4 * 4 + i : column_index(lane, i));
+                    const float ks = k_scale[key + col];
+#if defined(FP8_K16) || defined(DIRECT_KV)
+                    const bool valid = true;
+#else
+                    const bool valid = DEPTH == 16 ? ks > 0.0 : tile * 64 + col < p.keys;
+#endif
+                    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                        const uint e      = element(r, i);
+                        const float score = float(dots[b][e]) * ks;
+                        scores[t][e]      = valid ? score : -1.0 / 0.0;
+                    }
+                }
+            }
+        }
+
+#ifdef DIRECT_KV
+        // Issue the loads before the tail branch to overlap them with softmax.
+        uvec4 values_packed[D / 16][2];
+        [[unroll]] for (uint d = 0; d < D / 16; ++d)
+            [[unroll]]
+            for (uint t = 0; t < 2; ++t)
+                values_packed[d][t] = v[(kv * tiles + tile) * D * VEC + (d * 2 + t) * 32 + lane];
+#else
+        if (!PAIRED_KV) {
+            barrier();
+            [[unroll]] for (uint j = 0; j < D * VEC / 128; ++j) {
+                const uint idx         = gl_LocalInvocationIndex + j * 128;
+                panel[idx + idx / VEC] = v[(kv * tiles + tile) * D * VEC + idx];
+            }
+        }
+#endif
+#if defined(FP8_K16) || defined(DIRECT_KV)
+        [[dont_flatten]] if (tile * 64 + 64 > p.keys) {
+            [[unroll]] for (uint t = 0; t < 4; ++t) {
+                [[unroll]] for (uint i = 0; i < COLS; ++i) {
+                    const uint col = DEPTH == 32 ? lane % 4 * 4 + i : column_index(lane, i);
+                    if (tile * 64 + t * 16 + col >= p.keys)
+                        [[unroll]]
+                        for (uint r = 0; r < ROWS; ++r)
+                            scores[t][element(r, i)] = -1.0 / 0.0;
+                }
+            }
+        }
+#endif
+        if (PAIRED_KV)
+            barrier();
+        QUERY(VALUE, PV_DEPTH)
+        probabilities[64 / PV_DEPTH];
+        float rescale[ROWS], weight[ROWS];
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            float peak = -1.0 / 0.0;
+            [[unroll]] for (uint t = 0; t < 4; ++t)
+                [[unroll]]
+                for (uint i = 0; i < COLS; ++i)
+                    peak = max(peak, scores[t][element(r, i)]);
+            peak             = row_max(peak * scale[r], lane);
+            const float high = max(maximum[r], peak);
+            rescale[r]       = exp2(maximum[r] - high);
+            maximum[r]       = high;
+#ifdef INT8_PV
+            // Normalize locally so an earlier large logit cannot zero an entire quantized tile.
+            const float origin = peak;
+            weight[r]          = exp2(peak - high);
+#else
+            const float origin = high;
+            weight[r]          = 1.0;
+#endif
+            float subtotal = 0.0;
+            [[unroll]] for (uint t = 0; t < 4; ++t) {
+#if defined(FP8_K16) || defined(DIRECT_KV)
+                [[unroll]] for (uint j = 0; j < COLS; j += 4) {
+                    vec4 logits;
+                    [[unroll]] for (uint i = 0; i < 4; ++i)
+                        logits[i] = scores[t][element(r, j + i)];
+                    const vec4 x           = exp2(fma(logits, vec4(scale[r]), vec4(-origin))) * 256.0;
+                    const fe4m3vec4 packed = fe4m3vec4(x);
+                    [[unroll]] for (uint i = 0; i < 4; ++i) {
+                        subtotal += x[i];
+#ifdef DIRECT_KV
+                        probabilities[t / 2][r * 8 + (t % 2) * 4 + i] = packed[i];
+#else
+                        if (REGISTER_P)
+                            probabilities[t][j + i] = packed[i];
+                        else
+                            prob[scratch + row_index(lane, r) * PITCH + t * 16 + column_index(lane, j + i)] = packed[i];
+#endif
+                    }
+                }
+#else
+                [[unroll]] for (uint i = 0; i < COLS; ++i) {
+                    float x = exp2(fma(scores[t][element(r, i)], scale[r], -origin));
+#ifdef INT8_PV
+                    x = min(255.0, roundEven(255.0 * x));
+#elif defined(NATIVE_FP8)
+                    x *= 256.0;
+#endif
+                    subtotal += x;
+                    const uint pos = scratch + row_index(lane, r) * PITCH + t * 16 + column_index(lane, i);
+#ifdef INT8_PV
+                    prob[pos] = int8_t(x - 128.0);
+#elif defined(NATIVE_FP8)
+                    if (REGISTER_P) {
+                        probabilities[t / 2][r * 8 + (t % 2) * 4 + i] = VALUE(x);
+                    } else {
+                        prob[pos] = VALUE(x);
+                    }
+#else
+                    prob[pos] = VALUE(x);
+#endif
+                }
+#endif
+            }
+            sum[r] = sum[r] * rescale[r] + subtotal * weight[r];
+        }
+#ifndef DIRECT_KV
+        if (!PAIRED_KV)
+            barrier();
+        if (!REGISTER_P) {
+            [[unroll]] for (uint t = 0; t < 64 / PV_DEPTH; ++t)
+                coopMatLoad(probabilities[t], prob, scratch + t * PV_DEPTH, PITCH, Q_LAYOUT);
+        }
+#endif
+
+#ifdef FP8_K16
+        FP partial[D / 16];
+#endif
+        [[unroll]] for (uint d = 0; d < D / 16; ++d) {
+            const uint channel = (kv * tiles + tile) * D + d * 16;
+            OUTPUT acc         = OUTPUT(0);
+            [[unroll]] for (uint t = 0; t < 64 / PV_DEPTH; ++t) {
+                KEY(VALUE, PV_DEPTH)
+                values;
+#ifdef DIRECT_KV
+                // Extract the vector before unpacking to avoid spilling the prefetched array.
+                const uvec4 data = values_packed[d][t];
+                [[unroll]] for (uint j = 0; j < 16; ++j)
+                    values[j] = uintBitsToFloate4m3EXT(unpack8(data[j / 4])[j % 4]);
+#else
+#ifdef FP8_K16
+                if (PAIRED_KV) {
+                    const uvec4 data = panel[(d * 2 + t / 2) * 32 + lane];
+                    [[unroll]] for (uint j = 0; j < 8; ++j)
+                        values[j] = uintBitsToFloate4m3EXT(unpack8(data[t % 2 * 2 + j / 4])[j % 4]);
+                } else
+#endif
+                    coopMatLoad(values, panel, d * 16 * (VEC + 1) + t * (PV_DEPTH * VEC / 64), VEC + 1, K_LAYOUT);
+#endif
+                acc = MUL(probabilities[t], values, acc);
+            }
+#ifdef FP8_K16
+            partial[d] = FP(acc);
+#else
+#ifdef HALF_ACC
+            FP partial_sum = FP(acc);
+#endif
+            [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+                [[unroll]] for (uint i = 0; i < COLS; ++i) {
+                    const uint e = element(r, i);
+#ifdef INT8_PV
+                    const float x = float(acc[e] + correction[channel + column_index(lane, i)]);
+#elif defined(HALF_ACC)
+                    const float x = partial_sum[e];
+#else
+                    const float x = acc[e];
+#endif
+                    result[d][e] = result[d][e] * rescale[r] + x * weight[r];
+                }
+            }
+#endif
+        }
+#ifdef FP8_K16
+        // Most key tiles leave the running maximum unchanged for the whole subgroup.
+        [[dont_flatten]] if (subgroupOr(uint(rescale[0] != 1.0)) == 0) {
+            [[unroll]] for (uint d = 0; d < D / 16; ++d)
+                result[d] += partial[d];
+        } else {
+            [[unroll]] for (uint d = 0; d < D / 16; ++d)
+                [[unroll]]
+                for (uint i = 0; i < COLS; ++i)
+                    result[d][i] = result[d][i] * rescale[0] + partial[d][i];
+        }
+#endif
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+#if DEPTH == 32
+        sum[r] += subgroupShuffle(sum[r], lane ^ 1);
+        sum[r] += subgroupShuffle(sum[r], lane ^ 2);
+#else
+        sum[r] += subgroupShuffle(sum[r], lane ^ 16);
+#endif
+        const uint row = first + row_index(lane, r);
+        if (row >= p.queries)
+            continue;
+        const uint out_base = ((plane / p.heads * p.queries + row) * p.heads + plane % p.heads) * p.dim;
+#ifdef FP8_K16
+        if (!INTERLEAVED && p.dim == D) {
+            [[unroll]] for (uint d = 0; d < D / 16; ++d) {
+                [[unroll]] for (uint j = 0; j < COLS; j += 4) {
+                    const uint channel = d * 16 + column_index(lane, j);
+                    vec4 out4;
+                    [[unroll]] for (uint i = 0; i < 4; ++i) {
+                        const vec2 s = v_stats[kv * D + channel + i];
+                        out4[i]      = result[d][j + i] / sum[r] * s.y + s.x;
+                    }
+                    dst4[(out_base + channel) / 4] = out4;
+                }
+            }
+            continue;
+        }
+#endif
+        [[unroll]] for (uint d = 0; d < D / 16; ++d) {
+            [[unroll]] for (uint i = 0; i < COLS; ++i) {
+                const uint channel = d * 16 + column_index(lane, i);
+                if (channel < p.dim) {
+                    float x = result[d][element(r, i)] / sum[r];
+#if defined(INT8_PV) || defined(NATIVE_FP8)
+                    const vec2 s = v_stats[kv * D + channel];
+                    x            = x * s.y + s.x;
+#else
+                    x /= p.v_scale;
+#endif
+                    dst[out_base + channel] = x;
+                }
+            }
+        }
+    }
+}
+#endif

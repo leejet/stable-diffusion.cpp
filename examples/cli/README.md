@@ -94,12 +94,12 @@ Image and video generation release each model after its last use as well,
 except for image batches (`-b` greater than 1), which keep models loaded across
 the batch.
 
-`--attn-type auto|flash|sage|int8|sol|spark|off` defaults to `auto`, selecting flash
-attention for each compute backend during context creation. `sage` and `int8`
+`--attn-type auto|flash|sage|sage1|sage2|sage2++|sage3|int8|sol|spark|off` defaults to `auto`, selecting flash
+attention for each compute backend during context creation. All SageAttention modes and `int8`
 (alias `i8`) use quantized attention in the diffusion model. `sol` enables
 Sol-Attn on compatible diffusion layers. See the
 [performance guide](../../docs/guides/performance.md#quantized-and-sparse-attention)
-for `spark`, `sage` and `int8` requirements and
+for `spark`, SageAttention and `int8` requirements and
 [Backend selection](../../docs/guides/backend.md#attention-type---attn-type) for
 probing behavior and the aliases `--flash-attn`, `--sage-attn`, `--fa`, and
 `--diffusion-fa`. Use module assignments such as `--attn-type auto,te=off,vae=flash`
@@ -206,8 +206,13 @@ environment to a [Hugging Face access token](https://huggingface.co/docs/hub/en/
 with read access to the repository. Use a `https://huggingface.co/` download URL.
 The token is sent to that HTTPS origin only.
 
-Set `--download-threads N` to control concurrency. Rerun the command to resume
-an interrupted download when the remote server supports byte ranges. Set
+Files download one at a time, and `--download-threads N` sets the number of
+connections for each file. A dropped connection resumes
+from the saved bytes. After two consecutive retries that save no new data, the
+download fails. Rerun the command to resume an interrupted download when the
+remote server supports byte ranges. Partial
+downloads are kept in a `.dgl-download-cache` directory next to the target,
+which is removed once it no longer holds any partial download. Set
 `HTTPS_PROXY` to an HTTP proxy URL such as `http://localhost:8080`, and use
 `NO_PROXY` for direct connections. Both variables accept lowercase spellings.
 Use `SSL_CERT_FILE` to specify a custom CA bundle.

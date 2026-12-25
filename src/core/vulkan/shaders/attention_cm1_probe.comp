@@ -1,0 +1,67 @@
+#version 460
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x_id = 0) in;
+layout(binding = 0, std430) writeonly buffer Result {
+    uint layout_bits[];
+};
+
+shared float16_t identity[256];
+shared float16_t pattern[256];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    for (uint i = lane; i < 256; i += gl_WorkGroupSize.x) {
+        identity[i] = float16_t(i / 16 == i % 16 ? 1 : 0);
+        pattern[i]  = float16_t(i + 1);
+    }
+    barrier();
+
+    // I * B gives unique, exactly representable values in both fragments.
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    coopMatLoad(a, identity, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, pattern, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+    c = coopMatMulAdd(a, b, c);
+
+    coopMatLoad(a, pattern, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    const uint start = (lane % 16) * 16 + 1;
+    if (gl_SubgroupSize == 64) {
+        const uint first = start + (lane / 16 % 2) * 8 + lane / 32 * 4;
+        bool matches     = a.length() == 4 && b.length() == 4 && c.length() == 4;
+        for (int i = 0; i < 4 && matches; ++i) {
+            const float expected = float(first + i);
+            matches              = float(a[i]) == expected && float(b[i]) == expected && c[i] == expected;
+        }
+        layout_bits[lane] = matches ? 64u : 0u;
+        return;
+    }
+
+    bool packed_a = a.length() == 8;
+    for (int i = 0; i < a.length(); ++i)
+        packed_a = packed_a && float(a[i]) == float(start + (lane / 16) * 8 + i);
+    bool packed_b = b.length() == 8, interleaved_b = packed_b, replicated_b = b.length() == 16;
+    bool packed_c = c.length() == 8, interleaved_c = packed_c;
+    for (int i = 0; i < b.length(); ++i) {
+        const float value = float(b[i]);
+        packed_b          = packed_b && value == float(start + (lane / 16) * 8 + i);
+        interleaved_b     = interleaved_b && value == float(start + lane / 16 + 2 * i);
+        replicated_b      = replicated_b && value == float(start + i);
+    }
+    for (int i = 0; i < c.length(); ++i) {
+        packed_c      = packed_c && c[i] == float(start + (lane / 16) * 8 + i);
+        interleaved_c = interleaved_c && c[i] == float(start + lane / 16 + 2 * i);
+    }
+    layout_bits[lane] = (packed_a ? 32u : 0u) |
+                        (packed_b ? 1u : interleaved_b ? 2u
+                                     : replicated_b    ? 4u
+                                                       : 0u) |
+                        (packed_c ? 8u : interleaved_c ? 16u
+                                                       : 0u);
+}

@@ -1249,6 +1249,9 @@ struct CompVisDenoiser : public Denoiser {
     }
 
     float t_to_sigma(float t) override {
+        // Schedules computed in float can land just outside [0, TIMESTEPS - 1]
+        // (e.g. 999 - step * i ending at -2e-5), which would index log_sigmas[-1].
+        t               = std::clamp(t, 0.0f, static_cast<float>(TIMESTEPS - 1));
         int low_idx     = static_cast<int>(std::floor(t));
         int high_idx    = static_cast<int>(std::ceil(t));
         float w         = t - static_cast<float>(low_idx);
@@ -1888,9 +1891,16 @@ static sd::Tensor<float> sample_euler(denoise_cb_t model,
         if (denoised_opt.pred.empty()) {
             return {};
         }
-        sd::Tensor<float> denoised = std::move(denoised_opt.pred);
-        sd::Tensor<float> d        = (x - denoised) / sigma;
-        x += d * (sigmas[i + 1] - sigma);
+        const auto& denoised = denoised_opt.pred;
+        const float dt       = sigmas[i + 1] - sigma;
+        if (denoised.shape() != x.shape()) {
+            x += ((x - denoised) / sigma) * dt;
+            continue;
+        }
+        sd::tensor_for_each(x.numel(), [&](int64_t j) {
+            const float d = (x.data()[j] - denoised.data()[j]) / sigma;
+            x.data()[j] += d * dt;
+        });
     }
     return x;
 }

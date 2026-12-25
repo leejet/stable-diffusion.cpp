@@ -60,8 +60,8 @@ namespace sd::dgl {
         auto argument     = optional("attn_type", Kind::String, "auto");
         argument.validate = [](const Value& value) {
             const auto type = trim(value.scalar.get_ref<const std::string&>());
-            if (type != "auto" && type != "flash" && type != "sage" && type != "int8" && type != "i8" && type != "sol" && type != "spark" && type != "off")
-                throw std::runtime_error("attn_type expects auto, flash, sage, int8 (i8), sol, spark, or off");
+            if (type != "auto" && type != "flash" && !sd_is_sage_attention(type) && type != "int8" && type != "i8" && type != "sol" && type != "spark" && type != "off")
+                throw std::runtime_error("attn_type expects auto, flash, sage, sage1, sage2, sage2++, sage3, int8 (i8), sol, spark, or off");
         };
         return argument;
     }
@@ -158,7 +158,7 @@ namespace sd::dgl {
         const auto start         = integer("start", 0, INT64_MAX);
         const auto scalar        = [](const char* name) { return required(name, Kind::Number); };
         registry["tensor::load"] = make_operation(
-            {required("path", Kind::String)}, {Kind::Tensor}, execute_load_tensor);
+            {required("path", Kind::String), optional("name", Kind::String)}, {Kind::Tensor}, execute_load_tensor);
         registry["tensor::save"] = make_operation(
             {required("path", Kind::String), required("tensor", Kind::Tensor)}, {Kind::String}, execute_save_tensor);
         registry["tensor::literal"] = make_operation(
@@ -662,7 +662,8 @@ namespace sd::dgl {
              number("scale", 0, 1000), start_sigma, end_sigma, std::move(start_step_fraction), std::move(stop_step_fraction)},
             {Kind::Predictor}, make_slg);
         registry["preview"] = make_operation(
-            {optional("decoder", Kind::VAE), optional("circular_x", Kind::Boolean, false), optional("circular_y", Kind::Boolean, false)},
+            {optional("decoder", Kind::VAE), optional("circular_x", Kind::Boolean, false), optional("circular_y", Kind::Boolean, false),
+             integer("downsample", 1, 8, 1)},
             {Kind::SamplingObserver}, make_preview);
         std::vector<std::string> sample_methods;
         for (int i = 0; i < SAMPLE_METHOD_COUNT; ++i)

@@ -140,7 +140,7 @@ namespace SD_CUDA_NAMESPACE {
             return x <= y ? y - x < ggml_nbytes(a) : x - y < ggml_nbytes(b);
         }
 
-        static ggml_status gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output, CUDAStream stream, bool tiled) {
+        ggml_status gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output, CUDAStream stream, bool tiled) {
 #ifdef SD_CUDA_BF16_CUTLASS
             if (tiled) {
                 const auto result = sd_cuda_bf16_gemm(w->data, input, static_cast<float*>(output), rows, w->ne[1], w->ne[0], stream);
@@ -160,13 +160,15 @@ namespace SD_CUDA_NAMESPACE {
             constexpr auto compute_type = HIPBLAS_R_32F;
 #endif
 #if HIP_VERSION >= 70000000 || defined(HIPBLAS_V2)
-            constexpr auto bf16_type = HIP_R_16BF, f32_type = HIP_R_32F;
+            const auto input_type   = w->type == GGML_TYPE_F16 ? HIP_R_16F : HIP_R_16BF;
+            constexpr auto f32_type = HIP_R_32F;
 #else
-            constexpr auto bf16_type = HIPBLAS_R_16B, f32_type = HIPBLAS_R_32F;
+            const auto input_type   = w->type == GGML_TYPE_F16 ? HIPBLAS_R_16F : HIPBLAS_R_16B;
+            constexpr auto f32_type = HIPBLAS_R_32F;
 #endif
             return hipblasGemmEx(static_cast<hipblasHandle_t>(handle), HIPBLAS_OP_T, HIPBLAS_OP_N,
                                  int(w->ne[1]), rows, int(w->ne[0]), &alpha,
-                                 w->data, bf16_type, int(w->ne[0]), input, bf16_type, int(w->ne[0]),
+                                 w->data, input_type, int(w->ne[0]), input, input_type, int(w->ne[0]),
                                  &beta, output, f32_type, int(w->ne[1]), compute_type, HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS
                        ? GGML_STATUS_SUCCESS
                        : GGML_STATUS_FAILED;

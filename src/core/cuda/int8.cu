@@ -1102,7 +1102,7 @@ namespace SD_CUDA_NAMESPACE {
             const auto stride = Swiglu ? p.n : hidden;
             kernel<<<unsigned(p.rows), threads, size_t(hidden) * sizeof(float), stream>>>(
                 gate, output, reinterpret_cast<float*>(output + hidden * p.padded), hidden, p.rows, hidden,
-                up, stride, stride, xs, ws, nullptr, 0.f, 1.f, 0.f, nullptr, nullptr);
+                up, stride, stride, xs, ws, nullptr, 0.f, 1.f, 0.f, nullptr, nullptr, nullptr, 0);
             return cuda_last_error();
         }
         static ggml_status execute_impl(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*, const SDI8Operation* w4op) {

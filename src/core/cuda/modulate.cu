@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "core/ggml_extensions.h"
+#include "core/indexed_modulation.h"
 #include "runtime.h"
 
 namespace SD_CUDA_NAMESPACE {
@@ -187,6 +188,50 @@ namespace SD_CUDA_NAMESPACE {
             return sd_ggml_modulate_describe(node);
         }
 
+        // Other projections can consume the same compact tables without an
+        // INT8 quantizer or CUTLASS epilogue. Never expand a gate to [tokens, width].
+        template <bool Residual>
+        static __global__ void indexed_rows(const float* x, const float* table, const int32_t* ids, const float* other, float* out, int64_t width, int64_t stride) {
+            const int64_t offset = int64_t(blockIdx.x) * width;
+            const int64_t params = int64_t(ids[blockIdx.x]) * stride;
+            for (int64_t col = threadIdx.x; col < width; col += blockDim.x) {
+                const float v     = x[offset + col];
+                const float p     = __fmul_rn(v, table[params + col]);
+                out[offset + col] = Residual ? __fadd_rn(other[offset + col], p)
+                                             : __fadd_rn(__fadd_rn(v, p), other[params + col]);
+            }
+        }
+
+        static ggml_status indexed_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+            ggml_ext_gpu_context context;
+            if (!cuda_context(e->backend, &context))
+                return GGML_STATUS_FAILED;
+            auto* dst          = nodes[0];
+            const bool gate    = ggml_ext_op_get(dst) == sd_ggml_indexed_modulation_op(true);
+            const auto* x      = dst->src[0];
+            const auto* table  = dst->src[1];
+            const auto* other  = dst->src[2];
+            const auto* ids    = dst->src[3];
+            bool alias         = false;
+            const auto address = reinterpret_cast<uintptr_t>(dst->data);
+            for (const auto* input : {x, table, ids, other}) {
+                const auto src = reinterpret_cast<uintptr_t>(input->data);
+                if (address == src && (input == x || (gate && input == other)))
+                    continue;
+                alias |= address < src + ggml_nbytes(input) && src < address + ggml_nbytes(dst);
+            }
+            if (alias && !e->workspace)
+                return GGML_STATUS_FAILED;
+            auto stream  = static_cast<CUDAStream>(context.stream);
+            auto* output = static_cast<float*>(alias ? ggml_backend_buffer_get_base(e->workspace) : dst->data);
+            auto kernel  = gate ? indexed_rows<true> : indexed_rows<false>;
+            kernel<<<unsigned(ggml_nrows(dst)), 256, 0, stream>>>(static_cast<const float*>(x->data), static_cast<const float*>(table->data),
+                                                                  static_cast<const int32_t*>(ids->data), static_cast<const float*>(other->data), output, dst->ne[0], table->nb[1] / sizeof(float));
+            if (cuda_last_error() != cuda_success || (alias && cuda_copy_async(dst->data, output, ggml_nbytes(dst), stream) != cuda_success))
+                return GGML_STATUS_FAILED;
+            return GGML_STATUS_SUCCESS;
+        }
+
         static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* bytes, void*) {
             *bytes = sd_ggml_modulate_workspace_size(nodes[0]);
             return GGML_STATUS_SUCCESS;
@@ -263,6 +308,14 @@ namespace SD_CUDA_NAMESPACE {
         desc.destroy              = sd_modulate::destroy;
         desc.execute              = sd_modulate::execute;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+
+        for (bool residual : {false, true}) {
+            desc.name      = residual ? "sd.indexed_residual." SD_CUDA_NAME ".v1" : "sd.indexed_modulate." SD_CUDA_NAME ".v1";
+            desc.custom_op = sd_ggml_indexed_modulation_op(residual);
+            desc.supports  = [](ggml_backend_dev_t, const ggml_tensor*, void*) { return true; };
+            desc.execute   = sd_modulate::indexed_execute;
+            GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+        }
 
         desc.name      = "sd.rms_modulate." SD_CUDA_NAME ".v1";
         desc.op        = GGML_OP_RMS_NORM;

@@ -1,0 +1,2 @@
+#define SD_RMS_THREADS 512
+#define SD_RMS_ITERATIONS 12

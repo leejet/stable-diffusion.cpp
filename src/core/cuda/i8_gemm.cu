@@ -74,12 +74,13 @@ namespace sd_i8_cutlass {
     }
 
     struct DeviceInfo {
-        int ordinal        = -1;
-        int major          = 0;
-        int minor          = 0;
-        int sms            = 0;
-        int threads_per_sm = 0;
-        size_t shared      = 0;
+        int ordinal          = -1;
+        int major            = 0;
+        int minor            = 0;
+        int sms              = 0;
+        int threads_per_sm   = 0;
+        size_t shared        = 0;
+        size_t shared_per_sm = 0;
     };
     static DeviceInfo device_info(ggml_backend_dev_t device) {
         static std::mutex mutex;
@@ -94,7 +95,8 @@ namespace sd_i8_cutlass {
         int ordinal          = query ? query(device) : -1;
         cudaDeviceProp props = {};
         if (ordinal >= 0 && cudaGetDeviceProperties(&props, ordinal) == cudaSuccess)
-            info = {ordinal, props.major, props.minor, props.multiProcessorCount, props.maxThreadsPerMultiProcessor, size_t(props.sharedMemPerBlockOptin)};
+            info = {ordinal, props.major, props.minor, props.multiProcessorCount, props.maxThreadsPerMultiProcessor,
+                    size_t(props.sharedMemPerBlockOptin), size_t(props.sharedMemPerMultiprocessor)};
         cache.emplace(device, info);
         return info;
     }
@@ -218,7 +220,7 @@ namespace sd_i8_cutlass {
         using Weight                 = std::conditional_t<PackedW4, cutlass::int4b_t, int8_t>;
         using Tile                   = typename Config::Tile;
         using Warp                   = typename Config::Warp;
-        using Swizzle                = std::conditional_t<StreamK, BandedStreamK, cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>>;
+        using Swizzle                = std::conditional_t<StreamK, BandedStreamK, cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<Config::kBand>>;
         using Map                    = cutlass::epilogue::threadblock::OutputTileThreadLayout<Tile, Warp, float, 4, 1>;
         using Col                    = cutlass::epilogue::threadblock::VisitorColBroadcast<Map, float, cute::Stride<cute::_1, cute::_0, int>>;
         using Row                    = cutlass::epilogue::threadblock::VisitorRowBroadcast<Map, float, cute::Stride<cute::_0, cute::_1, int>>;
@@ -301,7 +303,20 @@ namespace sd_i8_cutlass {
         size_t kernel_bytes = 0, scratch_offset = 0;
         int occupancy                                                                                                                                                  = 0;
         ggml_status (*launch)(Plan&, const int8_t*, const int8_t*, const float*, const float*, float*, void*, cudaStream_t, const int8_t*, const float*, const float*) = nullptr;
+        decltype(launch) fallback                                                                                                                                      = nullptr;
     };
+
+    using Wide = TileConfig<128, 256, 64, 4, 4>;
+
+    static bool full_waves(const Plan& p, int occupancy) {
+        const int64_t m     = (p.rows + Wide::Tile::kM - 1) / Wide::Tile::kM;
+        const int64_t n     = (p.n + Wide::Tile::kN - 1) / Wide::Tile::kN;
+        const int64_t wave  = int64_t(p.device.sms) * occupancy;
+        const int64_t tiles = m * n;
+        // Bound the cost of the last partial wave to 1/32 of the scheduled work.
+        return wave > 0 && tiles >= 16 * wave && tiles * 32 >= ((tiles + wave - 1) / wave) * wave * 31;
+    }
+
     template <class Types>
     static typename Types::Gemm::Arguments arguments(const Plan& p, const int8_t* x, const int8_t* w, const float* xs, const float* ws, float* out, const float* bias) {
         typename Types::ScaleW::Arguments scales = {{{}, {xs, 0.f, {}}, {}}, {ws, 0.f, {}}, {}};
@@ -335,6 +350,12 @@ namespace sd_i8_cutlass {
                                                                        sizeof(typename Kernel::SharedStorage), cudaOccupancyDisableCachingOverride) != cudaSuccess ||
                 p.occupancy <= 0)
                 return GGML_STATUS_FAILED;
+            if (p.fallback && !full_waves(p, p.occupancy)) {
+                p.launch    = p.fallback;
+                p.fallback  = nullptr;
+                p.occupancy = 0;
+                return p.launch(p, x, w, xs, ws, out, scratch, stream, up, up_scales, bias);
+            }
         }
         typename Kernel::Params params(args, p.device.sms, p.occupancy);
         if constexpr (Types::kSplit) {
@@ -386,7 +407,39 @@ namespace sd_i8_cutlass {
             return p.rows >= 8192 ? configure_kernel<GatedTypes<Config, true>>(p) : configure_kernel<GatedTypes<Config, false>>(p);
         return p.rows >= 8192 ? configure_kernel<DenseTypes<Config, true>>(p) : configure_kernel<DenseTypes<Config, false>>(p);
     }
+    template <class Types>
+    static bool configure_wide(Plan& p) {
+        using Kernel = typename Types::Kernel;
+        if (!configure_kernel<Types>(p))
+            return false;
+        // Graph measurement must not switch devices. Reserve Stream-K scratch only
+        // if the launch-time occupancy could change the choice of kernel.
+        const int max_blocks = std::min(p.device.threads_per_sm / Kernel::kThreadCount,
+                                        int(p.device.shared_per_sm / sizeof(typename Kernel::SharedStorage)));
+        for (int blocks = 2; blocks <= max_blocks; ++blocks) {
+            if (full_waves(p, blocks))
+                continue;
+            Plan stream = p;
+            if (!configure_tile<TileConfig<128, 256, 64>>(stream))
+                return false;
+            p.fallback     = stream.launch;
+            p.kernel_bytes = std::max(p.kernel_bytes, stream.kernel_bytes);
+            break;
+        }
+        return true;
+    }
     static bool configure(Plan& p) {
+        const auto tile = select_tile(p.rows, p.n, p.device.sms);
+        // Prefer column bands over Stream-K for wide expansions with enough
+        // independent work to keep the SMs busy without splitting K.
+        if (tile == TILE_128_256 && !p.split && !p.packed_w4 && p.rows >= 8192 &&
+            p.k >= 16 * Wide::Tile::kK && p.n >= 2 * p.k && p.n >= 8 * Wide::kBand * Wide::Tile::kN &&
+            full_waves(p, 1)) {
+            if (p.activation == SDI8GemmActivation::None && configure_wide<DenseTypes<Wide, false>>(p))
+                return true;
+            if (p.activation == SDI8GemmActivation::Swiglu && configure_wide<GatedTypes<Wide, false>>(p))
+                return true;
+        }
         // This SiTU shape fits two resident CTAs per SM with the narrower, three-stage tile on Ada.
         if (p.device.major == 8 && p.device.minor == 9 && p.activation == SDI8GemmActivation::Situ && !p.split &&
             p.rows >= 4096 && p.rows < 8192 && p.n == 16384 && p.k == 3072 &&
@@ -405,7 +458,6 @@ namespace sd_i8_cutlass {
             }
             return false;
         };
-        const auto tile = select_tile(p.rows, p.n, p.device.sms);
         if (try_tile(tile))
             return true;
         for (auto fallback : {TILE_128_256, TILE_128_128, TILE_64_128, TILE_16_128})

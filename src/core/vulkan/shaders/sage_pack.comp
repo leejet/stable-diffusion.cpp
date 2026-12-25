@@ -1,0 +1,216 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef NATIVE_FP8
+#extension GL_EXT_float_e4m3 : require
+#endif
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const bool HALF_INPUT = false;
+layout(constant_id = 1) const bool QUANTIZE   = false;
+layout(constant_id = 2) const uint D          = 128;
+
+layout(constant_id = 3) const uint KV_DEPTH = 0;
+
+layout(binding = 0, std430) readonly buffer Src {
+    float src[];
+};
+layout(binding = 0, std430) readonly buffer Src16 {
+    float16_t src16[];
+};
+#ifdef SPLIT_INPUT
+#ifdef STATS
+layout(binding = 2, std430)
+#else
+layout(binding = 4, std430)
+#endif
+    readonly buffer Second {
+    float second[];
+};
+#endif
+layout(push_constant) uniform Parameters {
+    uint dim, tokens, heads, offset;
+    uint token_stride, head_stride, batch_stride;
+    float v_scale;
+    float fp8_max;
+#ifdef SPLIT_INPUT
+    uint split, second_offset;
+#endif
+}
+p;
+
+float read_input(uint plane, uint token, uint channel) {
+#ifdef SPLIT_INPUT
+    if (token >= p.split)
+        return second[p.second_offset + plane * p.head_stride + (token - p.split) * p.token_stride + channel];
+#endif
+    const uint i = p.offset + plane / p.heads * p.batch_stride + plane % p.heads * p.head_stride +
+                   token * p.token_stride + channel;
+    return HALF_INPUT ? float(src16[i]) : src[i];
+}
+
+#extension GL_GOOGLE_include_directive : require
+#include "sage_quant.glsl"
+
+#ifdef STATS
+layout(binding = 1, std430) writeonly buffer Stats {
+    float stats[];
+};
+const uint CHANNELS = 32;
+const uint PARTS    = 256 / CHANNELS;
+shared vec3 partial[PARTS][CHANNELS];
+
+void main() {
+    const uint x       = gl_LocalInvocationIndex % CHANNELS;
+    const uint y       = gl_LocalInvocationIndex / CHANNELS;
+    const uint channel = gl_WorkGroupID.x * CHANNELS + x;
+    vec3 s             = vec3(0.0, -1.0 / 0.0, -1.0 / 0.0);
+    if (channel < p.dim) {
+        for (uint t = y; t < p.tokens; t += PARTS) {
+            const float v = read_input(gl_WorkGroupID.y, t, channel);
+            s.x += v;
+            if (QUANTIZE)
+                s.yz = max(s.yz, vec2(v, -v));
+        }
+    }
+    partial[y][x] = s;
+    barrier();
+    if (y == 0 && channel < p.dim) {
+        for (uint i = 1; i < PARTS; ++i) {
+            s.x += partial[i][x].x;
+            if (QUANTIZE)
+                s.yz = max(s.yz, partial[i][x].yz);
+        }
+        const float mean = quant_ratio(s.x, float(p.tokens));
+        const uint index = (gl_WorkGroupID.y * D + channel) * (QUANTIZE ? 2 : 1);
+        stats[index]     = QUANTIZE && p.fp8_max > 0.0 ? 0.0 : mean;
+        if (QUANTIZE) {
+            stats[index + 1] = p.fp8_max > 0.0 ? quant_ratio(max(1e-7, max(s.y, s.z)), p.fp8_max) : max(1e-12, max(s.y - mean, mean + s.z)) / 127.0;
+        }
+    }
+}
+#elif defined(PACK_V)
+layout(binding = 1, std430) readonly buffer Stats {
+    vec2 stats[];
+};
+layout(binding = 2, std430) writeonly buffer Values {
+    uint values[];
+};
+layout(binding = 2, std430) writeonly buffer Values16 {
+    float16_t values16[];
+};
+layout(binding = 3, std430) writeonly buffer Correction {
+    int correction[];
+};
+shared uint transposed[16][17];
+#ifndef NATIVE_FP8
+shared int sums[16][16];
+#endif
+
+void main() {
+    uint group = gl_WorkGroupID.x;
+    uint plane = gl_WorkGroupID.y;
+    if (p.head_stride < p.token_stride) {
+        // Visit adjacent heads together for token-major inputs, keeping batches separate.
+        const uint id = group + plane % p.heads * gl_NumWorkGroups.x;
+        group         = id / p.heads;
+        plane         = plane / p.heads * p.heads + id % p.heads;
+    }
+    const uint x       = gl_LocalInvocationIndex % 16;
+    const uint y       = gl_LocalInvocationIndex / 16;
+    const uint channel = group % (D / 16) * 16 + x;
+    const uint tile    = group / (D / 16);
+    const uint index   = (plane * ((p.tokens + 63) / 64) + tile) * D + channel;
+    const vec2 s       = QUANTIZE && channel < p.dim ? stats[plane * D + channel] : vec2(0.0, 1.0);
+    uint packed        = 0;
+    int sum            = 0;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint t   = tile * 64 + y * 4 + i;
+        const float v  = t < p.tokens && channel < p.dim ? read_input(plane, t, channel) : s.x;
+        const uint dst = index * 64 + y * 4 + i;
+#ifdef NATIVE_FP8
+        const uint b = uint(floate4m3BitsToUintEXT(floate4m3_t(clamp(quant_ratio(v, s.y), -448.0, 448.0))));
+        packed |= b << (8 * i);
+#else
+        if (QUANTIZE) {
+            const int q = int(roundEven((v - s.x) / s.y));
+            packed |= (uint(q) & 255u) << (8 * i);
+            sum += q;
+        } else {
+            values16[dst] = float16_t(v * p.v_scale);
+        }
+#endif
+    }
+    if (QUANTIZE) {
+        transposed[x][y] = packed;
+#ifndef NATIVE_FP8
+        sums[x][y] = sum;
+#endif
+        barrier();
+        uint dst = (index - x + y) * 16 + x;
+#ifdef NATIVE_FP8
+        if (KV_DEPTH == 16) {
+            // Each lane holds eight bytes from each of two adjacent WMMA fragments.
+            const uint lane = y + (x / 2 % 2) * 16;
+            dst             = (index - x) * 16 + x / 8 * 128 + lane * 4 + x / 4 % 2 * 2 + x % 2;
+        } else if (KV_DEPTH == 32) {
+            // Each 16x32 B fragment consists of 32 consecutive four-word lane records.
+            const uint fragment = (index - x) / 16 * 2 + x / 8;
+            const uint lane     = y % 8 * 4 + x % 4;
+            dst                 = (fragment * 32 + lane) * 4 + y / 8 * 2 + x / 4 % 2;
+        }
+#endif
+        values[dst] = transposed[y][x];
+#ifndef NATIVE_FP8
+        if (y == 0) {
+            for (uint i = 1; i < 16; ++i)
+                sum += sums[x][i];
+            // Signed cooperative matrices consume P - 128. Restore 128 * sum(V) once per tile.
+            correction[index] = 128 * sum;
+        }
+#endif
+    }
+}
+#else
+layout(binding = 1, std430) readonly buffer Means {
+    float means[];
+};
+layout(binding = 2, std430) writeonly buffer Rows {
+    int8_t rows[];
+};
+layout(binding = 3, std430) writeonly buffer Scales {
+    float scales[];
+};
+
+void main() {
+    const uint token = gl_WorkGroupID.x * 8 + gl_SubgroupID;
+    const uint plane = gl_WorkGroupID.y;
+    const uint row   = plane * (gl_NumWorkGroups.x * 8) + token;
+    const uint lane  = gl_SubgroupInvocationID;
+    float v[D / 32];
+    float peak = 1e-12;
+    [[unroll]] for (uint i = 0; i < D / 32; ++i) {
+        const uint c = lane + i * 32;
+        v[i]         = 0.0;
+        if (token < p.tokens && c < p.dim)
+            v[i] = read_input(plane, token, c) - (QUANTIZE ? means[plane * D + c] : 0.0);
+        peak = max(peak, abs(v[i]));
+    }
+    peak                      = subgroupMax(peak);
+    const float inverse_scale = quant_ratio(127.0, peak);
+    // The WMMA kernel recognizes padded keys by their zero scale. Even a
+    // real all-zero row has a positive scale from the peak floor.
+    if (lane == 0)
+        scales[row] = token < p.tokens ? quant_ratio(peak, 127.0) : 0.0;
+    [[unroll]] for (uint i = 0; i < D / 32; ++i) {
+        const uint col = lane + i * 32;
+        const uint dst = KV_DEPTH == 0 ? row * D + col : sage_key_index(row, lane, i, D / 32, KV_DEPTH);
+        rows[dst]      = int8_t(roundEven(v[i] * inverse_scale));
+    }
+}
+#endif
