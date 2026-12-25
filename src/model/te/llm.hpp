@@ -2975,7 +2975,7 @@ namespace LLM {
                 for (int token : tokens) {
                     const bool reference = reference_index < reference_embeds.size() &&
                                            reference_embeds[reference_index].first == result.expanded_length;
-                    const int count = reference ? static_cast<int>(reference_embeds[reference_index].second.shape()[1]) : 1;
+                    const int count      = reference ? static_cast<int>(reference_embeds[reference_index].second.shape()[1]) : 1;
                     if (count > max_length - result.expanded_length) {
                         LOG_ERROR("Multimodal prompt exceeds the %d-token context", max_length);
                         return false;
@@ -3054,7 +3054,7 @@ namespace LLM {
                     for (int64_t pixel = 0; pixel < int64_t(w) * h; ++pixel) {
                         float& value = image[pixel + int64_t(channel) * w * h];
                         value        = (std::clamp(value, 0.f, 1.f) - (qwen25 ? means[channel] : 0.5f)) /
-                                (qwen25 ? stds[channel] : 0.5f);
+                                       (qwen25 ? stds[channel] : 0.5f);
                     }
                 }
                 auto outputs = encode_image_outputs(n_threads, image, false);

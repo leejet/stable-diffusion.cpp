@@ -730,9 +730,9 @@ struct LLMEmbedder : public Conditioner {
         bool max_length_includes_template = false;
         auto system_prefix                = [&](const std::string& prefix) {
             auto format = version == VERSION_FLUX2      ? sd::prompt_templates::RoleFormat::Mistral
-                                         : sd_version_is_lens(version) ? sd::prompt_templates::RoleFormat::GPTOSS
-                                         : sd_version_is_pid(version)  ? sd::prompt_templates::RoleFormat::Gemma
-                                                                       : sd::prompt_templates::RoleFormat::ChatML;
+                          : sd_version_is_lens(version) ? sd::prompt_templates::RoleFormat::GPTOSS
+                          : sd_version_is_pid(version)  ? sd::prompt_templates::RoleFormat::Gemma
+                                                        : sd::prompt_templates::RoleFormat::ChatML;
             auto result = sd::prompt_templates::with_system(prefix, conditioner_params.system_prompt, format);
             if (result != prefix && !dynamic_template_crop) {
                 std::vector<int> before, after;
