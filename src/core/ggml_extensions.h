@@ -45,6 +45,9 @@ bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormPara
 ggml_ext_op_t sd_ggml_swiglu_bias_op();
 bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node);
 
+ggml_ext_op_t sd_ggml_audio_activation1d_op();
+bool sd_ggml_audio_activation1d_describe(const ggml_tensor* node);
+
 struct SDI8Attributes {
     int64_t shape[3];
     int32_t group_size;

@@ -2,6 +2,7 @@
 #define __SD_MODEL_VAE_LTX_AUDIO_VAE_HPP__
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -602,6 +603,9 @@ namespace LTXV {
         explicit SnakeBeta1D(int64_t channels)
             : channels(channels) {}
 
+        ggml_tensor* alpha_param() { return params["alpha"]; }
+        ggml_tensor* beta_param() { return params["beta"]; }
+
         void init_params(ggml_context* ctx,
                          const String2TensorStorage& tensor_storage_map = {},
                          const std::string prefix                       = "") override {
@@ -648,6 +652,29 @@ namespace LTXV {
             auto act         = std::dynamic_pointer_cast<SnakeBeta1D>(blocks["act"]);
             auto up_filter   = params["upsample.filter"];
             auto down_filter = params["downsample.lowpass.filter"];
+
+#ifndef SD_USE_UPSTREAM_GGML
+            static const bool fused_act1d = [] {
+                const char* v = std::getenv("SD_FUSED_AUDIO_ACT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (fused_act1d && ctx->backend && up_ratio == 2 && down_ratio == 2 &&
+                up_kernel_size == 12 && down_kernel_size == 12 &&
+                x->ne[2] == 1 && x->ne[3] == 1) {
+                sd_ggml_register_extensions(ctx->backend);
+                ggml_tensor* inputs[5] = {
+                    ggml_is_contiguous(x) ? x : ggml_cont(ctx->ggml_ctx, x),
+                    up_filter,
+                    down_filter,
+                    act->alpha_param(),
+                    act->beta_param(),
+                };
+                auto fused = ggml_ext_op_create(ctx->ggml_ctx, sd_ggml_audio_activation1d_op(), inputs, 5, nullptr);
+                if (fused && ggml_backend_supports_op(ctx->backend, fused)) {
+                    return fused;
+                }
+            }
+#endif
 
             int up_pad       = up_kernel_size / up_ratio - 1;
             int up_pad_left  = up_pad * up_ratio + (up_kernel_size - up_ratio) / 2;
