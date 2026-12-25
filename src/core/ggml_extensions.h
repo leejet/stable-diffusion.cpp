@@ -15,6 +15,10 @@ bool sd_ggml_modulate_describe(const ggml_tensor* node);
 
 size_t sd_ggml_modulate_workspace_size(const ggml_tensor* node);
 
+bool sd_ggml_supports_fused_swiglu(ggml_backend_dev_t device, const ggml_tensor* projected);
+
+bool sd_ggml_supports_attention_v_cast(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
+
 ggml_ext_op_t sd_ggml_rope_op();
 
 bool sd_ggml_rope_describe(const ggml_tensor* node);
@@ -159,13 +163,15 @@ ggml_ext_op_t sd_ggml_w4_op();
 
 bool sd_ggml_w4_describe(const ggml_tensor* node, SDW4Operation* operation);
 
-// AUTO selects among the SageAttention kernels for the device and never selects INT8.
+// AUTO selects the highest supported SageAttention version and never selects all-INT8.
 // INT8 is the explicit all-INT8 kernel (INT8 QK^T and u8 x s8 PV).
 enum ggml_sage_attn_mode {
     GGML_SAGE_ATTN_AUTO = 0,
     GGML_SAGE_ATTN_2,
     GGML_SAGE_ATTN_2_PLUS_PLUS,
     GGML_SAGE_ATTN_INT8,
+    GGML_SAGE_ATTN_1,
+    GGML_SAGE_ATTN_3,
 };
 
 // scale is the softmax scale. v_scale multiplies V before kernels that need an FP16 copy of

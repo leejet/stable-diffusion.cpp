@@ -4,14 +4,50 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#if defined(KEY_SUMS) || defined(PACK_KEY)
+layout(local_size_x = 256) in;
+#else
+layout(local_size_x = 128) in;
+#endif
 layout(binding = 0) readonly buffer X {
     float data_x[];
 };
+#ifdef SPLIT_INPUT
+#ifdef KEY_SUMS
+layout(binding = 4)
+#else
+layout(binding = 6)
+#endif
+    readonly buffer Second {
+    float second_x[];
+};
+#endif
 layout(binding = 1) readonly buffer PE {
     float data_pe[];
 };
-#ifdef CAST_F16
+#if defined(PACK_QUERY) || defined(PACK_KEY)
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "sage_quant.glsl"
+layout(binding = 2) writeonly buffer D {
+    int8_t data_d[];
+};
+layout(binding = 4) writeonly buffer Scales {
+    float scales[];
+};
+#ifdef PACK_KEY
+#ifdef SPLIT_INPUT
+const uint KV_DEPTH = 16;
+#else
+const uint KV_DEPTH = 32;
+#endif
+layout(binding = 5) readonly buffer Mean {
+    float means[];
+};
+#endif
+#elif defined(CAST_F16)
 layout(constant_id = 0) const bool apply_output_scale = false;
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -42,6 +78,11 @@ layout(push_constant) uniform parameter {
     float eps;
     uint w_offset;
     float output_scale;
+    uint dst_tokens;
+#ifdef SPLIT_INPUT
+    uint split;
+    uint second_offset;
+#endif
 }
 pc;
 
@@ -52,6 +93,102 @@ float shuffle_channel(vec4 values, uint channel) {
     return shuffled[channel / 32];
 }
 
+vec4 rotate_row(uint batch, uint head, uint token, uint lane) {
+    const uint base = pc.x_offset + head * pc.x_stride[1] + token * pc.x_stride[2] + batch * pc.x_stride[3];
+    vec4 x;
+#ifdef SPLIT_INPUT
+    if (token >= pc.split) {
+        const uint src = pc.second_offset + head * pc.x_stride[1] + (token - pc.split) * pc.x_stride[2];
+        x              = vec4(second_x[src + lane], second_x[src + lane + 32], second_x[src + lane + 64], second_x[src + lane + 96]);
+    } else
+#endif
+        x = vec4(data_x[base + lane], data_x[base + lane + 32], data_x[base + lane + 64], data_x[base + lane + 96]);
+    precise vec4 squares = x * x;
+    precise float sum    = (squares.x + squares.z) + (squares.y + squares.w);
+    [[unroll]] for (uint stride = 16; stride > 0; stride >>= 1) {
+        sum += subgroupShuffle(sum, lane ^ stride);
+    }
+    sum                   = subgroupShuffle(sum, 0);
+    const float scale     = inversesqrt(sum / 128.0 + pc.eps);
+    precise vec4 weighted = scale * x;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        weighted[i] *= data_w[pc.w_offset + lane + i * 32];
+    }
+    vec4 result;
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint col      = lane + i * 32;
+        precise float value = weighted[i];
+        if (pc.interleaved != 0) {
+            const float a = subgroupShuffle(value, lane & ~1u);
+            const float b = subgroupShuffle(value, lane | 1u);
+            if (col / 2 < pc.rot_half) {
+                const uint matrix = pc.pe_offset + (col / 2) * pc.pe_stride[2] + token * pc.pe_stride[3] + (col & 1u) * pc.pe_stride[1];
+                value             = a * data_pe[matrix] + b * data_pe[matrix + pc.pe_stride[0]];
+            }
+        } else {
+            const uint pair = col % pc.rot_half;
+            const float a   = shuffle_channel(weighted, pair);
+            const float b   = shuffle_channel(weighted, pair + pc.rot_half);
+            if (col < 2 * pc.rot_half) {
+                const uint matrix = pc.pe_offset + pair * pc.pe_stride[2] + token * pc.pe_stride[3];
+                const float c     = data_pe[matrix];
+                const float s     = data_pe[matrix + pc.pe_stride[1]];
+                value             = col < pc.rot_half ? a * c - b * s : a * s + b * c;
+            }
+        }
+        result[i] = value;
+    }
+    return result;
+}
+
+#ifdef KEY_SUMS
+// Preserve the eight strided FP32 sums from sage_stats. Each subgroup
+// rotates one token, then the first 128 lanes accumulate in token order.
+shared float tile[8][128];
+
+void main() {
+    const uint plane   = gl_WorkGroupID.y;
+    const uint part    = gl_WorkGroupID.x;
+    const uint channel = gl_LocalInvocationIndex;
+    precise float sum  = 0.0;
+    for (uint first = 0; first < pc.tokens; first += 64) {
+        const uint token = first + part + gl_SubgroupID * 8;
+        vec4 key         = vec4(0.0);
+        if (token < pc.tokens)
+            key = rotate_row(plane / pc.heads, plane % pc.heads, token, gl_SubgroupInvocationID);
+        [[unroll]] for (uint i = 0; i < 4; ++i)
+            tile[gl_SubgroupID][gl_SubgroupInvocationID + i * 32] = key[i];
+        barrier();
+        if (channel < 128) {
+            [[unroll]] for (uint i = 0; i < 8; ++i)
+                sum += tile[i][channel];
+        }
+        barrier();
+    }
+    if (channel < 128)
+        data_d[(plane * 8 + part) * 128 + channel] = sum;
+}
+#elif defined(PACK_KEY)
+void main() {
+    const uint plane = gl_WorkGroupID.y;
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint token = gl_WorkGroupID.x * 8 + gl_SubgroupID;
+    const uint row   = plane * pc.dst_tokens + token;
+    vec4 key         = vec4(0.0);
+    if (token < pc.tokens) {
+        key = rotate_row(plane / pc.heads, plane % pc.heads, token, lane);
+        [[unroll]] for (uint i = 0; i < 4; ++i)
+            key[i] -= means[plane * 128 + lane + i * 32];
+    }
+    const vec4 magnitude      = abs(key);
+    const float peak          = max(1e-12, subgroupMax(max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w))));
+    const float inverse_scale = quant_ratio(127.0, peak);
+    if (lane == 0)
+        scales[row] = token < pc.tokens ? quant_ratio(peak, 127.0) : 0.0;
+    [[unroll]] for (uint i = 0; i < 4; ++i)
+        data_d[sage_key_index(row, lane, i, 4, KV_DEPTH)] = int8_t(roundEven(key[i] * inverse_scale));
+}
+#else
 void main() {
     const uint head = gl_WorkGroupID.x * 4 + gl_SubgroupID;
     if (head >= pc.heads) {
@@ -61,51 +198,33 @@ void main() {
     const uint batches = pc.pairs / (64 * pc.heads * pc.tokens);
     for (uint batch = gl_WorkGroupID.z; batch < batches; batch += gl_NumWorkGroups.z) {
         for (uint token = gl_WorkGroupID.y; token < pc.tokens; token += gl_NumWorkGroups.y) {
-            const uint base      = pc.x_offset + head * pc.x_stride[1] + token * pc.x_stride[2] + batch * pc.x_stride[3];
-            vec4 x               = vec4(data_x[base + lane], data_x[base + lane + 32],
-                                        data_x[base + lane + 64], data_x[base + lane + 96]);
-            precise vec4 squares = x * x;
-            precise float sum    = (squares.x + squares.z) + (squares.y + squares.w);
-            [[unroll]] for (uint stride = 16; stride > 0; stride >>= 1) {
-                sum += subgroupShuffle(sum, lane ^ stride);
-            }
-            sum                   = subgroupShuffle(sum, 0);
-            const float scale     = inversesqrt(sum / 128.0 + pc.eps);
-            precise vec4 weighted = scale * x;
-            [[unroll]] for (uint i = 0; i < 4; ++i) {
-                weighted[i] *= data_w[pc.w_offset + lane + i * 32];
-            }
+            const vec4 result = rotate_row(batch, head, token, lane);
+            const uint row    = (batch * pc.heads + head) * pc.dst_tokens + token;
+#ifdef PACK_QUERY
+            const uint dst_row        = row + pc.dst_offset;
+            const vec4 magnitude      = abs(result);
+            const float peak          = max(1e-12, subgroupMax(max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w))));
+            const float inverse_scale = quant_ratio(127.0, peak);
+            if (lane == 0)
+                scales[dst_row] = quant_ratio(peak, 127.0);
+            [[unroll]] for (uint i = 0; i < 4; ++i)
+                data_d[dst_row * (2 * pc.half_dim) + lane + i * 32] = int8_t(roundEven(result[i] * inverse_scale));
+#else
             [[unroll]] for (uint i = 0; i < 4; ++i) {
                 const uint col      = lane + i * 32;
-                precise float value = weighted[i];
-                if (pc.interleaved != 0) {
-                    const float a = subgroupShuffle(value, lane & ~1u);
-                    const float b = subgroupShuffle(value, lane | 1u);
-                    if (col / 2 < pc.rot_half) {
-                        const uint matrix = pc.pe_offset + (col / 2) * pc.pe_stride[2] + token * pc.pe_stride[3] + (col & 1u) * pc.pe_stride[1];
-                        value             = a * data_pe[matrix] + b * data_pe[matrix + pc.pe_stride[0]];
-                    }
-                } else {
-                    const uint pair = col % pc.rot_half;
-                    const float a   = shuffle_channel(weighted, pair);
-                    const float b   = shuffle_channel(weighted, pair + pc.rot_half);
-                    if (col < 2 * pc.rot_half) {
-                        const uint matrix = pc.pe_offset + pair * pc.pe_stride[2] + token * pc.pe_stride[3];
-                        const float c     = data_pe[matrix];
-                        const float s     = data_pe[matrix + pc.pe_stride[1]];
-                        value             = col < pc.rot_half ? a * c - b * s : a * s + b * c;
-                    }
-                }
+                precise float value = result[i];
 #ifdef CAST_F16
                 if (apply_output_scale) {
                     value *= pc.output_scale;
                     value += 0.0;
                 }
-                data_d[pc.dst_offset + ((batch * pc.heads + head) * pc.tokens + token) * 128 + col] = float16_t(value);
+                data_d[pc.dst_offset + row * 128 + col] = float16_t(value);
 #else
-                data_d[pc.dst_offset + ((batch * pc.heads + head) * pc.tokens + token) * 128 + col] = value;
+                data_d[pc.dst_offset + row * 128 + col] = value;
 #endif
             }
+#endif
         }
     }
 }
+#endif

@@ -1,6 +1,11 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : enable
-#define BLOCK_SIZE 512
+#if USE_SUBGROUP_ADD
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+#include "rms_limits.h"
+#define BLOCK_SIZE SD_RMS_THREADS
 #define FLOAT_TYPE float
 #define D_TYPE float
 layout(local_size_x = BLOCK_SIZE) in;
@@ -19,12 +24,15 @@ layout(binding = 3) readonly buffer S {
 layout(binding = 4) readonly buffer H {
     float data_e[];
 };
+layout(binding = 5) readonly buffer I {
+    uint ids[];
+};
 layout(constant_id = 0) const bool has_shift   = true;
 layout(constant_id = 1) const bool do_multiply = true;
 layout(push_constant) uniform Parameters {
-    uint ne[4], stride[4], offsets[5];
+    uint ne[4], stride[4], offsets[6];
     float eps;
-    uint ne10;
+    uint ne10, table_stride, table_rows;
 }
 p;
 shared float sumsh[BLOCK_SIZE];
@@ -45,6 +53,8 @@ uint fastmod(uint a, uint b) {
     return a % b;
 }
 float modulate(float value, uint col) {
+    if (p.table_rows != 0)
+        col += min(ids[p.offsets[5] + gl_WorkGroupID.x], p.table_rows - 1) * p.table_stride;
     // Keep precise modulation from changing the native normalization's FMA contraction.
     modulation_input[gl_LocalInvocationIndex] = value;
     memoryBarrierShared();
@@ -86,6 +96,14 @@ void rms_norm(uint num_iters) {
                 sum += xi * xi;
             }
 
+#if USE_SUBGROUP_ADD
+            // Preserve the native Vulkan RMS reduction order for 512 threads in waves of 32 or 64.
+            sum = subgroupAdd(sum);
+            if (subgroupElect())
+                sumsh[gl_SubgroupID] = sum;
+            barrier();
+            sum = subgroupAdd(gl_SubgroupInvocationID < gl_NumSubgroups ? sumsh[gl_SubgroupInvocationID] : 0.0);
+#else
             sumsh[tid] = sum;
             // sum up partial sums and write back result
             barrier();
@@ -97,6 +115,7 @@ void rms_norm(uint num_iters) {
                 barrier();
             }
             sum = sumsh[0];
+#endif
 
             const FLOAT_TYPE mean  = sum / FLOAT_TYPE(ncols);
             const FLOAT_TYPE scale = inversesqrt(mean + FLOAT_TYPE(p.eps));
@@ -132,5 +151,5 @@ void rms_norm(uint num_iters) {
 }
 
 void main() {
-    rms_norm(8);
+    rms_norm(SD_RMS_ITERATIONS);
 }

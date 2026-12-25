@@ -13,6 +13,23 @@ namespace SD_CUDA_NAMESPACE {
         return v;
     }
 
+    // With a 96-channel rotary span the partner is 48 columns away, in the
+    // opposite half of the warp. The final 32 channels pass through unchanged.
+    static __device__ __forceinline__ void rotate_96(float* v, const float* pe, int lane) {
+        const bool low        = lane < 16;
+        const float partner[] = {cuda_shuffle_xor(low ? v[2] : v[1], 16),
+                                 cuda_shuffle_xor(low ? v[0] : v[2], 16),
+                                 cuda_shuffle_xor(low ? v[1] : v[0], 16)};
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int col  = j * 32 + lane;
+            const float* m = pe + 4 * (col < 48 ? col : col - 48);
+            const float c  = __fmul_rn(v[j], m[0]);
+            const float s  = __fmul_rn(partner[j], m[2]);
+            v[j]           = col < 48 ? __fsub_rn(c, s) : __fadd_rn(s, c);
+        }
+    }
+
     template <int D, bool interleaved, typename T, bool affine = true, int HiddenDim = 0, bool vector_norm = false>
     static __global__ __launch_bounds__(HiddenDim > 4096 ? 256 : HiddenDim ? HiddenDim / 4
                                                                            : 128) void rms_norm_mul_rope_apply_fused(const float* x,
@@ -27,7 +44,9 @@ namespace SD_CUDA_NAMESPACE {
                                                                                                                      int64_t nb3,
                                                                                                                      int rot_half,
                                                                                                                      float eps,
-                                                                                                                     float output_scale) {
+                                                                                                                     float output_scale,
+                                                                                                                     float* query_scales = nullptr) {
+        constexpr bool quantize_query   = std::is_same<T, int8_t>::value;
         const int lane                  = threadIdx.x;
         const int64_t head_count        = HiddenDim > 0 ? HiddenDim / D : heads;
         constexpr bool shared_positions = HiddenDim == 5120;
@@ -35,7 +54,12 @@ namespace SD_CUDA_NAMESPACE {
         int64_t first                   = int64_t(blockIdx.x) * blockDim.y + threadIdx.y;
         int64_t end                     = first + 1;
         float scale                     = 1.0f;
-        if constexpr (HiddenDim > 0) {
+        if constexpr (quantize_query) {
+            // Sage's per-thread Q scale covers tokens g, g+8, g+16, g+24 in each tile.
+            const int token = blockIdx.x / 8 * 32 + blockIdx.x % 8 + threadIdx.y * 8;
+            first           = int64_t(token) * heads + blockIdx.y;
+            end             = first + (token < tokens);
+        } else if constexpr (HiddenDim > 0) {
             constexpr int threads = HiddenDim > 4096 ? 1024 : HiddenDim / 4;
             constexpr int warps   = threads / 32;
             __shared__ float warp_sums[warps];
@@ -63,6 +87,7 @@ namespace SD_CUDA_NAMESPACE {
         } else if (first >= rows) {
             return;
         }
+        [[maybe_unused]] float query[D / 32] = {};
         for (int64_t row = first; row < end; row += HiddenDim > 0 ? physical_warps : 1) {
             const int64_t head      = row % head_count;
             const int64_t token     = HiddenDim > 0 ? int64_t(blockIdx.x) : (row / heads) % tokens;
@@ -73,7 +98,7 @@ namespace SD_CUDA_NAMESPACE {
             const int64_t out_row   = HiddenDim > 0 && !shared_positions && std::is_same<T, float>::value
                                           ? row
                                           : (batch * heads + head) * tokens + token;
-            T* out                  = dst + out_row * D;
+            [[maybe_unused]] T* out = dst + out_row * D;
             float v[D / 32], sums[8] = {};
             if constexpr (vector_norm) {
                 // Keep the same four-channel partial sums and warp reduction as native RMSNorm.
@@ -98,6 +123,15 @@ namespace SD_CUDA_NAMESPACE {
                     __fadd_rn(__fadd_rn(sums[1], sums[5]), __fadd_rn(sums[3], sums[7])));
                 scale = rsqrtf(sum / float(D) + eps);
             }
+            if constexpr (quantize_query && D == 128 && !interleaved) {
+                if (rot_half == 48) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        query[j] = __fmul_rn(__fmul_rn(scale, v[j]), weight_row[j * 32 + lane]);
+                    rotate_96(query, pe + position * 192, lane);
+                    continue;
+                }
+            }
 #pragma unroll
             for (int j = 0; j < D / 32; ++j) {
                 const int col     = j * 32 + lane;
@@ -121,10 +155,38 @@ namespace SD_CUDA_NAMESPACE {
                                               ? __fsub_rn(__fmul_rn(value, matrix.x), __fmul_rn(other, matrix.z))
                                               : __fadd_rn(__fmul_rn(other, matrix.z), __fmul_rn(value, matrix.x));
                 }
-                if constexpr (std::is_same<T, half>::value) {
+                if constexpr (quantize_query) {
+                    query[j] = rotated;
+                } else if constexpr (std::is_same<T, half>::value) {
                     out[col] = __float2half_rn(__fmul_rn(rotated, output_scale));
                 } else {
                     out[col] = rotated;
+                }
+            }
+        }
+        if constexpr (quantize_query) {
+            // Inactive tail warps contribute zero and must reach the barrier.
+            __shared__ float maxima[4];
+            float peak = 0.f;
+#pragma unroll
+            for (int j = 0; j < D / 32; ++j)
+                peak = fmaxf(peak, fabsf(query[j]));
+#pragma unroll
+            for (int mask = 16; mask; mask >>= 1)
+                peak = fmaxf(peak, cuda_shuffle_xor(peak, mask));
+            if (lane == 0)
+                maxima[threadIdx.y] = peak;
+            __syncthreads();
+            const float amax  = fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
+            const float scale = amax / 127.f + 1e-7f;
+            if (threadIdx.y == 0 && lane == 0)
+                query_scales[blockIdx.y * gridDim.x + blockIdx.x] = scale;
+            if (first < end) {
+                const int64_t offset = (blockIdx.y * tokens + first / heads) * D;
+#pragma unroll
+                for (int j = 0; j < D / 32; ++j) {
+                    const float value           = query[j] / scale;
+                    dst[offset + j * 32 + lane] = int8_t(__float2int_rz(value + copysignf(0.5f, value)));
                 }
             }
         }
@@ -179,7 +241,7 @@ namespace SD_CUDA_NAMESPACE {
         }
     }
 
-    static bool rope_interleaved(const ggml_tensor* rope) {
+    bool rope_interleaved(const ggml_tensor* rope) {
         int32_t value;
         std::memcpy(&value, ggml_ext_op_attributes(rope), sizeof(value));
         return value != 0;
@@ -287,7 +349,7 @@ namespace SD_CUDA_NAMESPACE {
         constexpr int warps = HiddenDim > 4096 ? 8 : HiddenDim / 128;
         kernel<<<static_cast<unsigned>(tokens), dim3(32, warps), 0, stream>>>(
             static_cast<const float*>(x->data), static_cast<const float*>(weight->data), static_cast<const float*>(pe->data), output,
-            heads, tokens, tokens * heads, HeadDim, HiddenDim, 0, HeadDim / 2, param_f32(nodes[0], 0), scale);
+            heads, tokens, tokens * heads, HeadDim, HiddenDim, 0, HeadDim / 2, param_f32(nodes[0], 0), scale, nullptr);
     }
 
     template <typename T>
@@ -388,6 +450,135 @@ namespace SD_CUDA_NAMESPACE {
         return rope_interleaved(nodes[2]) ? rms_rope_launch<float, true>(stream, nodes, static_cast<float*>(output), scale)
                                           : rms_rope_launch<float, false>(stream, nodes, static_cast<float*>(output), scale);
     }
+
+#if defined(SD_CUDA_VENDOR_CUDA)
+    struct SageKeyInput {
+        const float* x;
+        const float* weight;
+        const float* pe;
+        int64_t head_stride;
+        int64_t token_stride;
+        int tokens;
+        float eps;
+    };
+
+    static __device__ __forceinline__ void sage_load_key(const SageKeyInput& a, int token, float* v) {
+        const int lane   = threadIdx.x;
+        const float* row = a.x + blockIdx.y * a.head_stride + token * a.token_stride;
+        float sums[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[j]    = row[j * 32 + lane];
+            sums[j] = sd_warp_sum(__fmul_rn(v[j], v[j]));
+        }
+        const float sum   = __fadd_rn(__fadd_rn(sums[0], sums[2]), __fadd_rn(sums[1], sums[3]));
+        const float scale = rsqrtf(sum / 128.f + a.eps);
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            v[j] = __fmul_rn(__fmul_rn(scale, v[j]), a.weight[j * 32 + lane]);
+        rotate_96(v, a.pe + size_t(token) * 192, lane);
+    }
+
+    // Preserve the two alternating token sums and the chunk order of sage_kv_stats<128>.
+    static __global__ void sage_key_sums(SageKeyInput a, float* partial) {
+        const int per   = (a.tokens + gridDim.x - 1) / gridDim.x;
+        const int begin = blockIdx.x * per;
+        const int end   = min(a.tokens, begin + per);
+        float sums[4]   = {};
+#pragma unroll 4
+        for (int token = begin + threadIdx.y; token < end; token += 2) {
+            float v[4];
+            sage_load_key(a, token, v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                sums[j] += v[j];
+        }
+        const int offset = ((blockIdx.y * gridDim.x + blockIdx.x) * 2 + threadIdx.y) * 128;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            partial[offset + j * 32 + threadIdx.x] = sums[j];
+    }
+
+    static __global__ void sage_key_mean(const float* partial, float* mean, int chunks, int tokens) {
+        float sum = 0.f;
+        partial += blockIdx.x * chunks * 256 + threadIdx.x;
+        for (int i = 0; i < chunks; ++i, partial += 256)
+            sum += __fadd_rn(partial[0], partial[128]);
+        mean[blockIdx.x * 128 + threadIdx.x] = sum / tokens;
+    }
+
+    // Recompute the rotation in registers to avoid a global FP32 K intermediate.
+    static __global__ void sage_key_quantize(SageKeyInput a, const float* mean, int8_t* out, float* scales) {
+        const int lane   = threadIdx.x;
+        const int warp   = threadIdx.y;
+        const int first  = blockIdx.x / 4 * 64 + blockIdx.x % 4 * 2 + warp / 2 * 8 + warp % 2;
+        float keys[2][4] = {};
+        float peak       = 0.f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int token = first + i * 32;
+            if (token < a.tokens) {
+                sage_load_key(a, token, keys[i]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    keys[i][j] -= mean[blockIdx.y * 128 + j * 32 + lane];
+                    peak = fmaxf(peak, fabsf(keys[i][j]));
+                }
+            }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1)
+            peak = fmaxf(peak, cuda_shuffle_xor(peak, mask));
+        __shared__ float maxima[8];
+        if (!lane)
+            maxima[warp] = peak;
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            peak = fmaxf(peak, maxima[i]);
+        const float scale = peak / 127.f + 1e-7f;
+        if (!warp && !lane)
+            scales[blockIdx.y * gridDim.x + blockIdx.x] = scale;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int token = first + i * 32;
+            if (token < a.tokens) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float value                                          = keys[i][j] / scale;
+                    out[(blockIdx.y * a.tokens + token) * 128 + j * 32 + lane] = int8_t(__float2int_rz(value + copysignf(0.5f, value)));
+                }
+            }
+        }
+    }
+
+    CUDAError sage_key_rope_launch(CUDAStream stream, ggml_tensor* const* nodes, int8_t* output, float* scales, float* mean, float* partial, int chunks) {
+        const auto* x = nodes[0]->src[0];
+        const SageKeyInput a{static_cast<const float*>(x->data), static_cast<const float*>(nodes[1]->src[1]->data),
+                             static_cast<const float*>(nodes[2]->src[1]->data), int64_t(x->nb[1] / 4), int64_t(x->nb[2] / 4),
+                             int(x->ne[2]), param_f32(nodes[0], 0)};
+        const int heads = int(x->ne[1]);
+        sage_key_sums<<<dim3(chunks, heads), dim3(32, 2), 0, stream>>>(a, partial);
+        sage_key_mean<<<heads, 128, 0, stream>>>(partial, mean, chunks, a.tokens);
+        sage_key_quantize<<<dim3((a.tokens + 63) / 64 * 4, heads), dim3(32, 8), 0, stream>>>(a, mean, output, scales);
+        return cuda_last_error();
+    }
+
+    CUDAError sage_query_rope_launch(CUDAStream stream, ggml_tensor* const* nodes, int8_t* output, float* scales, bool vector_norm) {
+        const auto* x  = nodes[0]->src[0];
+        const auto* pe = nodes[2]->src[1];
+        const dim3 grid(unsigned((x->ne[2] + 127) / 128 * 32), unsigned(x->ne[1]));
+        const bool aligned = hidden_rope_aligned(x) && hidden_rope_aligned(nodes[1]->src[1]) &&
+                             x->nb[1] % 16 == 0 && x->nb[2] % 16 == 0;
+        auto kernel        = vector_norm && aligned ? rms_norm_mul_rope_apply_fused<128, false, int8_t, true, 0, true>
+                                                    : rms_norm_mul_rope_apply_fused<128, false, int8_t>;
+        kernel<<<grid, dim3(32, 4), 0, stream>>>(
+            static_cast<const float*>(x->data), static_cast<const float*>(nodes[1]->src[1]->data),
+            static_cast<const float*>(pe->data), output, x->ne[1], x->ne[2], ggml_nrows(x),
+            x->nb[1] / 4, x->nb[2] / 4, x->nb[3] / 4, int(pe->ne[2]), param_f32(nodes[0], 0), 1.f, scales);
+        return cuda_last_error();
+    }
+#endif
 
     static int rope_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
         static const bool disabled = [] {const char* value=std::getenv("GGML_CUDA_DISABLE_FUSION"); return value && std::atoi(value)!=0; }();
@@ -513,7 +704,7 @@ namespace SD_CUDA_NAMESPACE {
                                      : rms_norm_mul_rope_apply_fused<64, false, T, false>;
         kernel<<<static_cast<unsigned int>((rows + 3) / 4), dim3(32, 4), 0, stream>>>(
             static_cast<const float*>(x->data), nullptr, static_cast<const float*>(pe->data), output,
-            x->ne[1], x->ne[2], rows, x->nb[1] / 4, x->nb[2] / 4, x->nb[3] / 4, int(pe->ne[2]), param_f32(norm, 0), 1.f);
+            x->ne[1], x->ne[2], rows, x->nb[1] / 4, x->nb[2] / 4, x->nb[3] / 4, int(pe->ne[2]), param_f32(norm, 0), 1.f, nullptr);
         return cuda_last_error();
     }
 

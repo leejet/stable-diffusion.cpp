@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/alloc_status.h"
+#include "core/option_types.h"
 #include "ggml-backend.h"
 
 struct ggml_tensor;
@@ -40,8 +41,10 @@ struct DeviceMemoryRequest {
     PrefetchBuffer* prefetch_buffer = nullptr;
     // The caller has another fallback; a failure is not reported.
     bool quiet = false;
-    // The caller retries a failure with less work: it is still reported, but not logged as a warning.
+    // Report a failure without logging a warning.
     bool recoverable = false;
+    // A smaller retry is available before execution writes any results.
+    bool can_retry_with_less_work = false;
     // Making room for a demotion releases victims instead of copying them further.
     bool release_only = false;
     // Protected weights a reclaim may release because the caller loads them again; not counted as missing.
@@ -166,7 +169,7 @@ public:
     virtual std::shared_ptr<sd::ExecutionEngine> execution_engine();
     virtual sd::weights::Residency& residency() = 0;
 
-    virtual bool segmented_compute_enabled() const = 0;
+    virtual enum sd_segmented_compute_t segmented_compute_mode() const { return SD_SEGMENTED_COMPUTE_AUTO; }
     virtual bool prefetch_enabled() const          = 0;
     virtual size_t context_vram_limit(ggml_backend_t) const { return 0; }
 };

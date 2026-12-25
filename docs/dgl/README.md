@@ -37,7 +37,7 @@ See the [server guide](../../examples/server/README.md#dgl-editor).
 
 For a large video input, set `max_frames` on `video::load` to limit how many
 frames it decodes. See [video input formats and limits](../dgl.md#reading-video)
-and [NumPy tensor files](../dgl.md#tensor-files).
+and [NumPy and safetensors files](../dgl.md#tensor-files).
 
 ## Model examples
 
@@ -112,9 +112,10 @@ and [NumPy tensor files](../dgl.md#tensor-files).
 | Model guide | Scripts |
 | --- | --- |
 | [ADetailer](../models/adetailer.md) | [Refine an existing image](../../dgl-templates/adetailer/adetailer-existing-image.dgl) · [Generate and refine](../../dgl-templates/adetailer/adetailer-generated-image.dgl) |
+| [Comfy Tatami](../models/comfy_tatami.md) | [Estimate PBR maps](../../dgl-templates/comfy_tatami/comfy-tatami-pbr-maps.dgl) |
 | [ESRGAN and MoSR](../models/esrgan.md) | [Generate and upscale](../../dgl-templates/esrgan/sd1-5-txt2img-esrgan.dgl) · [Upscale an image](../../dgl-templates/esrgan/realesrgan-x4plus-anime-6b-upscale.dgl) |
 | [IP-Adapter](../models/ip_adapter.md) | [SD 1.5 Classic](../../dgl-templates/ip_adapter/ip-adapter-sd1-5.dgl) · [SDXL Classic](../../dgl-templates/ip_adapter/ip-adapter-sdxl.dgl) · [SD 1.5 Plus](../../dgl-templates/ip_adapter/ip-adapter-plus-sd1-5.dgl) · [SDXL with ControlNet](../../dgl-templates/ip_adapter/ip-adapter-sdxl-controlnet.dgl) |
-| [Kandinsky ImageSR 2.0](../models/kandinsky_imagesr.md) | [Upscale an image at 2× or 4×](../../dgl-templates/kandinsky_imagesr/upscale.dgl) |
+| [Kandinsky ImageSR 2.0](../models/kandinsky_imagesr.md) | Enhance at 1× or upscale by 2× or 4× with [4B](../../dgl-templates/kandinsky_imagesr/upscale.dgl) or [Flash 2B](../../dgl-templates/kandinsky_imagesr/flash-upscale.dgl) |
 | [LCM and LCM-LoRA](../models/lcm.md) | [LCM-LoRA with SD 1.5](../../dgl-templates/lcm/lcm-lora-sd1-5.dgl) |
 | [LoRA](../models/lora.md) | Generation scripts list LoRAs in `lora_paths` and `lora_strengths` (empty by default). |
 | [PhotoMaker](../models/photo_maker.md) | [PhotoMaker v1](../../dgl-templates/photo_maker/photomaker-v1-sdxl.dgl) · [PhotoMaker v2](../../dgl-templates/photo_maker/photomaker-v2-sdxl.dgl) |

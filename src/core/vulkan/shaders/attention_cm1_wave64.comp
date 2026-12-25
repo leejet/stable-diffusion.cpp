@@ -1,0 +1,167 @@
+#version 460
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint DIM  = 128;
+layout(constant_id = 1) const uint KEYS = 64;
+
+const uint CHANNEL_TILES = DIM / 16;
+const uint KEY_TILES     = KEYS / 16;
+layout(binding = 0, std430) readonly buffer Q {
+    vec4 q[];
+};
+layout(binding = 1, std430) readonly buffer K {
+    uvec2 k[];
+};
+layout(binding = 2, std430) readonly buffer V {
+    uvec2 v[];
+};
+layout(binding = 3, std430) writeonly buffer D {
+    vec4 dst[];
+};
+layout(push_constant) uniform Parameters {
+    uint queries, keys, queries_per_kv;
+    float scale;
+    uint mask_stride, mask_heads;
+    float output_scale;
+}
+p;
+
+#define A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+void load_fragment(out A fragment, uvec2 data) {
+    [[unroll]] for (int i = 0; i < 2; ++i) {
+        const f16vec2 pair  = unpackFloat2x16(data[i]);
+        fragment[2 * i]     = pair.x;
+        fragment[2 * i + 1] = pair.y;
+    }
+}
+
+void main() {
+    // Wave64 stores four consecutive channels per lane in the order 0, 8, 4, 12.
+    const uint lane      = gl_SubgroupInvocationID;
+    const uint half_tile = (lane / 16 % 2) * 2;
+    const uint part      = half_tile + lane / 32;
+    const uint head      = gl_WorkGroupID.y;
+    const uint kv        = head / p.queries_per_kv;
+    const uint start     = gl_WorkGroupID.x * 128 + gl_SubgroupID * 32;
+    const uint row0      = start + lane % 16;
+    if (start >= p.queries)
+        return;
+
+    // Both query tiles reuse each K and V fragment within the subgroup.
+    B query[2][CHANNEL_TILES];
+    C result[2][CHANNEL_TILES];
+    float maximum[2], sum[2];
+    [[unroll]] for (uint r = 0; r < 2; ++r) {
+        maximum[r]       = -1.0 / 0.0;
+        sum[r]           = 0.0;
+        const uint qbase = (head * p.queries + min(row0 + r * 16, p.queries - 1)) * (DIM / 4);
+        [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
+            result[r][d]    = C(0);
+            const vec4 data = q[qbase + d * 4 + part];
+            [[unroll]] for (int i = 0; i < 4; ++i)
+                query[r][d][i] = float16_t(data[i]);
+        }
+    }
+
+    for (uint base = 0; base < p.keys; base += KEYS) {
+        const uint tile = kv * ((p.keys + KEYS - 1) / KEYS) + base / KEYS;
+        // Add the high lane bit last to keep the packed K/V address calculation cheap on RADV.
+        const uint offset = tile * (CHANNEL_TILES * KEY_TILES * 64) + lane % 16 * 4 + half_tile + lane / 32;
+        C scores[2][KEY_TILES];
+        [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+            scores[0][t] = C(0);
+            scores[1][t] = C(0);
+        }
+        [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
+            [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+                A keys;
+                load_fragment(keys, k[offset + (d * KEY_TILES + t) * 64]);
+                [[unroll]] for (uint r = 0; r < 2; ++r)
+                    scores[r][t] = coopMatMulAdd(keys, query[r][d], scores[r][t]);
+            }
+        }
+
+        float rescale[2];
+        [[unroll]] for (uint r = 0; r < 2; ++r) {
+            [[unroll]] for (uint t = 0; t < KEY_TILES; ++t)
+                scores[r][t] *= p.scale * 1.44269504089;
+            if (base + KEYS > p.keys) {
+                [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+                    [[unroll]] for (uint i = 0; i < 4; ++i) {
+                        if (base + t * 16 + part * 4 + i >= p.keys)
+                            scores[r][t][i] = -1.0 / 0.0;
+                    }
+                }
+            }
+            float high = maximum[r];
+            [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+                [[unroll]] for (uint i = 0; i < 4; ++i)
+                    high = max(high, scores[r][t][i]);
+            }
+            high       = max(high, subgroupShuffle(high, lane ^ 16));
+            high       = max(high, subgroupShuffle(high, lane ^ 32));
+            rescale[r] = exp2(maximum[r] - high);
+            maximum[r] = high;
+        }
+
+        B probabilities[2][KEY_TILES];
+        [[unroll]] for (uint r = 0; r < 2; ++r) {
+            float subtotal = 0.0;
+            [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+                // Relay the running sum between half-waves to preserve Wave32 addition order.
+                // Lanes 0-31 add the first four terms, then lanes 32-63 complete each group of eight.
+                subtotal = subgroupShuffle(subtotal, lane ^ 32);
+                float prob[4];
+                [[unroll]] for (uint i = 0; i < 4; ++i) {
+                    prob[i] = exp2(scores[r][t][i] - maximum[r]);
+                    subtotal += prob[i];
+                    probabilities[r][t][i] = float16_t(prob[i]);
+                }
+                subtotal = subgroupShuffle(subtotal, lane ^ 32);
+                [[unroll]] for (uint i = 0; i < 4; ++i)
+                    subtotal += prob[i];
+            }
+            subtotal += subgroupShuffle(subtotal, lane ^ 16);
+            sum[r] = fma(sum[r], rescale[r], subtotal);
+        }
+        [[unroll]] for (uint r = 0; r < 2; ++r) {
+            if (subgroupMax(uint(rescale[r] != 1.0)) != 0) {
+                [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d)
+                    result[r][d] *= rescale[r];
+            }
+        }
+        [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
+            [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+                A values;
+                load_fragment(values, v[offset + (d * KEY_TILES + t) * 64]);
+                [[unroll]] for (uint r = 0; r < 2; ++r)
+                    result[r][d] = coopMatMulAdd(values, probabilities[r][t], result[r][d]);
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < 2; ++r) {
+        // Only the upper half has the ordered sum. Broadcast it before any tail lanes exit.
+        sum[r]         = subgroupShuffle(sum[r], lane | 32);
+        const uint row = row0 + r * 16;
+        if (row < p.queries) {
+            const uint out_base = (row * gl_NumWorkGroups.y + head) * (DIM / 4) + part;
+            [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
+                vec4 value;
+                [[unroll]] for (uint i = 0; i < 4; ++i)
+                    value[i] = result[r][d][i];
+                dst[out_base + d * 4] = (value / sum[r]) * p.output_scale;
+            }
+        }
+    }
+}

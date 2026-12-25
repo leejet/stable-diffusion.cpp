@@ -12,6 +12,10 @@
 
 namespace SD_CUDA_NAMESPACE {
 #if defined(SD_CUDA_VENDOR_HIP)
+    namespace sd_bf16 {
+        ggml_status gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output, CUDAStream stream, bool tiled);
+    }
+
     using CUDABFloat16  = __hip_bfloat16;
     using CUDABFloat162 = __hip_bfloat162;
 #elif defined(SD_CUDA_VENDOR_MUSA)

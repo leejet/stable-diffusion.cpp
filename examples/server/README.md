@@ -58,7 +58,7 @@ To start the executable directly, run from the repository root:
 
 The Windows path above is for a Visual Studio Release build. Adjust the path
 for another build configuration or an extracted release archive. Open
-<http://127.0.0.1:1234/> after the server starts, and keep the server running
+<http://127.0.0.1:8368/> after the server starts, and keep the server running
 while using the browser.
 
 ### Select a model
@@ -523,7 +523,17 @@ For example, run this Z-Image Turbo configuration from the build directory:
 `-v` enables verbose logging, and `--cfg-scale 1.0` sets the default CFG scale.
 
 The model specified on the command line is the initial model for API clients.
-Its components load when needed. The UI offers **Current server model** with
+By default, the server checks the model family before listening and loads
+components on demand. Add `--eager-load` to load the startup model's components
+before opening the listening socket. A loading error stops startup. This lets
+gateways wait for startup loading to finish by polling `/sdcpp/v1/capabilities`.
+Allow enough time for a cold start in the gateway's timeout.
+
+Preloading skips inference and respects the [memory budgets](../../docs/guides/backend.md).
+Weights that do not fit can still load on first use. Without `--model` or
+`--diffusion-model`, the server starts without preloading a model.
+
+The UI offers **Current server model** with
 generation defaults and controls for the active configuration. Generating with
 a catalog recipe makes that selection the current model.
 
@@ -643,12 +653,15 @@ configured defaults.
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--listen-ip <ip>` | `127.0.0.1` | Server listen address, or a Unix domain socket path ending in `.sock` |
-| `--listen-port <port>` | `1234` | Server listen port (ignored for Unix domain sockets) |
+| `--listen-port <port>` | `8368` | Server listen port (ignored for Unix domain sockets) |
 | `--dgl-dir <path>` | `dgl` | Script directory for the DGL editor |
 | `--output-dir <path>` | `output` | Directory for DGL writes and output previews |
 | `--no-media-view` | Off | Disable the media view endpoint |
 | `--max-pending-jobs <count>` | `64` | Maximum async jobs queued or generating |
 | `--completed-ttl-seconds <seconds>` | `600` | Retention time for completed async jobs |
+
+The default port `8368` comes from concatenating the decimal ASCII codes for
+`S` (`83`) and `D` (`68`).
 
 To serve over a Unix domain socket, pass a path ending in `.sock`, for example
 `--listen-ip /tmp/sd.sock`, and connect with

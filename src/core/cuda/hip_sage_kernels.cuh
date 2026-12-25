@@ -1,0 +1,537 @@
+#ifndef __SD_CORE_CUDA_HIP_SAGE_KERNELS_CUH__
+#define __SD_CORE_CUDA_HIP_SAGE_KERNELS_CUH__
+
+#include "sageattention/hip/attn_fp16.cuh"
+#include "sageattention/hip/attn_fp8.cuh"
+
+#include <algorithm>
+#include <type_traits>
+
+namespace sd_hip::sage {
+    struct Input {
+        const void* data;
+        size_t token, head, batch;
+        bool f16;
+
+        __device__ size_t offset(int plane, int heads, int row, int channel) const {
+            return (plane / heads) * batch + (plane % heads) * head + row * token + channel;
+        }
+
+        __device__ float load(int plane, int heads, int row, int channel) const {
+            const size_t index = offset(plane, heads, row, channel);
+            return f16 ? float(static_cast<const _Float16*>(data)[index]) : static_cast<const float*>(data)[index];
+        }
+    };
+
+    struct Problem {
+        Input q, k, v;
+        float* out;
+        int dim, lq, lk, hq, hk, batch;
+        float scale, v_scale;
+    };
+
+    struct Workspace {
+        int8_t *q, *k;
+        void* v;
+        float *q_scale, *k_scale, *k_mean, *v_scale, *v_mean;
+        size_t size = 0;
+
+        Workspace(const Problem& p, Kernel kernel, char* base = nullptr) {
+            const size_t d  = p.dim <= 64 ? 64 : 128;
+            const size_t nq = size_t((p.lq + 15) / 16) * 16 * p.hq * p.batch;
+            const size_t nk = size_t((p.lk + 63) / 64) * 64 * p.hk * p.batch;
+            const size_t nc = d * p.hk * p.batch;
+            auto reserve    = [&](size_t bytes) {
+                char* ptr = base ? base + size : nullptr;
+                size += (bytes + 255) & ~size_t(255);
+                return ptr;
+            };
+            q       = reinterpret_cast<int8_t*>(reserve(nq * d));
+            k       = reinterpret_cast<int8_t*>(reserve(nk * d));
+            v       = reserve(nk * d * (kernel == Kernel::FP16 ? 2 : 1));
+            q_scale = reinterpret_cast<float*>(reserve(nq * sizeof(float)));
+            k_scale = reinterpret_cast<float*>(reserve(nk * sizeof(float)));
+            k_mean  = reinterpret_cast<float*>(reserve(nc * sizeof(float)));
+            v_scale = kernel == Kernel::FP16 ? nullptr : reinterpret_cast<float*>(reserve(nc * sizeof(float)));
+            v_mean  = kernel == Kernel::INT8 ? reinterpret_cast<float*>(reserve(nc * sizeof(float))) : nullptr;
+        }
+    };
+
+    static constexpr int chunk_size = 512;
+
+    template <Kernel Mode>
+    static __device__ void store_stats(Workspace w, int dst, int length, bool key, float sum, float lo, float hi) {
+        const float mean = sum / length;
+        if (key) {
+            w.k_mean[dst] = mean;
+        } else if constexpr (Mode == Kernel::INT8) {
+            w.v_mean[dst]  = mean;
+            w.v_scale[dst] = fmaxf(1e-12f, fmaxf(hi - mean, mean - lo)) / 127.f;
+        } else {
+            w.v_scale[dst] = fmaxf(1e-12f, fmaxf(hi, -lo)) / 448.f;
+        }
+    }
+
+    template <int D, Kernel Mode>
+    static __global__ void channel_stats(Problem p, Workspace w, int first = 0) {
+        const int plane = blockIdx.y;
+        const int chunk = blockIdx.x / (D / 32);
+        const int c     = blockIdx.x % (D / 32) * 32 + threadIdx.x % 32;
+        const int dst   = plane * D + c;
+        const bool key  = blockIdx.z == 0;
+        float sum = 0.f, lo = INFINITY, hi = -INFINITY;
+        if (c < p.dim) {
+            const Input input = key ? p.k : p.v;
+            const int end     = min(p.lk, (chunk + 1) * chunk_size);
+#pragma unroll 4
+            for (int i = chunk * chunk_size + threadIdx.x / 32; i < end; i += 8) {
+                const float x = input.load(first + plane, p.hk, i, c);
+                sum += x;
+                lo = fminf(lo, x);
+                hi = fmaxf(hi, x);
+            }
+        } else {
+            lo = hi = 0.f;
+        }
+        __shared__ float partial[3][256];
+        const int tid   = threadIdx.x;
+        partial[0][tid] = sum;
+        partial[1][tid] = lo;
+        partial[2][tid] = hi;
+#pragma unroll
+        for (int step = 128; step >= 32; step /= 2) {
+            __syncthreads();
+            if (tid < step) {
+                partial[0][tid] += partial[0][tid + step];
+                partial[1][tid] = fminf(partial[1][tid], partial[1][tid + step]);
+                partial[2][tid] = fmaxf(partial[2][tid], partial[2][tid + step]);
+            }
+        }
+        if (tid < 32) {
+            if (p.lk <= chunk_size) {
+                store_stats<Mode>(w, dst, p.lk, key, partial[0][tid], partial[1][tid], partial[2][tid]);
+            } else {
+                // Before packing K, its buffer has room for four FP32 statistics
+                // per channel per chunk, including a partial final chunk.
+                const int index = (plane * (gridDim.x / (D / 32)) + chunk) * 4 * D + c;
+                auto* scratch   = reinterpret_cast<float*>(w.k) + index;
+                if (key) {
+                    scratch[0] = partial[0][tid];
+                } else {
+                    scratch[D]     = partial[0][tid];
+                    scratch[2 * D] = partial[1][tid];
+                    scratch[3 * D] = partial[2][tid];
+                }
+            }
+        }
+    }
+
+    template <int D, Kernel Mode>
+    static __global__ void reduce_stats(Problem p, Workspace w, int chunks) {
+        const int dst = blockIdx.x * D + threadIdx.x;
+        float k_sum = 0.f, v_sum = 0.f, lo = INFINITY, hi = -INFINITY;
+        for (int i = 0; i < chunks; ++i) {
+            const auto* scratch = reinterpret_cast<const float*>(w.k) + (blockIdx.x * chunks + i) * 4 * D + threadIdx.x;
+            k_sum += scratch[0];
+            if constexpr (Mode != Kernel::FP16) {
+                v_sum += scratch[D];
+                lo = fminf(lo, scratch[2 * D]);
+                hi = fmaxf(hi, scratch[3 * D]);
+            }
+        }
+        store_stats<Mode>(w, dst, p.lk, true, k_sum, 0.f, 0.f);
+        if constexpr (Mode != Kernel::FP16)
+            store_stats<Mode>(w, dst, p.lk, false, v_sum, lo, hi);
+    }
+
+    template <int D, bool Key>
+    static __global__ void quantize_rows(Problem p, Workspace w, int padded, int first = 0) {
+        constexpr int width = D / 8;
+        const int plane     = blockIdx.y;
+        const int lane      = threadIdx.x % width;
+        const int row       = blockIdx.x * (256 / width) + threadIdx.x / width;
+        if (row >= padded)
+            return;
+        const int c       = lane * 8;
+        const auto& input = Key ? p.k : p.q;
+        const int heads   = Key ? p.hk : p.hq;
+        Float8 x          = {};
+        if (row < (Key ? p.lk : p.lq)) {
+            const size_t offset = input.offset(first + plane, heads, row, c);
+            if (c + 8 <= p.dim) {
+                if (input.f16) {
+                    using Half8 = _Float16 __attribute__((ext_vector_type(8)));
+                    Half8 h;
+                    __builtin_memcpy(&h, static_cast<const _Float16*>(input.data) + offset, sizeof(h));
+                    x = __builtin_convertvector(h, Float8);
+                } else {
+                    __builtin_memcpy(&x, static_cast<const float*>(input.data) + offset, sizeof(x));
+                }
+                if constexpr (Key)
+                    x -= *reinterpret_cast<const Float8*>(w.k_mean + plane * D + c);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    if (c + i < p.dim)
+                        x[i] = input.load(first + plane, heads, row, c + i) - (Key ? w.k_mean[plane * D + c + i] : 0.f);
+            }
+        }
+        float peak = 1e-12f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            peak = fmaxf(peak, fabsf(x[i]));
+#pragma unroll
+        for (int step = width / 2; step > 0; step /= 2)
+            peak = fmaxf(peak, __shfl_xor(peak, step, width));
+        const int index = plane * padded + row;
+        if (lane == 0)
+            (Key ? w.k_scale : w.q_scale)[index] = peak / 127.f;
+
+        using Packed = int8_t __attribute__((ext_vector_type(8)));
+        Packed bytes;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            bytes[i] = int8_t(rintf(x[i] * (127.f / peak)));
+        // Each 16x16 operand occupies a contiguous tile in the WMMA load order.
+        const int offset = (index / 16) * (16 * D) + (c / 16) * 256 + (row % 16) * 16 + c % 16;
+
+        *reinterpret_cast<Packed*>((Key ? w.k : w.q) + offset) = bytes;
+    }
+
+    template <int D, Kernel Mode>
+    static __global__ void transpose_values(Problem p, Workspace w, int padded) {
+        const int plane   = blockIdx.y;
+        const int row     = blockIdx.x / (D / 32) * 16;
+        const int c       = blockIdx.x % (D / 32) * 32 + threadIdx.x % 32;
+        const int y       = threadIdx.x / 32;
+        const int channel = plane * D + c;
+        const int offset  = (plane * padded + row) * D + c * 16 + y * 8;
+        Float8 x;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int token = row + y * 8 + i;
+            float value     = token < p.lk && c < p.dim ? p.v.load(plane, p.hk, token, c) : 0.f;
+            if constexpr (Mode == Kernel::FP16)
+                value *= p.v_scale;
+            else if constexpr (Mode == Kernel::INT8)
+                value = token < p.lk ? rintf((value - w.v_mean[channel]) / w.v_scale[channel]) : 0.f;
+            else
+                value /= w.v_scale[channel];
+            x[i] = value;
+        }
+        if constexpr (Mode == Kernel::FP8) {
+            *reinterpret_cast<Bytes*>(static_cast<int8_t*>(w.v) + offset) = pack_fp8(x);
+        } else {
+            using Value = std::conditional_t<Mode == Kernel::FP16, _Float16, int8_t>;
+            using Pack  = Value __attribute__((ext_vector_type(8)));
+
+            *reinterpret_cast<Pack*>(static_cast<Value*>(w.v) + offset) = __builtin_convertvector(x, Pack);
+        }
+    }
+
+    static __device__ __forceinline__ float fast_exp2(float x) {
+#if __has_builtin(__builtin_amdgcn_exp2f)
+        return __builtin_amdgcn_exp2f(x);
+#else
+        return exp2f(x);
+#endif
+    }
+
+    template <int D, Kernel Mode>
+    static __global__ __launch_bounds__(128) void attention(Problem p, Workspace w, int nq, int nk) {
+        // FP16 V fragments take twice as many registers as packed FP8/INT8.
+        constexpr int tiles     = Mode == Kernel::FP16 && D == 128 ? 2 : 4;
+        constexpr bool wide_fp8 = Mode == Kernel::FP8 && D == 128;
+        const int plane         = blockIdx.y;
+        const int kv            = plane / (p.hq / p.hk);
+        const int lane          = threadIdx.x % 16;
+        const int offset        = lane * 16 + (replicate ? 0 : (threadIdx.x / 16 % 2) * 8);
+        const int row           = (blockIdx.x * 4 + threadIdx.x / 32) * 16 + lane;
+        // All lanes participate in WMMA for a partially filled query tile.
+        if (row / 16 >= nq / 16)
+            return;
+        const int query       = plane * nq + row;
+        constexpr float log2e = 1.44269504089f;
+        const float q_scale   = w.q_scale[query] * (p.scale * log2e);
+        Bytes q[D / 16];
+        Float8 out[D / 16] = {};
+#pragma unroll
+        for (int d = 0; d < D / 16; ++d)
+            q[d] = *reinterpret_cast<const Bytes*>(w.q + (query / 16) * (16 * D) + d * 256 + offset);
+
+        float maximum = -INFINITY;
+        float sum     = 0.f;
+        for (int base = 0; base < p.lk; base += tiles * 16) {
+            // Widen once so each unrolled tile uses a constant byte offset.
+            const std::conditional_t<wide_fp8, size_t, int> key = kv * nk + base;
+            Float8 scores[tiles];
+            float peak = -INFINITY;
+#pragma unroll
+            for (int t = 0; t < tiles; ++t) {
+                Float8 scales;
+                if constexpr (replicate) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        scales[i] = w.k_scale[key + 16 * t + acc_index(i)];
+                } else {
+                    scales = *reinterpret_cast<const Float8*>(w.k_scale + key + 16 * t + acc_index(0));
+                }
+                Int8 dot = {};
+#pragma unroll
+                for (int d = 0; d < D / 16; ++d) {
+                    const auto k = *reinterpret_cast<const Bytes*>(w.k + size_t(key + 16 * t) * D + d * 256 + offset);
+                    dot          = mul_i8<true>(k, q[d], dot);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    scores[t][i] = float(dot[i]) * scales[i];
+                }
+            }
+            if (base + tiles * 16 > p.lk) {
+#pragma unroll
+                for (int t = 0; t < tiles; ++t)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        if (base + t * 16 + acc_index(i) >= p.lk)
+                            scores[t][i] = -INFINITY;
+            }
+#pragma unroll
+            for (int t = 0; t < tiles; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    peak = fmaxf(peak, scores[t][i]);
+            // A positive query scale preserves the maximum. Fold it into the
+            // exponent's FMA, shifting the FP8 probabilities into range.
+            constexpr float shift = Mode == Kernel::FP8 ? 8.f : 0.f;
+            peak                  = fmaf(peak, q_scale, -shift);
+            peak                  = fmaxf(peak, __shfl_xor(peak, 16, 32));
+            const float next_max  = fmaxf(maximum, peak);
+            const float rescale   = fast_exp2(maximum - next_max);
+            maximum               = next_max;
+            // INT8 uses a local maximum so a large earlier logit cannot round
+            // the entire current tile to zero.
+            const float origin = Mode == Kernel::INT8 ? peak : maximum;
+            const float weight = Mode == Kernel::INT8 ? fast_exp2(peak - maximum) : 1.f;
+            float tile_sum     = 0.f;
+            using Fragment     = std::conditional_t<Mode == Kernel::FP16, Halves, Bytes>;
+            Fragment prob[tiles];
+#pragma unroll
+            for (int t = 0; t < tiles; ++t) {
+                Float8 values;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float x = fast_exp2(fmaf(scores[t][i], q_scale, -origin));
+                    if constexpr (Mode == Kernel::INT8)
+                        x = fminf(255.f, rintf(x * 255.f));
+                    tile_sum += x;
+                    values[i] = x;
+                }
+                if constexpr (Mode == Kernel::FP16) {
+                    prob[t] = pack_probabilities<Halves>(values);
+                } else if constexpr (Mode == Kernel::FP8) {
+                    prob[t] = pack_fp8(values);
+                } else {
+                    using U8 = uint8_t __attribute__((ext_vector_type(elements)));
+                    prob[t]  = __builtin_bit_cast(Bytes, pack_probabilities<U8>(values));
+                }
+            }
+            sum = sum * rescale + tile_sum * weight;
+            if constexpr (wide_fp8) {
+                // On long sequences most tiles leave the running maximum unchanged.
+                if (rescale != 1.f) {
+#pragma unroll
+                    for (int d = 0; d < D / 16; ++d)
+                        out[d] *= rescale;
+                }
+            }
+#pragma unroll
+            for (int d = 0; d < D / 16; ++d) {
+                if constexpr (!wide_fp8)
+                    out[d] *= rescale;
+                Int8 dot = {};
+#pragma unroll
+                for (int t = 0; t < tiles; ++t) {
+                    const auto v = static_cast<const Fragment*>(w.v)[size_t(key + t * 16) * (D / elements) + d * (256 / elements) + offset / elements];
+                    if constexpr (Mode == Kernel::FP16)
+                        out[d] = mul_fp16(v, prob[t], out[d]);
+                    else if constexpr (Mode == Kernel::FP8)
+                        out[d] = mul_fp8(v, prob[t], out[d]);
+                    else
+                        dot = mul_i8<false>(v, prob[t], dot);
+                }
+                if constexpr (Mode == Kernel::INT8)
+                    out[d] += __builtin_convertvector(dot, Float8) * weight;
+            }
+        }
+        // Both half-waves use the same running maximum, so merge their sums only once.
+        sum += __shfl_xor(sum, 16, 32);
+        if (row < p.lq) {
+            const int dst   = ((plane / p.hq * p.lq + row) * p.hq + plane % p.hq) * p.dim;
+            const float inv = 1.f / (Mode == Kernel::FP16 ? sum * p.v_scale : sum);
+            if constexpr (wide_fp8) {
+                if (p.dim == D) {
+#pragma unroll
+                    for (int d = 0; d < D / 16; ++d) {
+                        const int c       = d * 16 + acc_index(0);
+                        const auto scales = *reinterpret_cast<const Float8*>(w.v_scale + kv * D + c);
+                        const Float8 x    = out[d] * inv * scales;
+                        __builtin_memcpy(p.out + dst + c, &x, sizeof(x));
+                    }
+                    return;
+                }
+            }
+#pragma unroll
+            for (int d = 0; d < D / 16; ++d) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int c = d * 16 + acc_index(i);
+                    if (c < p.dim) {
+                        float x = out[d][i] * inv;
+                        if constexpr (Mode != Kernel::FP16)
+                            x *= w.v_scale[kv * D + c];
+                        if constexpr (Mode == Kernel::INT8)
+                            x += w.v_mean[kv * D + c];
+                        p.out[dst + c] = x;
+                    }
+                }
+            }
+        }
+    }
+
+    // Retain a full column of V across the block until its FP8 scale is known.
+    // A lane holds groups of eight tokens in the order consumed by WMMA.
+    template <int Channels, int Threads, int Packs>
+    static __global__ __launch_bounds__(Threads) void quantize_fp8_values(Problem p, Workspace w, int padded) {
+        const int plane      = blockIdx.y;
+        const int tid        = threadIdx.x;
+        const int c          = blockIdx.x * Channels + tid % Channels;
+        const int row        = tid / Channels * 8;
+        constexpr int stride = Threads / Channels * 8;
+        const auto* in       = static_cast<const float*>(p.v.data) + p.v.offset(plane, p.hk, 0, c);
+        Float8 values[Packs];
+        float peak = 1e-12f;
+#pragma unroll
+        for (int j = 0; j < Packs; ++j) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int token = row + j * stride + i;
+                const float x   = token < p.lk ? in[token * p.v.token] : 0.f;
+                values[j][i]    = x;
+                peak            = fmaxf(peak, fabsf(x));
+            }
+        }
+        __shared__ float partial[Threads];
+        partial[tid] = peak;
+#pragma unroll
+        for (int s = Threads / 2; s >= Channels; s /= 2) {
+            __syncthreads();
+            if (tid < s)
+                partial[tid] = fmaxf(partial[tid], partial[tid + s]);
+        }
+        __syncthreads();
+        const float scale = partial[tid % Channels] / 448.f;
+        if (tid < Channels)
+            w.v_scale[plane * p.dim + c] = scale;
+#pragma unroll
+        for (int j = 0; j < Packs; ++j) {
+            const int token = row + j * stride;
+            if (token < padded) {
+                const int offset                                              = (plane * padded + token / 16 * 16) * p.dim + c * 16 + token % 16;
+                *reinterpret_cast<Bytes*>(static_cast<int8_t*>(w.v) + offset) = pack_fp8(values[j] / scale);
+            }
+        }
+    }
+
+    template <int D>
+    static void pack_fp8_values(hipStream_t stream, Problem p, Workspace w, int nk) {
+        const int kv = p.hk * p.batch;
+        // Each block covers Threads / Channels * 8 * Packs tokens.
+        if (nk <= 2048)
+            quantize_fp8_values<16, 256, 16><<<dim3(D / 16, kv), 256, 0, stream>>>(p, w, nk);
+        else if (nk <= 4352)
+            quantize_fp8_values<16, 512, 17><<<dim3(D / 16, kv), 512, 0, stream>>>(p, w, nk);
+        else if (nk <= 8192)
+            quantize_fp8_values<16, 1024, 16><<<dim3(D / 16, kv), 1024, 0, stream>>>(p, w, nk);
+        else if (nk <= 16384)
+            quantize_fp8_values<8, 1024, 16><<<dim3(D / 8, kv), 1024, 0, stream>>>(p, w, nk);
+        else
+            quantize_fp8_values<4, 1024, 16><<<dim3(D / 4, kv), 1024, 0, stream>>>(p, w, nk);
+    }
+
+    template <int D>
+    static void quantize_fp8(hipStream_t stream, Problem p, Workspace w, int nq, int nk) {
+        constexpr int rows = 256 / (D / 8);
+        const int kv       = p.hk * p.batch;
+        const int chunks   = (p.lk + chunk_size - 1) / chunk_size;
+        quantize_rows<D, false><<<dim3((nq + rows - 1) / rows, p.hq * p.batch), 256, 0, stream>>>(p, w, nq);
+
+        // Keep the two reads of K close together. Rebase scratch and packed
+        // outputs together so the next group cannot overwrite completed rows.
+        const size_t bytes = size_t(nk) * D * (p.k.f16 ? 2 : 4);
+        // Tuned on gfx1200. Leave cache space for packed rows and statistics.
+        constexpr size_t split_threshold = 28u << 20;
+        constexpr size_t group_bytes     = 17u << 20;
+        const int group                  = kv * bytes <= split_threshold ? kv : std::max(2, int(group_bytes / bytes));
+        Workspace part                   = w;
+        for (int first = 0; first < kv; first += group) {
+            const int count = std::min(group, kv - first);
+            // The FP16 path computes only K statistics. V is reduced during packing.
+            channel_stats<D, Kernel::FP16><<<dim3(chunks * (D / 32), count), 256, 0, stream>>>(p, part, first);
+            if (chunks > 1)
+                reduce_stats<D, Kernel::FP16><<<count, D, 0, stream>>>(p, part, chunks);
+            quantize_rows<D, true><<<dim3(nk / rows, count), 256, 0, stream>>>(p, part, nk, first);
+            part.k += count * nk * D;
+            part.k_scale += count * nk;
+            part.k_mean += count * D;
+        }
+
+        pack_fp8_values<D>(stream, p, w, nk);
+    }
+
+    template <int D>
+    static bool use_fp8_packing(const Problem& p, int nk) {
+        // At 8K-16K, wide strided inputs need enough channel blocks to hide memory latency.
+        const int channels = p.hk * p.batch * D;
+        return p.dim == D && !p.v.f16 && channels >= 512 && nk >= 1024 &&
+               (nk <= 8192 || (nk <= 16384 && channels >= 2048) || (nk <= 32768 && p.v.token == D));
+    }
+
+    template <int D, Kernel Mode>
+    static void quantize(hipStream_t stream, Problem p, Workspace w, int nq, int nk) {
+        const int kv     = p.hk * p.batch;
+        const int chunks = (p.lk + chunk_size - 1) / chunk_size;
+        if constexpr (Mode == Kernel::FP8) {
+            if (use_fp8_packing<D>(p, nk))
+                return quantize_fp8<D>(stream, p, w, nq, nk);
+        }
+        channel_stats<D, Mode><<<dim3(chunks * (D / 32), kv, Mode == Kernel::FP16 ? 1 : 2), 256, 0, stream>>>(p, w);
+        if (chunks > 1)
+            reduce_stats<D, Mode><<<kv, D, 0, stream>>>(p, w, chunks);
+        constexpr int rows = 256 / (D / 8);
+        quantize_rows<D, false><<<dim3((nq + rows - 1) / rows, p.hq * p.batch), 256, 0, stream>>>(p, w, nq);
+        quantize_rows<D, true><<<dim3(nk / rows, kv), 256, 0, stream>>>(p, w, nk);
+        transpose_values<D, Mode><<<dim3(nk / 16 * (D / 32), kv), 64, 0, stream>>>(p, w, nk);
+    }
+
+    template <int D, Kernel Mode>
+    static void launch(hipStream_t stream, Problem p, Workspace w) {
+        const int nq = (p.lq + 15) / 16 * 16;
+        const int nk = (p.lk + 63) / 64 * 64;
+        quantize<D, Mode>(stream, p, w, nq, nk);
+        attention<D, Mode><<<dim3((nq + 63) / 64, p.hq * p.batch), 128, 0, stream>>>(p, w, nq, nk);
+    }
+
+    template <int D>
+    static void launch(hipStream_t stream, Problem p, Workspace w, Kernel kernel) {
+        switch (kernel) {
+            case Kernel::FP16:
+                return launch<D, Kernel::FP16>(stream, p, w);
+            case Kernel::FP8:
+                return launch<D, Kernel::FP8>(stream, p, w);
+            case Kernel::INT8:
+                return launch<D, Kernel::INT8>(stream, p, w);
+        }
+    }
+}
+
+#endif
