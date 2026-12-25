@@ -85,5 +85,10 @@ fn main({{inputs}}) {
 {% else %}
     image = vae_decode(vae, dit_to_vae_latents(vae, {{result_latent}}){{vae_run_options}})
 {% endif %}
+{% if flags.standalone %}
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+{% else %}
     return {image = image, latent = {{result_latent}}}
+{% endif %}
 }

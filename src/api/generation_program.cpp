@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 
 #include "conditioning/prompt_input.h"
 #include "core/image_geometry.h"
@@ -120,9 +121,91 @@ namespace sd::api {
     }
 
     void bind_tensor(GenerationProgram& program, const std::string& name, const sd_tensor_t* tensor) {
+        if (program.standalone)
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "standalone DGL export does not support input media yet (host input '" + name + "')");
         if (!tensor)
             throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "missing host tensor '" + name + "'");
         program.inputs.emplace(name, dgl::Value::object(std::shared_ptr<sd_tensor_t>(sd_tensor_retain(tensor), sd_tensor_free)));
+    }
+
+    static bool has_inline_prompt_image(const std::string& prompt) {
+        for (size_t at = prompt.find("<image:"); at != std::string::npos; at = prompt.find("<image:", at + 1)) {
+            size_t slashes = 0;
+            while (slashes < at && prompt[at - slashes - 1] == '\\')
+                ++slashes;
+            if (slashes % 2 == 0)
+                return true;
+        }
+        return false;
+    }
+
+    // Standalone scripts are meant to run from the server's working directory,
+    // so absolute paths under it become relative; other paths stay absolute.
+    static void relativize_export_paths(std::string& source, const ContextConfig& settings, const ImageConfig& image) {
+        std::vector<std::string> paths;
+        const auto add = [&paths](const char* path) {
+            if (path && *path)
+                paths.emplace_back(path);
+        };
+        for (const char* path : {settings.model_path, settings.diffusion_model_path, settings.high_noise_diffusion_model_path, settings.uncond_diffusion_model_path, settings.clip_l_path, settings.clip_g_path, settings.clip_vision_path, settings.t5xxl_path, settings.llm_path, settings.llm_vision_path, settings.embeddings_connectors_path, settings.vae_path, settings.audio_vae_path, settings.audio_encoder_path, settings.taesd_path, settings.control_net_path})
+            add(path);
+        if (settings.tokenizer && *settings.tokenizer) {
+            const std::string tokenizer = settings.tokenizer;
+            if (tokenizer.find('=') == std::string::npos) {
+                add(settings.tokenizer);
+            } else {
+                // Assignment form: each entry is key=path, mirroring TokenizerConfig.
+                for (size_t begin = 0; begin < tokenizer.size();) {
+                    const auto comma  = tokenizer.find(',', begin);
+                    const auto entry  = tokenizer.substr(begin, comma == std::string::npos ? comma : comma - begin);
+                    const auto equals = entry.find('=');
+                    if (equals != std::string::npos) {
+                        const auto path = entry.substr(equals + 1);
+                        add(path.c_str());
+                    }
+                    if (comma == std::string::npos)
+                        break;
+                    begin = comma + 1;
+                }
+            }
+        }
+        for (uint32_t i = 0; settings.embeddings && i < settings.embedding_count; ++i)
+            add(settings.embeddings[i].path);
+        for (uint32_t i = 0; i < image.lora_count; ++i)
+            add(image.loras[i].path);
+        if (image.hires.enabled)
+            add(image.hires.model_path);
+        std::sort(paths.begin(), paths.end(), [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+        paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+
+        namespace fs = std::filesystem;
+        std::error_code error;
+        const auto cwd = fs::weakly_canonical(fs::current_path(error), error);
+        if (error)
+            return;
+        for (const auto& path : paths) {
+            const auto absolute_path = fs::u8path(path);
+            if (!absolute_path.is_absolute())
+                continue;
+            const auto resolved = fs::weakly_canonical(absolute_path, error);
+            if (error)
+                continue;
+            const auto relative = resolved.lexically_relative(cwd);
+            if (relative.empty() || *relative.begin() == "..")
+                continue;
+            const auto quoted      = nlohmann::json(path).dump();
+            const auto replacement = nlohmann::json(relative.generic_u8string()).dump();
+            if (quoted == replacement)
+                continue;
+            const auto replace_all = [](std::string& text, const std::string& from, const std::string& to) {
+                for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size()))
+                    text.replace(at, from.size(), to);
+            };
+            replace_all(source, quoted, replacement);
+            // Paths embedded in a larger string (tokenizer assignments) appear
+            // without surrounding quotes in the rendered source.
+            replace_all(source, quoted.substr(1, quoted.size() - 2), replacement.substr(1, replacement.size() - 2));
+        }
     }
 
     static std::string input_names(const GenerationProgram& program) {
@@ -239,7 +322,7 @@ namespace sd::api {
         return {render_template("preload", fields), {}};
     }
 
-    static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
+    static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video, bool standalone) {
         auto& model            = context.model;
         const auto& definition = model.definition(context);
         const auto& settings   = model.config.context;
@@ -279,6 +362,9 @@ namespace sd::api {
                 values["steps"] = image.sample_params.custom_sigmas_count - 1;
         }
         GenerationProgram program;
+        program.standalone = standalone;
+        if (standalone)
+            values["output_path"] = video ? "output/sdcpp-export_%05d.avi" : "output/sdcpp-export_%05d.png";
         if (video) {
             values["frames"] = sd::vae::aligned_frames(definition.version, video->video_frames);
             values["fps"]    = sd_version_is_minimax_h3(definition.version) ? 24 : definition.version == VERSION_WAN2_2_S2V ? 16
@@ -296,7 +382,9 @@ namespace sd::api {
             options["decode_only"] = true;
             preview_decoder        = "load_tae(" + literal(settings.taesd_path) + arguments(options) + ")";
         }
-        auto sample_options = cache_options(explicit_options) + ", observer = preview(decoder = " + preview_decoder + arguments({{"circular_x", image.circular_x}, {"circular_y", image.circular_y}}) + ")";
+        auto sample_options = cache_options(explicit_options);
+        if (!standalone)
+            sample_options += ", observer = preview(decoder = " + preview_decoder + arguments({{"circular_x", image.circular_x}, {"circular_y", image.circular_y}}) + ")";
         if (image.sample_params.extra_sample_args && *image.sample_params.extra_sample_args)
             sample_options += ", extra_args = " + literal(image.sample_params.extra_sample_args);
         const auto to_vae            = sd_version_is_unet(definition.version) ? "unet_to_vae_latents" : "dit_to_vae_latents";
@@ -343,6 +431,9 @@ namespace sd::api {
             prepare_video_program(request);
         else
             prepare_image_program(request);
+        if (standalone && (has_inline_prompt_image(values.at("prompt").get<std::string>()) ||
+                           has_inline_prompt_image(values.at("negative_prompt").get<std::string>())))
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "standalone DGL export does not support inline prompt images yet");
         prepare_prompt_images(request);
         if (sd_version_is_sensenova_u1(definition.version)) {
             const auto input = sd::parse_prompt_input(values.at("negative_prompt").get<std::string>(), true);
@@ -353,21 +444,26 @@ namespace sd::api {
         request.flags["encode_negative"] = image.sample_params.guidance.txt_cfg != 1.f || use_apg || request.flags.value("image_guidance", false) ||
                                            method == EULER_CFG_PP_SAMPLE_METHOD || method == EULER_A_CFG_PP_SAMPLE_METHOD ||
                                            std::any_of(guidance_schedule.begin(), guidance_schedule.end(), [](float scale) { return scale != 1.f; });
-        request.flags["shared_rng"]      = sampler_type == settings.rng_type;
+        request.flags["shared_rng"] = sampler_type == settings.rng_type;
         if (sampler_type != settings.rng_type)
             values["sampler_rng_type"] = sd_rng_type_name(sampler_type);
         prepare_hires_program(request);
-        fields["variables"] = variables(values);
-        fields["inputs"]    = input_names(program);
-        program.source      = request.render(fields.at("entry"));
+        if (standalone && fields.at("entry") == "image_layered")
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "standalone DGL export does not support layered image output yet");
+        request.flags["standalone"] = standalone;
+        fields["variables"]         = variables(values);
+        fields["inputs"]            = input_names(program);
+        program.source              = request.render(fields.at("entry"));
+        if (standalone)
+            relativize_export_paths(program.source, settings, image);
         return program;
     }
 
-    GenerationProgram image_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed) {
-        return generation_program(context, image, explicit_options, seed, nullptr);
+    GenerationProgram image_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, bool standalone) {
+        return generation_program(context, image, explicit_options, seed, nullptr, standalone);
     }
 
-    GenerationProgram video_program(GenerationContext& context, const VideoConfig& video, const sd_opt_t* explicit_options, int64_t seed) {
+    GenerationProgram video_program(GenerationContext& context, const VideoConfig& video, const sd_opt_t* explicit_options, int64_t seed, bool standalone) {
         ImageConfig common;
         common.loras             = video.loras;
         common.lora_count        = video.lora_count;
@@ -386,7 +482,7 @@ namespace sd::api {
         common.hires             = video.hires;
         common.circular_x        = video.circular_x;
         common.circular_y        = video.circular_y;
-        return generation_program(context, common, explicit_options, seed, &video);
+        return generation_program(context, common, explicit_options, seed, &video, standalone);
     }
 
 }

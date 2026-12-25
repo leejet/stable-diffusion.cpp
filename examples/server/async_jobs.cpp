@@ -795,6 +795,10 @@ void configure_server_file_access(ServerModels& models, const SDSvrParams& param
         throw std::runtime_error(sd_get_last_error());
 }
 
+sd_status_t apply_server_file_access(sd_ctx_t* ctx, ServerRuntime& runtime) {
+    return sd_ctx_set_file_access_callback(ctx, allowed_dgl_path, &runtime.models->file_access);
+}
+
 std::vector<sd_dgl_input_t> dgl_input_bindings(const std::vector<DglJobInput>& inputs) {
     std::vector<sd_dgl_input_t> bindings;
     bindings.reserve(inputs.size());

@@ -119,6 +119,21 @@ preference is saved locally. Notifications require granting browser
 notification permission; if permission was previously denied, reset it in the
 browser's site settings for this site before turning the setting on.
 
+### Export as DGL script
+
+**Export DGL** beside **Generate** renders the current settings — selected
+recipe and components, prompt, sampler, dimensions and LoRAs — as a standalone
+DGL script without generating. The dialog shows the source with any warnings
+(for example, a random seed resolved to a concrete value), and offers **Copy**,
+**Download .dgl**, and **Open in DGL** to continue editing it in the DGL
+editor. Run a downloaded script from the directory the server was started in,
+for example `sd-cli -M dgl --script exported.dgl`; it writes a numbered file
+under `output/`. Export currently covers text-to-image and text-to-video
+requests; requests that need input media (initial/reference images or video,
+masks, keyframes, control frames, audio) report that media export is not
+supported yet. A completed generation's **Script** dialog offers the same
+Copy, Download and **Open in DGL** actions for the executed program.
+
 ### LoRAs
 
 To apply a LoRA, open **LoRA**, select a compatible file, and set its

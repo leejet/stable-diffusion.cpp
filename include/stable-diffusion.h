@@ -231,6 +231,16 @@ SD_API sd_status_t sd_ctx_set_file_access_callback(sd_ctx_t* ctx, sd_dgl_file_ac
 SD_API sd_status_t sd_generate_image(sd_ctx_t* ctx, const sd_img_gen_opt_t* params, sd_result_t** result_out);
 SD_API sd_status_t sd_generate_video(sd_ctx_t* ctx, const sd_vid_gen_opt_t* params, sd_result_t** result_out);
 
+// Renders the DGL program for one image/video request without executing it,
+// using the same defaults resolution as generation. A random seed is resolved
+// to a concrete value; image batching is ignored (the first image's program).
+// With standalone=true the program saves its output to a numbered file under
+// output/ and needs no host tensor inputs; requests that require input media
+// fail with SD_STATUS_UNSUPPORTED. source_out is borrowed until the next
+// render call on the same thread. The context must be idle.
+SD_API sd_status_t sd_ctx_render_image_program(sd_ctx_t* ctx, const sd_img_gen_opt_t* params, bool standalone, const char** source_out);
+SD_API sd_status_t sd_ctx_render_video_program(sd_ctx_t* ctx, const sd_vid_gen_opt_t* params, bool standalone, const char** source_out);
+
 SD_API bool sd_ctx_supports_image_generation(const sd_ctx_t* sd_ctx);
 SD_API bool sd_ctx_supports_video_generation(const sd_ctx_t* sd_ctx);
 

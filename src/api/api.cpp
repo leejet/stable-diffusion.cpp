@@ -259,3 +259,36 @@ sd_status_t sd_generate_video(sd_ctx_t* context, const sd_vid_gen_opt_t* params,
     },
                          SD_STATUS_GENERATION_FAILED);
 }
+
+static thread_local std::string rendered_program_source;
+
+static sd_status_t render_program(sd_ctx_t* context, const sd_opt_t* params, bool standalone, const char** source_out, bool video) {
+    if (source_out)
+        *source_out = nullptr;
+    return sd::api::call([&] {
+        if (!source_out || !context || !context->engine || !params)
+            return sd::api::error(SD_STATUS_INVALID_ARGUMENT, nullptr, "context, params and source_out are required");
+        auto& engine = *context->engine;
+        std::unique_lock<std::recursive_mutex> lock(engine.mutex, std::try_to_lock);
+        if (!lock.owns_lock() || engine.executing)
+            return sd::api::error(SD_STATUS_BUSY, nullptr, "context is busy");
+        std::string source;
+        const auto status = video ? sd::api::render_video_program(engine, params, standalone, source)
+                                  : sd::api::render_image_program(engine, params, standalone, source);
+        if (status != SD_STATUS_OK)
+            return status;
+        rendered_program_source = std::move(source);
+        *source_out             = rendered_program_source.c_str();
+        sd::api::clear_error();
+        return SD_STATUS_OK;
+    },
+                         SD_STATUS_GENERATION_FAILED);
+}
+
+sd_status_t sd_ctx_render_image_program(sd_ctx_t* context, const sd_img_gen_opt_t* params, bool standalone, const char** source_out) {
+    return render_program(context, params, standalone, source_out, false);
+}
+
+sd_status_t sd_ctx_render_video_program(sd_ctx_t* context, const sd_vid_gen_opt_t* params, bool standalone, const char** source_out) {
+    return render_program(context, params, standalone, source_out, true);
+}

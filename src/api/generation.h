@@ -50,6 +50,9 @@ namespace sd::api {
     struct GenerationProgram {
         std::string source;
         dgl::Values inputs;
+        // Standalone programs must run without host tensor bindings: they save
+        // their output to output_path instead of returning tensors.
+        bool standalone = false;
     };
 
     class GenerationRun {
@@ -68,10 +71,14 @@ namespace sd::api {
     };
 
     GenerationProgram preload_program(GenerationContext& context);
-    GenerationProgram image_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed);
-    GenerationProgram video_program(GenerationContext& context, const VideoConfig& video, const sd_opt_t* explicit_options, int64_t seed);
+    GenerationProgram image_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, bool standalone = false);
+    GenerationProgram video_program(GenerationContext& context, const VideoConfig& video, const sd_opt_t* explicit_options, int64_t seed, bool standalone = false);
     sd_status_t generate_images(GenerationContext& context, const sd_img_gen_opt_t* options, sd_result_t** result);
     sd_status_t generate_video(GenerationContext& context, const sd_vid_gen_opt_t* options, sd_result_t** result);
+    // Renders the program for one image/video without executing it. Image
+    // batching is ignored: the returned program covers the first image.
+    sd_status_t render_image_program(GenerationContext& context, const sd_img_gen_opt_t* options, bool standalone, std::string& source);
+    sd_status_t render_video_program(GenerationContext& context, const sd_vid_gen_opt_t* options, bool standalone, std::string& source);
 }
 
 #endif  // __SD_API_GENERATION_H__

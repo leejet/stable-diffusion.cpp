@@ -154,6 +154,9 @@ bool assign_output_options(VidGenJobRequest& request,
 bool runtime_supports_generation_mode(const ServerRuntime& runtime, SDMode mode);
 bool has_current_model(const ServerRuntime& runtime);
 void configure_server_file_access(ServerModels& models, const SDSvrParams& params, const SDContextParams& config);
+// Applies the server's file-access policy (owned by ServerModels) to another
+// context, e.g. a throwaway context used only to render an exported script.
+sd_status_t apply_server_file_access(sd_ctx_t* ctx, ServerRuntime& runtime);
 bool generate_server_images(sd_ctx_t* ctx, ImgGenJobRequest& request, SDImageVec& results, std::string& error_message);
 std::string unsupported_generation_mode_error(SDMode mode);
 void refresh_lora_cache(ServerRuntime& rt);

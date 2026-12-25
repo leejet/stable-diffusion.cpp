@@ -158,7 +158,7 @@ recipe is selected, status reports its ID and component files. The read-only
 `runtime_recipe` with ID `@current` represents whichever model is configured at
 the time of the query. Omit `model` from the request to use the current model.
 Capabilities include the same model information in `runtime` and advertise
-`generation_model_selection: true`.
+`generation_model_selection: true` and `dgl_export: true`.
 
 ### Recipe feature declarations
 
@@ -1903,11 +1903,24 @@ read endpoints below.
 | POST /sdcpp/v1/dgl/jobs | Queues the source with optional named inputs and preview settings. Returns a job ID and `poll_url` with HTTP 202. |
 | POST /sdcpp/v1/dgl/models/check | Reports each `# model-source:` declaration in `source` without network access. See [Model file downloads](#model-file-downloads). |
 | POST /sdcpp/v1/dgl/downloads | Queues a download of missing declared model files. Returns a `dgl_download` job ID and `poll_url` with HTTP 202. |
+| POST /sdcpp/v1/dgl/export | Renders a standalone script for a native generation request. Returns `source` and `warnings` without queueing a job. |
 | GET /sdcpp/v1/jobs/{id} | Returns job status and progress, plus any error or result with tensor descriptions and inline encoded media |
 | POST /sdcpp/v1/jobs/{id}/cancel | Cancels a queued job or requests cancellation of a running job |
 
 Script paths use `/` between folders and end in `.dgl`. The server lists and
 opens files within `--dgl-dir` and skips symbolic links and junctions inside it.
+
+`POST /sdcpp/v1/dgl/export` takes an `application/json` body with `mode`
+(`img_gen` or `vid_gen`) and `request`, a native generation request body as
+accepted by `/sdcpp/v1/img_gen` or `/sdcpp/v1/vid_gen`, including the optional
+`model` selection. It renders the standalone DGL program for that request —
+defaults resolved against the selected (or current) model, output saved to a
+numbered `output/sdcpp-export_%05d.*` file — without queueing a job or
+changing the current model, and returns `{source, warnings}`. Use
+`sd-cli -M dgl --script FILE` to run the exported script from the directory
+the server was started in. Requests that need input media (`init_image`,
+reference images/videos/audio, keyframes, control frames, masks, inline
+prompt images) are rejected with HTTP 400 until media export is supported.
 
 To queue a job, send an `application/json` body with the `source` string and an
 optional `inputs` object. Supply one entry for each parameter in `fn main(...)`

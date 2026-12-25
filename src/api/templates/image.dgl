@@ -86,5 +86,10 @@ fn main({{inputs}}) {
 {% include "image_hires" %}
 {% endif %}
     image = vae_decode(vae, {{to_vae}}(vae, {{result_latent}}){{vae_run_options}})
+{% if flags.standalone %}
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+{% else %}
     return {image = image, latent = {{result_latent}}}
+{% endif %}
 }

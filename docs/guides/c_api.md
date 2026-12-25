@@ -128,8 +128,8 @@ are required and set to `NULL` on failure. All outputs use `sd_result_t`.
 | Option constructor | Operation |
 | --- | --- |
 | `sd_ctx_opt_create()` | `sd_ctx_create()` |
-| `sd_img_gen_opt_create()` | `sd_generate_image()` |
-| `sd_vid_gen_opt_create()` | `sd_generate_video()` |
+| `sd_img_gen_opt_create()` | `sd_generate_image()`, `sd_ctx_render_image_program()` |
+| `sd_vid_gen_opt_create()` | `sd_generate_video()`, `sd_ctx_render_video_program()` |
 | `sd_upscaler_opt_create()` | `sd_upscaler_create()` |
 | `sd_upscale_opt_create()` | `sd_upscale()` |
 

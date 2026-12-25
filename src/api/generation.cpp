@@ -225,20 +225,27 @@ namespace sd::api {
         return int64_t((uint64_t(entropy()) << 32 | entropy()) & INT64_MAX);
     }
 
+    static sd_status_t resolve_image_request(GenerationContext& context, const sd_opt_t* snapshot, OptConfig& config) {
+        const auto status = resolve(snapshot, Image, config);
+        if (status != SD_STATUS_OK)
+            return status;
+        context.check_cancelled();
+        const auto& sampling = context.model.definition(context).sampling;
+        if (sampling.default_sample_steps && !is_set(snapshot, "sample.steps"))
+            config.image.sample_params.sample_steps = *sampling.default_sample_steps;
+        if (sampling.default_txt_cfg && !is_set(snapshot, "sample.guidance.txt_cfg"))
+            config.image.sample_params.guidance.txt_cfg = *sampling.default_txt_cfg;
+        return SD_STATUS_OK;
+    }
+
     sd_status_t generate_images(GenerationContext& context, const sd_img_gen_opt_t* options, sd_result_t** out) {
         GenerationRun request(context);
         FileAccessScope access(context.execution.file_access);
         auto snapshot = copy_options(options);
         OptConfig config;
-        const auto status = resolve(snapshot.get(), Image, config);
+        const auto status = resolve_image_request(context, snapshot.get(), config);
         if (status != SD_STATUS_OK)
             return status;
-        context.check_cancelled();
-        const auto& sampling = context.model.definition(context).sampling;
-        if (sampling.default_sample_steps && !is_set(snapshot.get(), "sample.steps"))
-            config.image.sample_params.sample_steps = *sampling.default_sample_steps;
-        if (sampling.default_txt_cfg && !is_set(snapshot.get(), "sample.guidance.txt_cfg"))
-            config.image.sample_params.guidance.txt_cfg = *sampling.default_txt_cfg;
         const auto seed = resolved_seed(config.image.seed);
         auto result     = std::make_unique<sd_result_t>();
         for (int i = 0; i < config.image.batch_count; ++i) {
@@ -268,6 +275,28 @@ namespace sd::api {
         set_program_video(*result, value, program.source);
         context.check_cancelled();
         *out = result.release();
+        return SD_STATUS_OK;
+    }
+
+    sd_status_t render_image_program(GenerationContext& context, const sd_img_gen_opt_t* options, bool standalone, std::string& source) {
+        auto snapshot = copy_options(options);
+        OptConfig config;
+        const auto status = resolve_image_request(context, snapshot.get(), config);
+        if (status != SD_STATUS_OK)
+            return status;
+        auto program = image_program(context, config.image, snapshot.get(), resolved_seed(config.image.seed), standalone);
+        source       = std::move(program.source);
+        return SD_STATUS_OK;
+    }
+
+    sd_status_t render_video_program(GenerationContext& context, const sd_vid_gen_opt_t* options, bool standalone, std::string& source) {
+        auto snapshot = copy_options(options);
+        OptConfig config;
+        const auto status = resolve(snapshot.get(), Video, config);
+        if (status != SD_STATUS_OK)
+            return status;
+        auto program = video_program(context, config.video, snapshot.get(), resolved_seed(config.video.seed), standalone);
+        source       = std::move(program.source);
         return SD_STATUS_OK;
     }
 

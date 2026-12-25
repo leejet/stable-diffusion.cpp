@@ -25,6 +25,14 @@ resolved options and ordinary LoRA application order. They do not embed model
 weights or input media. Keep the same files, inputs and backends when comparing
 numerical results.
 
+`sd_ctx_render_image_program()` and `sd_ctx_render_video_program()` render the
+same program for one request without executing it. With `standalone = true`
+the program omits the preview observer, saves its result to a numbered
+`output/sdcpp-export_%05d.*` file, and needs no host tensor inputs; requests
+that require input media fail with `SD_STATUS_UNSUPPORTED`. The server's DGL
+export endpoint and the Web UI **Export DGL** button use this form. Rendering
+does not change the executed programs returned as generation info.
+
 Standalone image upscaling records the complete DGL operation, including every
 requested repeat. No source diffusion settings are invented for an imported
 image. There is no postprocessing JSON merge or separate replay mode.

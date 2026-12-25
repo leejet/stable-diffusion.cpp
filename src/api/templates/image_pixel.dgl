@@ -60,5 +60,10 @@ fn main({{inputs}}) {
 {% include "image_hires" %}
 {% endif %}
     pixels = tensor::clamp(tensor::affine({{result_latent}}, scale = 0.5, offset = 0.5), 0, 1)
+{% if flags.standalone %}
+    saved_path = image::save(output_path, image::to_u8(pixels))
+    return {output_path = saved_path}
+{% else %}
     return {image = image::to_u8(pixels), latent = {{result_latent}}}
+{% endif %}
 }

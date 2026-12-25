@@ -53,3 +53,7 @@ Conditions use boolean fields, for example `{% if flags.has_init %}`, with
 optional `elif`, `else` and `not`. Close them with `{% endif %}`. An include
 such as `{% include "image_helpers" %}` uses the embedded template name.
 Substitutions are evaluated once, so template-like text in a prompt stays text.
+
+With `flags.standalone`, an entry saves its result to `output_path` and
+returns the saved path instead of returning tensors; C++ rejects host tensor
+bindings in that mode. Layered image output has no standalone branch yet.

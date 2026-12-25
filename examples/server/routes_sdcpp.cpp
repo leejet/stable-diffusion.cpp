@@ -351,6 +351,7 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     };
     result["generation_features"]        = generation_features;
     result["generation_model_selection"] = true;
+    result["dgl_export"]                 = true;
     result["media_view"]                 = runtime.svr_params->media_view;
     if (runtime.svr_params->media_view && !runtime.svr_params->output_dir.empty()) {
         const auto& output  = runtime.models->file_access.output;
@@ -576,6 +577,146 @@ static void submit_generation_job(ServerRuntime& runtime, const httplib::Request
     }
 }
 
+static bool export_request_has_media(const json& request, std::string& key) {
+    static const char* media_keys[] = {"init_image", "end_image", "mask_image", "control_image", "ip_adapter_image", "ref_images", "ref_videos", "ref_audios", "control_frames", "control_video", "prompt_images"};
+    for (const auto* media_key : media_keys) {
+        const auto found = request.find(media_key);
+        if (found == request.end() || found->is_null())
+            continue;
+        const bool present = found->is_string() ? !found->get_ref<const std::string&>().empty() : !found->empty();
+        if (present) {
+            key = media_key;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Renders the standalone DGL script for a native generation request without
+// enqueueing a job or changing the current model. The request mirrors the
+// img_gen/vid_gen body (including the optional model selection).
+static void export_generation_script(ServerRuntime& runtime, const httplib::Request& req, httplib::Response& res) {
+    const auto send_error = [&res](int status, const std::string& message) {
+        res.status = status;
+        res.set_content(json({{"error", message}}).dump(), "application/json");
+    };
+    try {
+        if (req.body.empty()) {
+            send_error(400, "empty body");
+            return;
+        }
+        auto body = json::parse(req.body);
+        if (!body.is_object()) {
+            send_error(400, "export request must be an object");
+            return;
+        }
+        if (!body.contains("mode") || !body.at("mode").is_string()) {
+            send_error(400, "mode must be img_gen or vid_gen");
+            return;
+        }
+        const auto mode_name = body.at("mode").get<std::string>();
+        SDMode mode;
+        if (mode_name == "img_gen")
+            mode = IMG_GEN;
+        else if (mode_name == "vid_gen")
+            mode = VID_GEN;
+        else {
+            send_error(400, "mode must be img_gen or vid_gen");
+            return;
+        }
+        if (!body.contains("request") || !body.at("request").is_object()) {
+            send_error(400, "request must be a generation request object");
+            return;
+        }
+        auto request = body.at("request");
+        std::string media_key;
+        if (export_request_has_media(request, media_key)) {
+            send_error(400, "standalone DGL export does not support input media yet ('" + media_key + "')");
+            return;
+        }
+
+        AsyncGenerationJob job;
+        job.kind                      = mode == VID_GEN ? AsyncJobKind::VidGen : AsyncJobKind::ImgGen;
+        ServerRuntime request_runtime = runtime;
+        SDOptPtr current_options;
+        std::shared_lock<std::shared_mutex> model_lock(runtime.models->model_mutex, std::defer_lock);
+        if (auto model = request.find("model"); model != request.end()) {
+            try {
+                job.model = std::make_unique<ServerModelSelection>(resolve_model_selection(runtime, *model, mode));
+            } catch (const std::exception& error) {
+                res.status = 400;
+                res.set_content(json({{"error", error.what()}, {"code", "invalid_model_config"}}).dump(), "application/json");
+                return;
+            }
+            request.erase(model);
+            request_runtime.ctx_params         = &job.model->context;
+            request_runtime.default_gen_params = &job.model->defaults;
+        } else {
+            model_lock.lock();
+            if (!has_current_model(runtime)) {
+                res.status = 503;
+                res.set_content(R"({"error":"No current model is configured","code":"model_not_loaded"})", "application/json");
+                return;
+            }
+            current_options = request_runtime.ctx_params->to_context_opt();
+        }
+
+        std::string error_message;
+        if (!parse_native_job_request(request, request_runtime, job, error_message)) {
+            if (model_lock.owns_lock())
+                model_lock.unlock();
+            send_error(400, error_message);
+            return;
+        }
+        if (model_lock.owns_lock())
+            model_lock.unlock();
+
+        auto params               = mode == VID_GEN ? job.vid_gen.to_video_opt() : job.img_gen.to_image_opt();
+        SDOptPtr& context_options = job.model ? job.model->options : current_options;
+        // Rendering only probes model metadata; the throwaway context must not
+        // re-register RPC devices the shared context already owns.
+        sd_opt_unset(context_options.get(), "rpc_servers");
+        SDCtxPtr tmp;
+        tmp.reset(create_sd_context(context_options));
+        if (!tmp) {
+            send_error(500, sd_get_last_error());
+            return;
+        }
+        if (apply_server_file_access(tmp.get(), runtime) != SD_STATUS_OK) {
+            send_error(500, sd_get_last_error());
+            return;
+        }
+        const char* source = nullptr;
+        const auto status  = mode == VID_GEN ? sd_ctx_render_video_program(tmp.get(), params.get(), true, &source)
+                                             : sd_ctx_render_image_program(tmp.get(), params.get(), true, &source);
+        if (status != SD_STATUS_OK || !source) {
+            send_error(status == SD_STATUS_BUSY ? 409 : 400, sd_get_last_error());
+            return;
+        }
+        std::string exported = source;
+        if (sd_dgl_check(exported.c_str(), false) != SD_STATUS_OK) {
+            send_error(500, sd_dgl_error());
+            return;
+        }
+
+        const auto& gen_params = mode == VID_GEN ? job.vid_gen.gen_params : job.img_gen.gen_params;
+        auto warnings          = json::array();
+        if (!gen_params.seed || *gen_params.seed < 0)
+            warnings.push_back("The request used a random seed; a concrete seed was baked into the exported script.");
+        if (mode == IMG_GEN && gen_params.batch_count.value_or(1) > 1)
+            warnings.push_back("The request asked for multiple images; the exported script generates one output.");
+
+        res.status = 200;
+        res.set_content(json({{"source", std::move(exported)}, {"warnings", std::move(warnings)}}).dump(), "application/json");
+    } catch (const json::parse_error& error) {
+        res.status = 400;
+        res.set_content(json({{"error", "invalid json"}, {"message", error.what()}}).dump(), "application/json");
+    } catch (const std::exception& error) {
+        res.status = 500;
+        res.set_content(json({{"error", "server_error"}, {"message", error.what()}}).dump(), "application/json");
+    }
+}
+
 void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
     ServerRuntime* runtime = &rt;
     RuntimeRoutes routes(svr, rt);
@@ -591,6 +732,10 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
 
     routes.post("/sdcpp/v1/vid_gen", [runtime](const httplib::Request& req, httplib::Response& res) {
         submit_generation_job(*runtime, req, res, VID_GEN);
+    });
+
+    routes.post("/sdcpp/v1/dgl/export", [runtime](const httplib::Request& req, httplib::Response& res) {
+        export_generation_script(*runtime, req, res);
     });
 
     routes.get(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+))", [runtime](const httplib::Request& req, httplib::Response& res) {
