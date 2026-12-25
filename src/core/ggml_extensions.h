@@ -6,6 +6,12 @@
 void sd_ggml_register_extensions(ggml_backend_t backend);
 void sd_ggml_rotate_convrot(float* values, int64_t width, int group);
 
+struct SDAudioActivation1D {
+    static constexpr int ratio = 2;
+    static constexpr int taps  = 12;
+    static constexpr float eps = 1e-9f;
+};
+
 #ifndef SD_USE_UPSTREAM_GGML
 #include "ggml-ext.h"
 
