@@ -170,6 +170,15 @@ CPU kernels and fusion rules live in `src/core/cpu/`, with registration collecte
 in `cpu/registration.cpp`. CUDA-style and Vulkan implementations live in their
 respective backend directories.
 
+`sd.audio_activation1d.v1` fuses BigVGAN's 2x upsampling, SnakeBeta, and
+2x downsampling on CUDA, HIP, and MUSA. The kernel processes contiguous
+F32 audio in ggml `[time, channels]` order with one alpha and beta per channel.
+Both filters have 12 taps. The upsampling filter uses F32 and the downsampling
+filter accepts F16 or F32. The fused path keeps intermediate samples in F32,
+so results can differ from the separate convolutions that use F16 im2col.
+Unsupported inputs, other backends, and upstream ggml builds use the
+original graph.
+
 `sd.i8_lora_merge.v1` takes an INT8 weight, its F32 scale tensor, and an F32 LoRA
 delta. It rotates the delta when the checkpoint uses convrot, adds it in the
 stored weight's basis, and packs a status word, the new scales, and the INT8

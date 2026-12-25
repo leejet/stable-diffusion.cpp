@@ -980,7 +980,7 @@ namespace LTXV {
                 std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_v2a_gate_adaln_single"])->forward(ctx, av_ca_v2a_gate_input).first;
 
             const std::string prelude = "ltxav.prelude";
-            auto mark_prelude = [&](ggml_tensor* tensor, const char* name) {
+            auto mark_prelude         = [&](ggml_tensor* tensor, const char* name) {
                 sd::ggml_graph_cut::mark_graph_cut(tensor, prelude, name);
             };
             mark_prelude(vx, "vx");
