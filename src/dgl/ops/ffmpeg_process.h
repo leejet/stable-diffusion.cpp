@@ -14,6 +14,7 @@ namespace sd::dgl::ops {
 
     bool ffmpeg_available(bool report_invalid_override = false);
     FFmpegOutput run_ffmpeg(const std::vector<std::filesystem::path>& args, const std::vector<uint8_t>& input, size_t output_limit);
+    FFmpegOutput run_ffmpeg_raw(const std::vector<std::filesystem::path>& args, const uint8_t* input_data, size_t input_size, size_t output_limit);
 }
 
 #endif  // __SD_DGL_OPS_FFMPEG_PROCESS_H__

@@ -133,6 +133,7 @@ struct VidGenJobRequest {
     int output_compression    = 100;
     std::string preview_mode  = "none";
     int preview_interval      = 1;
+    bool no_audio             = false;
 
     SDOptPtr to_video_opt() { return gen_params.to_video_opt(); }
 };

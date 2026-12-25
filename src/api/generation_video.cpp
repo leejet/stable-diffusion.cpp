@@ -1,9 +1,15 @@
 #include "api/generation_program.h"
+#include "stable-diffusion.h"
 
 #include <algorithm>
 #include <cmath>
 
 #include "model/vae/audio_geometry.hpp"
+
+static thread_local bool g_sd_h3_skip_audio_decode = false;
+extern "C" SD_API void sd_h3_set_skip_audio_decode(bool skip) {
+    g_sd_h3_skip_audio_decode = skip;
+}
 
 namespace sd::api {
     static void predictor_option(GenerationTemplate& request, const std::string& option) {
@@ -43,7 +49,9 @@ namespace sd::api {
         auto path            = text(settings.audio_vae_path);
         if (path.empty())
             path = request.context.model.embedded_audio_vae;
-        request.flags["decode_audio"] = !path.empty();
+        request.flags["decode_audio"] = !path.empty() && !g_sd_h3_skip_audio_decode;
+        if (g_sd_h3_skip_audio_decode)
+            path.clear();
         if (!path.empty())
             request.values["audio_vae_path"] = path;
         else

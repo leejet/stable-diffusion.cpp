@@ -453,6 +453,7 @@ static bool parse_vid_gen_request(const json& body,
     }
     request.preview_mode     = body.value("preview", std::string("none"));
     request.preview_interval = body.value("preview_interval", 1);
+    request.no_audio         = body.value("no_audio", false);
     // Intentionally disable prompt-embedded LoRA tag parsing for server APIs.
     if (!request.gen_params.resolve_and_validate(VID_GEN, "", runtime.ctx_params->hires_upscalers_dir, true)) {
         error_message = "invalid generation parameters";
@@ -612,8 +613,31 @@ void register_sdcpp_api_endpoints(httplib::Server& svr, ServerRuntime& rt) {
             return;
         }
 
+        const bool omit_media = req.has_param("omit_media") && req.get_param_value("omit_media") == "1";
+        res.status            = 200;
+        res.set_content(make_async_job_json(manager, *it->second, omit_media).dump(), "application/json");
+    });
+
+    routes.get(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+)/media)", [runtime](const httplib::Request& req, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-store");
+        AsyncJobManager& manager = *runtime->async_job_manager;
+        std::vector<uint8_t> bytes;
+        std::string mime;
+        {
+            std::lock_guard<std::mutex> lock(manager.mutex);
+            purge_expired_jobs(manager);
+            std::string job_id = req.matches[1];
+            auto it            = manager.jobs.find(job_id);
+            if (it == manager.jobs.end() || it->second->status != AsyncJobStatus::Completed || it->second->result_media_bytes.empty()) {
+                res.status = 404;
+                res.set_content(R"({"error":"media not found"})", "application/json");
+                return;
+            }
+            bytes = it->second->result_media_bytes;
+            mime  = it->second->result_media_mime_type.empty() ? "video/mp4" : it->second->result_media_mime_type;
+        }
         res.status = 200;
-        res.set_content(make_async_job_json(manager, *it->second).dump(), "application/json");
+        res.set_content(reinterpret_cast<const char*>(bytes.data()), bytes.size(), mime);
     });
 
     routes.post(R"(/sdcpp/v1/jobs/([A-Za-z0-9_\-]+)/cancel)", [runtime](const httplib::Request& req, httplib::Response& res) {

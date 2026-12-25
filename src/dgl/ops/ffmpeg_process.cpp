@@ -340,6 +340,10 @@ namespace sd::dgl::ops {
     }
 
     FFmpegOutput run_ffmpeg(const std::vector<std::filesystem::path>& args, const std::vector<uint8_t>& input, size_t output_limit) {
+        return run_ffmpeg_raw(args, input.data(), input.size(), output_limit);
+    }
+
+    FFmpegOutput run_ffmpeg_raw(const std::vector<std::filesystem::path>& args, const uint8_t* input_data, size_t input_size, size_t output_limit) {
         const auto executable = find_ffmpeg(true);
         if (executable.empty())
             return {};
@@ -375,8 +379,8 @@ namespace sd::dgl::ops {
                     if (pthread_sigmask(SIG_BLOCK, &mask, nullptr))
                         throw std::runtime_error("cannot block SIGPIPE for FFmpeg writer");
 #endif
-                    for (size_t offset = 0; offset < input.size();) {
-                        const size_t count = pipe_write(in.writer, input.data() + offset, std::min<size_t>(65536, input.size() - offset));
+                    for (size_t offset = 0; offset < input_size;) {
+                        const size_t count = pipe_write(in.writer, input_data + offset, std::min<size_t>(262144, input_size - offset));
                         if (!count)
                             break;
                         offset += count;
