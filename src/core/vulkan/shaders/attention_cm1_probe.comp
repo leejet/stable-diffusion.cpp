@@ -5,63 +5,75 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 
+#include "wmma_layout.h"
+
 layout(local_size_x_id = 0) in;
 layout(binding = 0, std430) writeonly buffer Result {
     uint layout_bits[];
 };
 
-shared float16_t identity[256];
-shared float16_t pattern[256];
+shared float16_t identity[WMMA_ELEMENTS];
+shared float16_t pattern[WMMA_ELEMENTS];
 
 void main() {
     const uint lane = gl_SubgroupInvocationID;
-    for (uint i = lane; i < 256; i += gl_WorkGroupSize.x) {
-        identity[i] = float16_t(i / 16 == i % 16 ? 1 : 0);
+    for (uint i = lane; i < WMMA_ELEMENTS; i += gl_WorkGroupSize.x) {
+        identity[i] = float16_t(i / WMMA_EDGE == i % WMMA_EDGE ? 1 : 0);
         pattern[i]  = float16_t(i + 1);
     }
     barrier();
 
     // I * B gives unique, exactly representable values in both fragments.
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
-    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c =
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
-    coopMatLoad(a, identity, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(b, pattern, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+    coopmat<float16_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseB> b;
+    coopmat<float, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator> c =
+        coopmat<float, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator>(0);
+    coopMatLoad(a, identity, 0, WMMA_EDGE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, pattern, 0, WMMA_EDGE, gl_CooperativeMatrixLayoutColumnMajor);
     c = coopMatMulAdd(a, b, c);
 
-    coopMatLoad(a, pattern, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
-    const uint start = (lane % 16) * 16 + 1;
-    if (gl_SubgroupSize == 64) {
-        const uint first = start + (lane / 16 % 2) * 8 + lane / 32 * 4;
-        bool matches     = a.length() == 4 && b.length() == 4 && c.length() == 4;
-        for (int i = 0; i < 4 && matches; ++i) {
+    coopMatLoad(a, pattern, 0, WMMA_EDGE, gl_CooperativeMatrixLayoutRowMajor);
+    const uint start  = (lane % WMMA_EDGE) * WMMA_EDGE + 1;
+    bool replicated_a = a.length() == WMMA_EDGE;
+    for (int i = 0; i < a.length(); ++i)
+        replicated_a = replicated_a && float(a[i]) == float(start + i);
+    if (gl_SubgroupSize == WAVE64) {
+        const uint first = start + (lane / WMMA_EDGE % 2) * FRAGMENT32 + lane / WAVE32 * FRAGMENT64;
+        bool matches     = a.length() == FRAGMENT64 && b.length() == FRAGMENT64 && c.length() == FRAGMENT64;
+        for (int i = 0; i < FRAGMENT64 && matches; ++i) {
             const float expected = float(first + i);
             matches              = float(a[i]) == expected && float(b[i]) == expected && c[i] == expected;
         }
-        layout_bits[lane] = matches ? 64u : 0u;
+        bool replicated = replicated_a && b.length() == WMMA_EDGE && c.length() == FRAGMENT64;
+        for (int i = 0; i < b.length(); ++i)
+            replicated = replicated && float(b[i]) == float(start + i);
+        for (int i = 0; i < c.length(); ++i)
+            replicated = replicated && c[i] == float(start + lane / WMMA_EDGE + PARTS64 * i);
+        layout_bits[lane] = matches ? PACKED_WAVE64 : replicated ? REPLICATED_WAVE64
+                                                                 : 0u;
         return;
     }
 
-    bool packed_a = a.length() == 8;
+    bool packed_a = a.length() == FRAGMENT32;
     for (int i = 0; i < a.length(); ++i)
-        packed_a = packed_a && float(a[i]) == float(start + (lane / 16) * 8 + i);
-    bool packed_b = b.length() == 8, interleaved_b = packed_b, replicated_b = b.length() == 16;
-    bool packed_c = c.length() == 8, interleaved_c = packed_c;
+        packed_a = packed_a && float(a[i]) == float(start + (lane / WMMA_EDGE) * FRAGMENT32 + i);
+    bool packed_b = b.length() == FRAGMENT32, interleaved_b = packed_b, replicated_b = b.length() == WMMA_EDGE;
+    bool packed_c = c.length() == FRAGMENT32, interleaved_c = packed_c;
     for (int i = 0; i < b.length(); ++i) {
         const float value = float(b[i]);
-        packed_b          = packed_b && value == float(start + (lane / 16) * 8 + i);
-        interleaved_b     = interleaved_b && value == float(start + lane / 16 + 2 * i);
+        packed_b          = packed_b && value == float(start + (lane / WMMA_EDGE) * FRAGMENT32 + i);
+        interleaved_b     = interleaved_b && value == float(start + lane / WMMA_EDGE + PARTS32 * i);
         replicated_b      = replicated_b && value == float(start + i);
     }
     for (int i = 0; i < c.length(); ++i) {
-        packed_c      = packed_c && c[i] == float(start + (lane / 16) * 8 + i);
-        interleaved_c = interleaved_c && c[i] == float(start + lane / 16 + 2 * i);
+        packed_c      = packed_c && c[i] == float(start + (lane / WMMA_EDGE) * FRAGMENT32 + i);
+        interleaved_c = interleaved_c && c[i] == float(start + lane / WMMA_EDGE + PARTS32 * i);
     }
-    layout_bits[lane] = (packed_a ? 32u : 0u) |
-                        (packed_b ? 1u : interleaved_b ? 2u
-                                     : replicated_b    ? 4u
-                                                       : 0u) |
-                        (packed_c ? 8u : interleaved_c ? 16u
-                                                       : 0u);
+    layout_bits[lane] = (packed_a ? PACKED_A : replicated_a ? REPLICATED_A
+                                                            : 0u) |
+                        (packed_b ? PACKED_B : interleaved_b ? INTERLEAVED_B
+                                           : replicated_b    ? REPLICATED_B
+                                                             : 0u) |
+                        (packed_c ? PACKED_C : interleaved_c ? INTERLEAVED_C
+                                                             : 0u);
 }

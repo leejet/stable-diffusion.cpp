@@ -3,24 +3,33 @@
 #ifdef FP16
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define ELEMENT float16_t
-#define ACC_TYPE float16_t
+#ifndef FP32_ACC
+#define HALF_ACC
+#endif
 #else
 #extension GL_EXT_bfloat16 : require
 #define ELEMENT bfloat16_t
+#endif
+#ifdef HALF_ACC
+#define ACC_TYPE float16_t
+#else
 #define ACC_TYPE float
 #endif
-#define ACC(T) coopmat<T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ACC(T) coopmat<T, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator>
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 
-layout(local_size_x = 256, local_size_x_id = 4) in;
+#include "wmma_layout.h"
+
+layout(local_size_x = GEMM_THREADS, local_size_x_id = 4) in;
 
 layout(push_constant) uniform Parameters {
     uint cols;
     uint rows;
     uint k;
+    float output_scale;
 }
 p;
 
@@ -39,6 +48,9 @@ layout(binding = 2, std430) writeonly buffer PackedResult {
 
 layout(binding = 2, std430) writeonly buffer VectorOutput {
     vec4 out4[];
+};
+layout(binding = 3, std430) readonly buffer UpWeights {
+    uvec4 up_weights[];
 };
 layout(binding = 3, std430) readonly buffer Bias {
     vec4 bias[];
@@ -70,29 +82,32 @@ layout(constant_id = 6) const bool PANEL_INPUT  = false;
 layout(constant_id = 7) const bool RESIDUAL     = false;
 layout(constant_id = 8) const uint TABLE_STRIDE = 0;
 layout(constant_id = 9) const uint TABLE_ROWS   = 0;
+layout(constant_id = 10) const bool SPLIT       = false;
 const uint THREADS                              = gl_WorkGroupSize.x;
-const uint WAVES                                = THREADS / 64;
-const uint TILE                                 = WAVES / 2 * 64;
+const uint WAVES                                = THREADS / WAVE64;
+const uint TILE                                 = WAVES / GEMM_WAVE_ROWS * GEMM_WAVE_COLS;
 // With eight waves, reuse the same activation panel across twice as many columns.
-const uint TILE_ROWS  = 128;
+const uint TILE_ROWS  = TILE < GEMM_TILE ? HALF_SMALL_TILE : GEMM_TILE;
 const uint ROW_TILES  = WAVES * 2;
-const uint ROW_BLOCKS = TILE_ROWS / 2 / 16;
+const uint ROW_BLOCKS = TILE_ROWS / GEMM_WAVE_ROWS / WMMA_EDGE;
 const uint TILE_COLS  = SWIGLU ? TILE / 2 : TILE;
-const uint WAVE_COLS  = SWIGLU ? 32 : 64;
-const uint PITCH      = VECTORS + 1;
-const uint LOADS      = VECTORS / 2;
+const uint WAVE_COLS  = SWIGLU ? GEMM_WAVE_COLS / 2 : GEMM_WAVE_COLS;
+const uint PITCH      = VECTORS + LDS_PAD_VECTORS;
+const uint LOADS      = TILE * VECTORS / THREADS;
 const uint A_LOADS    = TILE_ROWS * VECTORS / THREADS;
 // A single 32-element K panel has too little independent work to hide both barriers.
-const bool OVERLAP = PANELS > 1 || VECTORS > 4;
+const bool OVERLAP = PANELS > 1 || VECTORS > HALF_PANEL_VECTORS;
 shared uvec4 tile_a[TILE_ROWS * PITCH];
 shared uvec4 tile_w[TILE * PITCH];
-shared ACC_TYPE tail[WAVES * 256];
+shared ACC_TYPE tail[WAVES * WMMA_ELEMENTS];
 #ifdef FP16
-shared float16_t up_tile[WAVES * 256];
+#ifdef HALF_ACC
+shared float16_t up_tile[WAVES * WMMA_ELEMENTS];
+#endif
 
 #include "f16_rne.glsl"
 uvec2 pack_output(vec4 v) {
-    return uvec2(f16_rne(v.x) | (f16_rne(v.y) << 16), f16_rne(v.z) | (f16_rne(v.w) << 16));
+    return pack_f16_rne(v);
 }
 #else
 #include "bf16_rne.glsl"
@@ -114,10 +129,10 @@ void main() {
     const uint index    = gl_WorkGroupID.y % ROW_TILES * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     const uint row_base = (first + index % count) * TILE_ROWS;
     const uint col_base = index / count * TILE_COLS;
-    const uint wave_row = gl_SubgroupID / (WAVES / 2) * (TILE_ROWS / 2);
-    const uint wave_col = gl_SubgroupID % (WAVES / 2) * WAVE_COLS;
+    const uint wave_row = gl_SubgroupID / (WAVES / GEMM_WAVE_ROWS) * (TILE_ROWS / GEMM_WAVE_ROWS);
+    const uint wave_col = gl_SubgroupID % (WAVES / GEMM_WAVE_ROWS) * WAVE_COLS;
 
-    const uint stride   = p.k / 8;
+    const uint stride   = p.k / HALF_PER_VECTOR;
     const uint a_stride = PANEL_INPUT ? VECTORS : stride;
     const uint vec      = gl_LocalInvocationIndex % VECTORS;
     const uint seq      = gl_LocalInvocationIndex / VECTORS;
@@ -130,14 +145,14 @@ void main() {
             offset_a[i] = min(row_base + row, p.rows - 1) * a_stride + vec;
             next_a[i]   = activations[offset_a[i]];
         }
-        const uint col = SWIGLU ? row % (TILE / 2) + row / (TILE / 2) * p.cols : row;
+        const uint col = SWIGLU ? row % (TILE / 2) + (SPLIT ? 0 : row / (TILE / 2) * p.cols) : row;
         offset_w[i]    = (col_base + col) * stride + vec;
-        next_w[i]      = weights[offset_w[i]];
+        next_w[i]      = SPLIT && row >= TILE / 2 ? up_weights[offset_w[i]] : weights[offset_w[i]];
     }
 
     ACC(ACC_TYPE)
-    sums[ROW_BLOCKS * 4];
-    [[unroll]] for (uint i = 0; i < ROW_BLOCKS * 4; ++i) {
+    sums[ROW_BLOCKS * GEMM_COL_BLOCKS];
+    [[unroll]] for (uint i = 0; i < ROW_BLOCKS * GEMM_COL_BLOCKS; ++i) {
         sums[i] = ACC(ACC_TYPE)(0);
     }
     for (uint base = 0; base < stride; base += PANELS * VECTORS) {
@@ -160,20 +175,21 @@ void main() {
             [[unroll]] for (uint i = 0; i < LOADS; ++i) {
                 if (i < A_LOADS)
                     next_a[i] = activations[offset_a[i] + next_panel];
-                next_w[i] = weights[offset_w[i] + next];
+                const uint row = line + i * (THREADS / VECTORS);
+                next_w[i]      = SPLIT && row >= TILE / 2 ? up_weights[offset_w[i] + next] : weights[offset_w[i] + next];
             }
             // Issue independent global reads before waiting for the LDS stores.
             if (OVERLAP)
                 barrier();
             [[unroll]] for (uint j = 0; j < VECTORS; j += 2) {
-                coopmat<ELEMENT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a[ROW_BLOCKS];
-                coopmat<ELEMENT, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b[4];
+                coopmat<ELEMENT, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseA> a[ROW_BLOCKS];
+                coopmat<ELEMENT, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseB> b[GEMM_COL_BLOCKS];
                 [[unroll]] for (uint i = 0; i < ROW_BLOCKS; ++i) {
-                    coopMatLoad(a[i], tile_a, (wave_row + i * 16) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(a[i], tile_a, (wave_row + i * WMMA_EDGE) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutRowMajor);
                 }
-                [[unroll]] for (uint i = 0; i < 4; ++i) {
+                [[unroll]] for (uint i = 0; i < GEMM_COL_BLOCKS; ++i) {
                     // Pair each wave's gate columns with the same columns in the up projection.
-                    const uint col = SWIGLU ? i % 2 * 16 + i / 2 * (TILE / 2) : i * 16;
+                    const uint col = SWIGLU ? i % GEMM_GLU_BLOCKS * WMMA_EDGE + i / GEMM_GLU_BLOCKS * (TILE / 2) : i * WMMA_EDGE;
                     coopMatLoad(b[i], tile_w, (wave_col + col) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
                 }
                 // Once every wave has read its last fragment, the next panel's
@@ -181,8 +197,8 @@ void main() {
                 if (OVERLAP && j + 2 == VECTORS)
                     barrier();
                 [[unroll]] for (uint m = 0; m < ROW_BLOCKS; ++m) {
-                    [[unroll]] for (uint n = 0; n < 4; ++n) {
-                        sums[m * 4 + n] = coopMatMulAdd(a[m], b[n], sums[m * 4 + n]);
+                    [[unroll]] for (uint n = 0; n < GEMM_COL_BLOCKS; ++n) {
+                        sums[m * GEMM_COL_BLOCKS + n] = coopMatMulAdd(a[m], b[n], sums[m * GEMM_COL_BLOCKS + n]);
                     }
                 }
             }
@@ -190,54 +206,55 @@ void main() {
     }
 
     [[unroll]] for (uint m = 0; m < ROW_BLOCKS; ++m) {
-        const uint row = row_base + wave_row + m * 16;
-        [[unroll]] for (uint n = 0; n < WAVE_COLS / 16; ++n) {
-            const uint col = col_base + wave_col + n * 16;
-#ifndef FP16
+        const uint row = row_base + wave_row + m * WMMA_EDGE;
+        [[unroll]] for (uint n = 0; n < WAVE_COLS / WMMA_EDGE; ++n) {
+            const uint col = col_base + wave_col + n * WMMA_EDGE;
+#ifndef HALF_ACC
             // Without a bias the FP32 accumulator can apply SwiGLU directly in registers.
             if (SWIGLU && !HAS_BIAS) {
-                [[unroll]] for (int i = 0; i < sums[m * 4 + n].length(); ++i) {
-                    const float x      = sums[m * 4 + n][i];
-                    sums[m * 4 + n][i] = x / (1.0 + exp(-x)) * sums[m * 4 + n + 2][i];
+                [[unroll]] for (int i = 0; i < sums[m * GEMM_COL_BLOCKS + n].length(); ++i) {
+                    const float x                    = sums[m * GEMM_COL_BLOCKS + n][i];
+                    sums[m * GEMM_COL_BLOCKS + n][i] = x / (1.0 + exp(-x)) * sums[m * GEMM_COL_BLOCKS + n + GEMM_GLU_BLOCKS][i];
                 }
             }
-            if (!HAS_BIAS && OUT_VECTORS == 0 && TABLE_ROWS == 0 && row + 16 <= p.rows) {
-                coopMatStore(sums[m * 4 + n], result, row * p.cols + col, p.cols, gl_CooperativeMatrixLayoutRowMajor);
+            if (!HAS_BIAS && OUT_VECTORS == 0 && TABLE_ROWS == 0 && row + WMMA_EDGE <= p.rows) {
+                coopMatStore(sums[m * GEMM_COL_BLOCKS + n], result, row * p.cols + col, p.cols, gl_CooperativeMatrixLayoutRowMajor);
                 continue;
             }
 #endif
             if (row >= p.rows)
                 continue;
-            const uint base = gl_SubgroupID * 256;
+            const uint base = gl_SubgroupID * WMMA_ELEMENTS;
             const uint i    = gl_SubgroupInvocationID;
             const uint j    = base + i * 4;
             const uint r    = row + i / 4;
             const uint c    = col / 4 + i % 4;
-#ifndef FP16
+#ifndef HALF_ACC
             // Two FP32 scratch tiles per wave would exceed 64 KiB on the wide path.
             vec4 other;
             if (SWIGLU && HAS_BIAS) {
-                coopMatStore(sums[m * 4 + n + 2], tail, base, 16, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatStore(sums[m * GEMM_COL_BLOCKS + n + GEMM_GLU_BLOCKS], tail, base, WMMA_EDGE, gl_CooperativeMatrixLayoutRowMajor);
                 subgroupMemoryBarrierShared();
                 subgroupBarrier();
                 other = vec4(tail[j], tail[j + 1], tail[j + 2], tail[j + 3]);
                 subgroupBarrier();
             }
 #endif
-            coopMatStore(sums[m * 4 + n], tail, base, 16, gl_CooperativeMatrixLayoutRowMajor);
-#ifdef FP16
+            coopMatStore(sums[m * GEMM_COL_BLOCKS + n], tail, base, WMMA_EDGE, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef HALF_ACC
             if (SWIGLU)
-                coopMatStore(sums[m * 4 + n + 2], up_tile, base, 16, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatStore(sums[m * GEMM_COL_BLOCKS + n + GEMM_GLU_BLOCKS], up_tile, base, WMMA_EDGE, gl_CooperativeMatrixLayoutRowMajor);
 #endif
             subgroupMemoryBarrierShared();
             subgroupBarrier();
             if (r < p.rows) {
                 const uint idx = r * (p.cols / 4) + c;
                 precise vec4 v = vec4(tail[j], tail[j + 1], tail[j + 2], tail[j + 3]);
-#ifdef FP16
+#ifdef HALF_ACC
                 // Match the native FP16 accumulator clamp before any FP32 post-processing.
-                v                    = clamp(v, -65504.0, 65504.0);
-                const vec4 other     = SWIGLU ? clamp(vec4(up_tile[j], up_tile[j + 1], up_tile[j + 2], up_tile[j + 3]), -65504.0, 65504.0) : vec4(0);
+                const float HALF_MAX = 65504.0;
+                v                    = clamp(v, -HALF_MAX, HALF_MAX);
+                const vec4 other     = SWIGLU ? clamp(vec4(up_tile[j], up_tile[j + 1], up_tile[j + 2], up_tile[j + 3]), -HALF_MAX, HALF_MAX) : vec4(0);
                 const bool apply_glu = SWIGLU;
 #else
                 const bool apply_glu = SWIGLU && HAS_BIAS;
@@ -256,7 +273,7 @@ void main() {
                     v                    = residual[idx] + product;
                 }
                 if (OUT_VECTORS != 0)
-                    store_panel(r, c, pack_output(v));
+                    store_panel(r, c, pack_output(v * p.output_scale));
                 else
                     out4[idx] = v;
             }

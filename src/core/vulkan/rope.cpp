@@ -314,6 +314,8 @@ namespace sd_vulkan_rope {
     struct SageBuffers {
         ggml_ext_vulkan_binding scales, mean, partial;
         const ggml_tensor* second = nullptr;
+        uint32_t depth            = 0;
+        bool interleaved          = false;
     };
 
     static ggml_status dispatch_key(const ggml_ext_execution_context* execution, const ggml_ext_vulkan_api* service, const ggml_ext_vulkan_binding* bindings, const SageBuffers& sage, FusedParameters params, uint32_t planes) {
@@ -348,9 +350,10 @@ namespace sd_vulkan_rope {
         status                                = service->dispatch(execution->backend, &reduce, stats, &params.rope.tokens, grid);
         if (status != GGML_STATUS_SUCCESS)
             return status;
+        const uint32_t constants[]             = {sage.depth, sage.interleaved};
         const ggml_ext_vulkan_pipeline pack    = {split ? "sd.rms_rope_sage_k_split.vulkan" : "sd.rms_rope_sage_k.vulkan",
                                                   split ? rms_rope_sage_k_split : rms_rope_sage_k,
-                                                  split ? sizeof(rms_rope_sage_k_split) : sizeof(rms_rope_sage_k), split ? 7u : 6u, size, nullptr, 0, 32, true};
+                                                  split ? sizeof(rms_rope_sage_k_split) : sizeof(rms_rope_sage_k), split ? 7u : 6u, size, constants, 2, 32, true};
         const ggml_ext_vulkan_binding packed[] = {bindings[0], bindings[1], bindings[2], bindings[3], sage.scales, sage.mean, second};
         const uint32_t blocks[]                = {params.dst_tokens / 8, planes, 1};
         return service->dispatch(execution->backend, &pack, packed, &pc, blocks);
@@ -489,13 +492,13 @@ namespace sd_vulkan_rope {
         return GGML_STATUS_SUCCESS;
     }
 
-    ggml_status pack_key(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, ggml_ext_vulkan_binding key, ggml_ext_vulkan_binding scales, ggml_ext_vulkan_binding mean, ggml_ext_vulkan_binding partial, bool split) {
+    ggml_status pack_key(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, ggml_ext_vulkan_binding key, ggml_ext_vulkan_binding scales, ggml_ext_vulkan_binding mean, ggml_ext_vulkan_binding partial, bool split, uint32_t depth, bool interleaved) {
         if (split) {
             const auto* join = nodes[0]->src[0];
             return dispatch(execution, nodes, 3, join->src[0]->src[0], key, 0, uint32_t(join->ne[2]),
-                            {scales, mean, partial, join->src[1]->src[0]});
+                            {scales, mean, partial, join->src[1]->src[0], depth, interleaved});
         }
-        return dispatch(execution, nodes, 3, nullptr, key, 0, 0, {scales, mean, partial});
+        return dispatch(execution, nodes, 3, nullptr, key, 0, 0, {scales, mean, partial, nullptr, depth, interleaved});
     }
 
     static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void*, void*) {

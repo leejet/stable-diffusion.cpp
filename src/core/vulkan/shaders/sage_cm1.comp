@@ -16,16 +16,54 @@
 #extension GL_EXT_float_e4m3 : require
 #endif
 
+#include "wmma_layout.h"
+
 #define ACC(T) coopmat<T, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 #define DOT ACC(int32_t)
 #define FP ACC(float)
 
-#if defined(PROBE) || defined(PROBE_FP8)
+#if defined(PROBE) || defined(PROBE_FP8) || defined(PROBE_P)
 layout(local_size_x = 32) in;
 layout(binding = 0, std430) writeonly buffer Result {
     uint layouts[];
 };
-#ifdef PROBE_FP8
+#ifdef PROBE_P
+layout(constant_id = 0) const bool INTERLEAVED = false;
+shared int8_t bytes[WMMA_ELEMENTS];
+shared float16_t halves[WMMA_ELEMENTS];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    for (uint i = lane; i < WMMA_ELEMENTS; i += WAVE32) {
+        bytes[i]  = int8_t(int(i) - int(SAGE_P_ZERO));
+        halves[i] = float16_t(i);
+    }
+    barrier();
+    coopmat<int8_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseB> b;
+    coopmat<float16_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseB> h;
+    coopMatLoad(b, bytes, 0, WMMA_EDGE, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(h, halves, 0, WMMA_EDGE, gl_CooperativeMatrixLayoutColumnMajor);
+    const uint base = lane % WMMA_EDGE * WMMA_EDGE;
+    bool direct_b = b.length() == FRAGMENT32, direct_h = h.length() == FRAGMENT32;
+    bool ordered_b = INTERLEAVED && (b.length() == FRAGMENT32 || b.length() == WMMA_EDGE);
+    bool ordered_h = INTERLEAVED && (h.length() == FRAGMENT32 || h.length() == WMMA_EDGE);
+    for (int i = 0; i < b.length(); ++i) {
+        const uint index = uint(int(b[i]) + int(SAGE_P_ZERO)) - base;
+        direct_b         = direct_b && index == (INTERLEAVED ? lane / WMMA_EDGE + PARTS32 * i : lane / WMMA_EDGE * FRAGMENT32 + i);
+        ordered_b        = ordered_b && index == (b.length() == WMMA_EDGE ? uint(i) : lane / WMMA_EDGE * FRAGMENT32 + i);
+    }
+    for (int i = 0; i < h.length(); ++i) {
+        const uint index = uint(h[i]) - base;
+        direct_h         = direct_h && index == (INTERLEAVED ? lane / WMMA_EDGE + PARTS32 * i : lane / WMMA_EDGE * FRAGMENT32 + i);
+        ordered_h        = ordered_h && index == (h.length() == WMMA_EDGE ? uint(i) : lane / WMMA_EDGE * FRAGMENT32 + i);
+    }
+    layouts[lane] = (direct_b ? SAGE_DIRECT : ordered_b ? SAGE_REORDER
+                                                        : 0u) |
+                    ((direct_h ? SAGE_DIRECT : ordered_h ? SAGE_REORDER
+                                                         : 0u)
+                     << SAGE_LAYOUT_BITS);
+}
+#elif defined(PROBE_FP8)
 shared uint8_t tags[2 * 16 * DEPTH];
 
 void main() {
@@ -112,8 +150,11 @@ layout(local_size_x = 128) in;
 #endif
 layout(constant_id = 0) const uint D           = 128;
 layout(constant_id = 1) const bool INTERLEAVED = false;
-#ifdef NATIVE_FP8
+#if defined(NATIVE_FP8)
 layout(constant_id = 2) const bool REGISTER_P = false;
+#elif DEPTH == 16
+layout(constant_id = 2) const uint P_LAYOUT = 0;
+const bool REGISTER_P                       = P_LAYOUT != 0;
 #else
 const bool REGISTER_P = false;
 #endif
@@ -193,6 +234,11 @@ uint element(uint r, uint i) {
 }
 #endif
 
+#if DEPTH == 16 && !defined(NATIVE_FP8)
+#extension GL_GOOGLE_include_directive : require
+#include "wmma_probability.glsl"
+#endif
+
 const uint QK_VEC = D / 16;
 #ifdef INT8_PV
 #define VALUE int8_t
@@ -221,7 +267,11 @@ const uint VEC = 8;
 // row count so each row can shift cooperative loads by one bank group.
 shared uvec4 panel[D * VEC + (D < 64 ? 64 : D)];
 const uint PITCH = 64 + 64 / VEC;
+#if DEPTH == 16 && !defined(NATIVE_FP8)
+shared VALUE prob[REGISTER_P ? 1 : 4 * 16 * PITCH];
+#else
 shared VALUE prob[4 * 16 * PITCH];
+#endif
 
 float row_max(float x, uint lane) {
 #if DEPTH == 32
@@ -268,7 +318,7 @@ void main() {
 #ifndef DIRECT_KV
         barrier();
         [[unroll]] for (uint j = 0; j < QK_VEC / 2; ++j) {
-            const uint idx = gl_LocalInvocationIndex + j * 128;
+            const uint idx = gl_LocalInvocationIndex + j * gl_WorkGroupSize.x;
             if (PAIRED_KV) {
                 panel[idx] = v[(kv * tiles + tile) * D * VEC + idx];
                 continue;
@@ -317,7 +367,11 @@ void main() {
                 const uint t = start + b;
                 [[unroll]] for (uint i = 0; i < COLS; ++i) {
                     const uint col = t * 16 + (DEPTH == 32 && REGISTER_P ? lane % 4 * 4 + i : column_index(lane, i));
+#if DEPTH == 16 && !defined(NATIVE_FP8)
+                    const float ks = k_scale[key + t * WMMA_EDGE + lane / WMMA_EDGE * FRAGMENT32 + i];
+#else
                     const float ks = k_scale[key + col];
+#endif
 #if defined(FP8_K16) || defined(DIRECT_KV)
                     const bool valid = true;
 #else
@@ -342,9 +396,15 @@ void main() {
 #else
         if (!PAIRED_KV) {
             barrier();
-            [[unroll]] for (uint j = 0; j < D * VEC / 128; ++j) {
-                const uint idx         = gl_LocalInvocationIndex + j * 128;
-                panel[idx + idx / VEC] = v[(kv * tiles + tile) * D * VEC + idx];
+            [[unroll]] for (uint j = 0; j < D * VEC / gl_WorkGroupSize.x; ++j) {
+                const uint idx = gl_LocalInvocationIndex + j * gl_WorkGroupSize.x;
+                uint row       = idx / VEC;
+#if DEPTH == 16 && !defined(NATIVE_FP8)
+                // Feed consecutive channels to each half-wave despite even/odd accumulator rows.
+                if (INTERLEAVED)
+                    row = interleave_channel(row);
+#endif
+                panel[row * (VEC + 1) + idx % VEC] = v[(kv * tiles + tile) * D * VEC + idx];
             }
         }
 #endif
@@ -409,24 +469,36 @@ void main() {
                 [[unroll]] for (uint i = 0; i < COLS; ++i) {
                     float x = exp2(fma(scores[t][element(r, i)], scale[r], -origin));
 #ifdef INT8_PV
-                    x = min(255.0, roundEven(255.0 * x));
+                    const float probability_max = float(2 * SAGE_P_ZERO - 1);
+                    x                           = min(probability_max, roundEven(probability_max * x));
 #elif defined(NATIVE_FP8)
                     x *= 256.0;
 #endif
                     subtotal += x;
                     const uint pos = scratch + row_index(lane, r) * PITCH + t * 16 + column_index(lane, i);
-#ifdef INT8_PV
-                    prob[pos] = int8_t(x - 128.0);
-#elif defined(NATIVE_FP8)
+#ifdef NATIVE_FP8
                     if (REGISTER_P) {
                         probabilities[t / 2][r * 8 + (t % 2) * 4 + i] = VALUE(x);
                     } else {
                         prob[pos] = VALUE(x);
                     }
 #else
-                    prob[pos] = VALUE(x);
+#ifdef INT8_PV
+                    x -= float(SAGE_P_ZERO);
+#endif
+#if DEPTH == 16
+                    if (REGISTER_P) {
+                        probabilities[t][i] = VALUE(x);
+                    } else
+#endif
+                        prob[pos] = VALUE(x);
 #endif
                 }
+#if DEPTH == 16 && !defined(NATIVE_FP8)
+                if (P_LAYOUT == SAGE_REORDER) {
+                    order_probabilities(probabilities[t]);
+                }
+#endif
 #endif
             }
             sum[r] = sum[r] * rescale[r] + subtotal * weight[r];
@@ -476,7 +548,8 @@ void main() {
                 [[unroll]] for (uint i = 0; i < COLS; ++i) {
                     const uint e = element(r, i);
 #ifdef INT8_PV
-                    const float x = float(acc[e] + correction[channel + column_index(lane, i)]);
+                    const uint c  = DEPTH == 16 ? lane / WMMA_EDGE * FRAGMENT32 + i : column_index(lane, i);
+                    const float x = float(acc[e] + correction[channel + c]);
 #elif defined(HALF_ACC)
                     const float x = partial_sum[e];
 #else
@@ -529,7 +602,11 @@ void main() {
 #endif
         [[unroll]] for (uint d = 0; d < D / 16; ++d) {
             [[unroll]] for (uint i = 0; i < COLS; ++i) {
+#if DEPTH == 16 && !defined(NATIVE_FP8)
+                const uint channel = d * WMMA_EDGE + lane / WMMA_EDGE * FRAGMENT32 + i;
+#else
                 const uint channel = d * 16 + column_index(lane, i);
+#endif
                 if (channel < p.dim) {
                     float x = result[d][element(r, i)] / sum[r];
 #if defined(INT8_PV) || defined(NATIVE_FP8)
