@@ -38,11 +38,8 @@ layout(binding = 4) writeonly buffer Scales {
     float scales[];
 };
 #ifdef PACK_KEY
-#ifdef SPLIT_INPUT
-const uint KV_DEPTH = 16;
-#else
-const uint KV_DEPTH = 32;
-#endif
+layout(constant_id = 0) const uint KV_DEPTH    = 0;
+layout(constant_id = 1) const bool INTERLEAVED = false;
 layout(binding = 5) readonly buffer Mean {
     float means[];
 };
@@ -182,9 +179,9 @@ void main() {
     }
     const vec4 magnitude      = abs(key);
     const float peak          = max(1e-12, subgroupMax(max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w))));
-    const float inverse_scale = quant_ratio(127.0, peak);
+    const float inverse_scale = quant_ratio(SAGE_I8_PEAK, peak);
     if (lane == 0)
-        scales[row] = token < pc.tokens ? quant_ratio(peak, 127.0) : 0.0;
+        scales[sage_scale_index(row, INTERLEAVED)] = token < pc.tokens ? quant_ratio(peak, SAGE_I8_PEAK) : 0.0;
     [[unroll]] for (uint i = 0; i < 4; ++i)
         data_d[sage_key_index(row, lane, i, 4, KV_DEPTH)] = int8_t(roundEven(key[i] * inverse_scale));
 }
@@ -204,9 +201,9 @@ void main() {
             const uint dst_row        = row + pc.dst_offset;
             const vec4 magnitude      = abs(result);
             const float peak          = max(1e-12, subgroupMax(max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w))));
-            const float inverse_scale = quant_ratio(127.0, peak);
+            const float inverse_scale = quant_ratio(SAGE_I8_PEAK, peak);
             if (lane == 0)
-                scales[dst_row] = quant_ratio(peak, 127.0);
+                scales[dst_row] = quant_ratio(peak, SAGE_I8_PEAK);
             [[unroll]] for (uint i = 0; i < 4; ++i)
                 data_d[dst_row * (2 * pc.half_dim) + lane + i * 32] = int8_t(roundEven(result[i] * inverse_scale));
 #else

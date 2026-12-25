@@ -1,3 +1,7 @@
+#include "wmma_layout.h"
+
+const float SAGE_I8_PEAK = float(SAGE_P_ZERO - 1);
+
 // At a quantization midpoint a one-ulp reciprocal error can move a
 // component by a full INT8 or FP8 step.
 float quant_ratio(float x, float y) {
@@ -6,7 +10,14 @@ float quant_ratio(float x, float y) {
     return result;
 }
 
+// Group the even and odd keys separately for interleaved Wave32 accumulators.
+uint sage_scale_index(uint row, bool interleaved) {
+    return interleaved ? row / WMMA_EDGE * WMMA_EDGE + row % PARTS32 * FRAGMENT32 + row % WMMA_EDGE / PARTS32 : row;
+}
+
 uint sage_key_index(uint row, uint lane, uint block, uint blocks, uint depth) {
+    if (depth == 0)
+        return (row * blocks + block) * 32 + lane;
     const uint fragment = row / 16 * blocks + block;
     if (depth == 16) {
         // A lane holds eight bytes from each of two adjacent WMMA fragments.
