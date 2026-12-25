@@ -369,14 +369,11 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     result["defaults"]         = top_level_defaults;
     result["defaults_by_mode"] = defaults_by_mode;
     const int64_t max_generation_pixels = runtime.svr_params->max_generation_pixels;
-    const int max_dimension             = runtime.svr_params->max_generation_dimension();
-    // Clients that cap each axis separately get the largest square that fits
-    // the pixel budget; the pixel budget itself is authoritative.
-    result["limits"] = {
+    result["limits"]                    = {
         {"min_width", 64},
-        {"max_width", max_dimension},
+        {"max_width", k_max_allowed_generation_dimension},
         {"min_height", 64},
-        {"max_height", max_dimension},
+        {"max_height", k_max_allowed_generation_dimension},
         {"max_generation_pixels", max_generation_pixels},
         {"max_batch_count", 8},
         {"max_queue_size", manager.max_pending_jobs},

@@ -47,8 +47,6 @@ struct SDSvrParams {
     sd_log_level_t log_level = SD_LOG_INFO;
     bool color               = false;
 
-    // Largest per-axis size whose square fits max_generation_pixels.
-    int max_generation_dimension() const;
     ArgOptions get_options();
     void add_access_options(ArgOptions& options, const std::vector<ArgOptions>& groups);
     bool validate();

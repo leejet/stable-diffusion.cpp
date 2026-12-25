@@ -932,10 +932,10 @@ requested width × height per image or video frame, including hires targets;
 batch size and video frame count are not multiplied in. Model alignment may
 round the generated dimensions by less than one alignment step, so the limit
 applies to requested rather than aligned sizes. `limits.max_width` and
-`limits.max_height` are advisory caps derived from it as the largest square
-that fits the pixel budget, for clients that cap each axis separately; they
-are not enforced per-axis limits, so a wider size is accepted when the other
-axis is correspondingly smaller.
+`limits.max_height` are the fixed hard per-axis limit (16384), exposed
+separately from the pixel budget: a dimension up to that limit is accepted
+when the other axis is correspondingly smaller so that the requested
+width × height fits `limits.max_generation_pixels`.
 
 | Field | Type |
 | --- | --- |

@@ -282,17 +282,6 @@ static int parse_weight_ttl(int argc, const char** argv, int index, int& ttl) {
     return -1;
 }
 
-int SDSvrParams::max_generation_dimension() const {
-    if (max_generation_pixels <= 0)
-        return 0;
-    int64_t dimension = static_cast<int64_t>(std::sqrt(static_cast<double>(max_generation_pixels)));
-    while ((dimension + 1) * (dimension + 1) <= max_generation_pixels)
-        ++dimension;
-    while (dimension * dimension > max_generation_pixels)
-        --dimension;
-    return static_cast<int>(dimension);
-}
-
 ArgOptions SDSvrParams::get_options() {
     ArgOptions options;
 
