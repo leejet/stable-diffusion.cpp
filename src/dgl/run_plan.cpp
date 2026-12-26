@@ -1,6 +1,7 @@
 #include "run_plan.h"
 
 #include <algorithm>
+#include <chrono>
 #include <set>
 
 #include "context.h"
@@ -96,6 +97,8 @@ namespace sd::dgl {
                              entry.used_bytes / double(MiB), entry.compute / double(MiB), entry.segment_compute / double(MiB), entry.reserve / double(MiB));
                 else
                     log_plan("    not measured, %.2f MiB reserved", entry.reserve / double(MiB));
+                for (const auto& [backend, bytes] : entry.split_compute)
+                    log_plan("    %s: %.2f MiB compute", ggml_backend_name(backend), bytes / double(MiB));
             }
             for (const auto& phase : graph.phases) {
                 std::string names;
@@ -184,8 +187,9 @@ namespace sd::dgl {
     }
 
     void RunPlan::measure(const Values& inputs) {
-        const auto start = ggml_time_us();
+        const auto start = std::chrono::steady_clock::now();
         sd::DryRun recorder;
+        const auto initial_models = models_.size();
         bool complete = false;
         try {
             dry_run(graph_, state_, *this, inputs);
@@ -203,6 +207,8 @@ namespace sd::dgl {
                 throw;
             LOG_DEBUG("auto-fit dry run stopped: %s", error.what());
         }
+        if (models_.size() != initial_models)
+            update_budgets();
         // Models share a weights key with their LoRA variants, which execute in their place.
         for (const auto& graph : recorder.graphs()) {
             // A graph belongs to the model whose weights it reads most, not to LoRA adapters it also reads.
@@ -217,6 +223,14 @@ namespace sd::dgl {
                 entry.measured        = true;
                 entry.compute         = std::max(entry.compute, graph.buffers.front().bytes);
                 entry.segment_compute = std::max(entry.segment_compute, graph.segment_buffers.front().bytes);
+                if (graph.buffers.size() > 1) {
+                    for (const auto& buffer : graph.buffers) {
+                        auto& peak    = entry.split_compute[buffer.backend];
+                        peak          = std::max(peak, buffer.bytes);
+                        entry.compute = std::max(entry.compute, peak);
+                    }
+                    entry.segment_compute = entry.compute;
+                }
             }
         }
         // Allocation estimates drift by about this much, as in the runtime's segmentation decision.
@@ -234,9 +248,10 @@ namespace sd::dgl {
             const auto compute = budget != budgets_.end() && add_size(weight_bytes(entry), entry.compute) > budget->second.bytes
                                      ? entry.segment_compute
                                      : entry.compute;
-            entry.reserve      = add_size(compute, headroom);
+            const auto measured_reserve = add_size(compute, headroom);
+            entry.reserve               = complete ? measured_reserve : std::max(entry.reserve, measured_reserve);
         }
-        const auto elapsed = (ggml_time_us() - start) / 1000.0;
+        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         if (state_.context.dry_run)
             LOG_INFO("dry run measured %zu graph%s in %.2f ms", recorder.graphs().size(), recorder.graphs().size() == 1 ? "" : "s", elapsed);
         else
@@ -467,11 +482,17 @@ namespace sd::dgl {
             }
     }
 
-    void RunPlan::resource_loaded(const Expr* expression, const Value& value) {
-        prepared_.erase(expression);
+    void RunPlan::resource_loaded(const Expr* expression, const Value& value, bool dry_run) {
+        if (!dry_run)
+            prepared_.erase(expression);
         for (const auto& call : graph_.resources) {
             if (call.expression != expression)
                 continue;
+            if (dry_run) {
+                if (call.deferred)
+                    add_model(call, value);
+                break;
+            }
             const auto origin = origins_.find(expression);
             const auto before = origin == origins_.end() ? 0 : models_[origin->second].id;
             const auto index  = add_model(call, value);

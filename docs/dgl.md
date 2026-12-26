@@ -49,7 +49,8 @@ loading weights. It does not check model-specific tensor compatibility.
 Use `sd-cli -M dgl --script program.dgl --dry-run` to build model graphs and
 report memory estimates. This requires local model files and reads script
 inputs. The CLI skips automatic downloads, previews, save operations and
-`--tensor` exports. Model calls return zero-filled tensors internally, so
+`--tensor` exports. Media encoders produce bytes that later operations can
+decode. Model calls return zero-filled tensors internally, so
 data-dependent paths can differ from a real run. Use `--check` separately.
 
 `--tensor NAME FILE.npy` exports a named output, and can be repeated. The result

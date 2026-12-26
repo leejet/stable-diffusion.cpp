@@ -48,7 +48,7 @@ namespace sd {
         Tensor<float> read_graph_tensor(ggml_tensor* tensor, const char* label);
         void copy_data_to_backend_tensor(ggml_cgraph* graph);
         const GraphCutPlan& resolve_graph_cut_plan(ggml_cgraph* graph);
-        bool assign_graph_cut_layer_split_backends(ggml_cgraph* graph);
+        bool assign_graph_cut_layer_split_backends(ggml_cgraph* graph, bool dry_run = false);
         ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr, bool dry_run = false);
         std::vector<ExecutionSession::DryRunSegment> measure_segments(ggml_cgraph* graph, const GraphCutPlan& plan);
         std::vector<DeviceMemoryRequest> memory_requests(const std::vector<BackendBufferSize>& sizes, size_t pending_cache_bytes) const;
@@ -298,7 +298,7 @@ namespace sd {
                                                 task_.description.c_str());
     }
 
-    bool GraphExecution::assign_graph_cut_layer_split_backends(ggml_cgraph* gf) {
+    bool GraphExecution::assign_graph_cut_layer_split_backends(ggml_cgraph* gf, bool dry_run) {
         session_.node_assignments_.clear();
         if (!session_.layer_split_enabled_) {
             return true;
@@ -316,7 +316,7 @@ namespace sd {
                 return false;
             }
             std::vector<ggml_tensor*> graph_params = collect_used_param_tensors(gf);
-            if (!graph_params.empty() &&
+            if (!dry_run && !graph_params.empty() &&
                 !manager->residency().assign_compute_backend(graph_params, session_.backend_)) {
                 LOG_ERROR("%s graph-cut layer split failed to assign unmarked graph params to %s",
                           task_.description.c_str(),
@@ -335,7 +335,7 @@ namespace sd {
                     session_.node_assignments_[node] = session_.backend_;
                 }
             }
-            if (!session_.primary_notice_logged_) {
+            if (!dry_run && !session_.primary_notice_logged_) {
                 LOG_WARN("%s graph-cut layer split: graph has no mark_graph_cut segments; using primary backend %s for %zu graph params",
                          task_.description.c_str(),
                          sd::layer_split_backend_device_display_name(session_.backend_).c_str(),
@@ -388,6 +388,9 @@ namespace sd {
             return false;
         }
 
+        session_.node_assignments_ = std::move(assignment.node_assignments);
+        if (dry_run)
+            return true;
         for (size_t i = 0; i < split_backends.size(); i++) {
             if (assignment.tensors_by_backend[i].empty()) {
                 continue;
@@ -400,7 +403,6 @@ namespace sd {
             }
         }
 
-        session_.node_assignments_ = std::move(assignment.node_assignments);
         sd::log_graph_cut_layer_split_assignment(task_.description.c_str(), split_backends, assignment);
 
         return true;
@@ -527,7 +529,9 @@ namespace sd {
     }
 
     ComputeResult GraphExecution::dry_run(DryRun& recorder) {
-        auto* graph       = task_.graph;
+        auto* graph = task_.graph;
+        if (!assign_graph_cut_layer_split_backends(graph, true))
+            return {};
         const auto params = collect_used_param_tensors(graph);
         DryRunGraph record;
         record.description = task_.description;
@@ -543,7 +547,11 @@ namespace sd {
                 recorder.add_weight(key, ggml_get_name(param), ggml_nbytes(param));
             }
         }
-        const auto retained    = session_.cache_.dry_run_inputs(dry_run_inputs_);
+        auto retained = session_.cache_.dry_run_inputs(dry_run_inputs_);
+        if (recorder.external_input.tensor) {
+            dry_run_inputs_.insert(recorder.external_input.tensor);
+            retained = add_bytes(retained, recorder.external_input.workspace_bytes);
+        }
         const auto& plan       = resolve_graph_cut_plan(graph);
         const bool can_segment = session_.can_segment_graph() && !sd_backend_is_cpu(session_.backend_) &&
                                  plan.valid && plan.has_cuts && plan.segments.size() > 1;
@@ -1352,8 +1360,14 @@ namespace sd {
         struct Restore {
             ExecutionSession& session;
             decltype(session.params_) params;
-            ~Restore() { session.params_ = std::move(params); }
-        } restore{session, session.params_};
+            decltype(session.weight_assignments_) weights;
+            decltype(session.node_assignments_) nodes;
+            ~Restore() {
+                session.params_             = std::move(params);
+                session.weight_assignments_ = std::move(weights);
+                session.node_assignments_   = std::move(nodes);
+            }
+        } restore{session, session.params_, session.weight_assignments_, std::move(session.node_assignments_)};
         GraphExecution execution(*this, session, task);
         return execution.dry_run(recorder);
     }

@@ -27,6 +27,7 @@ namespace sd::dgl {
             size_t compute         = 0;
             size_t segment_compute = 0;
             size_t used_bytes      = 0;
+            std::map<ggml_backend_t, size_t> split_compute;
         };
         const Graph& graph_;
         RunState& state_;
@@ -58,7 +59,7 @@ namespace sd::dgl {
         ~RunPlan();
         Value load_resource(const Expr* expression, const Registry::Entry& operation, Values& args);
         void enter(const Expr* statement, const std::vector<const Expr*>& call_path = {}, bool after = false);
-        void resource_loaded(const Expr* expression, const Value& value);
+        void resource_loaded(const Expr* expression, const Value& value, bool dry_run);
     };
 }
 

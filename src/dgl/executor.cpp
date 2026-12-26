@@ -242,10 +242,11 @@ namespace sd::dgl {
                 const auto& execute = state_.dry_run && operation.dry_run ? operation.dry_run : operation.execute;
                 Value value         = operation.resource() ? (state_.plan ? state_.plan->load_resource(expr.get(), *bound.operation, args) : state_.context.load(*bound.operation, args, true))
                                                            : execute(args, state_);
-                if (operation.resource() && !state_.dry_run) {
+                if (operation.resource()) {
                     if (state_.plan)
-                        state_.plan->resource_loaded(expr.get(), value);
-                    state_.context.finish_resource_loading(value);
+                        state_.plan->resource_loaded(expr.get(), value, state_.dry_run);
+                    if (!state_.dry_run)
+                        state_.context.finish_resource_loading(value);
                 }
                 state_.events.check_cancelled();
                 auto output_type = operation.output.same_type_as.empty()

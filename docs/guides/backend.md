@@ -202,13 +202,17 @@ measures its compute graph without allocating compute buffers or writing
 outputs. The plan counts the weights the component reads and reserves its
 peak compute memory, including live caches, plus 128 MiB. When the weights
 and that peak exceed the GPU's budget, the reserve uses the largest graph
-segment, including its live caches. Tiled VAE decoding uses host tiling during
-measurement, so the estimate excludes the GPU tile window.
+segment, including its live caches. GPU tiled VAE decoding includes the rolling
+window in the estimate and falls back to host tiling if it does not fit.
+For layer splits, the plan reports compute memory per backend and reserves
+the largest per-device peak plus headroom on each participating GPU.
 When neither the whole graph nor its segments
 fit, calls with a fallback, such as VAE tiling, take it as execution would; other
 calls keep their full measurement. LoRA variants count toward their base component.
 Components the dry run does not reach keep their whole weight size and a
-reserve of 2 GiB for `diffusion` and `te` and 1 GiB for other components. With
+reserve of 2 GiB for `diffusion` and `te` and 1 GiB for other components.
+If automatic measurement stops early, these defaults also serve as minimum
+reserves for partially measured components. With
 `-v`, the plan prints the measured sizes and how long the dry run took. Components keep
 their runtime backend as their params backend; weights that do not fit move to
 RAM, then disk, as described in [weight residency](#weight-residency). When the

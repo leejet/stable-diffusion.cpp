@@ -49,6 +49,12 @@ namespace sd {
 
         static DryRun* active();
 
+        // An input backed by a caller-owned workspace that stays live during graph execution.
+        struct ExternalInput {
+            const ggml_tensor* tensor = nullptr;
+            size_t workspace_bytes    = 0;
+        } external_input;
+
         // Marks calls whose caller retries with less work, such as tiling, when a graph does not
         // fit. Only there does a dry run report a capacity failure; elsewhere it records the
         // graph and continues, since callers without a fallback may not handle a failure.

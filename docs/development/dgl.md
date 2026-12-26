@@ -26,17 +26,18 @@ use the same compiler and executor. The C API keeps the rendered source in
    weights it reads and returns zeros without allocating compute buffers.
    The measurement includes live runner caches and newly staged outputs.
    Only successful calls publish cache shapes, which expire at runner end.
-   The conditioning cache is bypassed. VAE tiling uses the host path to avoid
-   GPU allocations and kernel launches outside the runner.
+   The conditioning cache is bypassed. GPU VAE tiling measures one spatial tile
+   with all its temporal chunks and the rolling window, without allocating
+   device buffers or launching tile kernels. It retries on the host if needed.
    A layout that does not fit reports an allocation failure when the caller
    supports a smaller retry or enters an `sd::DryRun::Fallback` scope.
    Elsewhere the graph is recorded and the dry run goes on, since
    such callers may not handle a failure. Measurement checks host memory without
    reclaiming it, and any other failure stops the dry run. The executor runs an
-   operation's `dry_run` hook instead of `execute` when it has one; saving and
-   encoding operations use it to skip their effects. Events stay quiet and logs
-   drop to debug level. A failed dry run leaves the unmeasured models at their
-   default estimates.
+   operation's `dry_run` hook when present. Saves skip file writes. Media
+   encoders still produce bytes for downstream decoders. Events stay quiet
+   and logs drop to debug level. An incomplete automatic dry run keeps the
+   full weight size and at least the default compute reserve for each model.
    An explicit `--dry-run` always measures the graph, including when auto-fit
    is disabled. It propagates errors to the caller and returns a void DGL
    result after planning. It skips the normal execution step.

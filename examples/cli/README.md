@@ -48,8 +48,8 @@ Native image/video generation and upscaling print the translated DGL program
 before execution at debug level (`--log-level debug`).
 
 Use `--dry-run` with `img_gen`, `vid_gen`, `upscale` or a DGL script to
-estimate memory before inference. For example, from the build directory,
-run `sd-cli -m model.safetensors -p "a cat" -W 768 -H 768 --dry-run`.
+estimate memory before inference. From the build directory on Linux or macOS,
+run `./bin/sd-cli -m model.safetensors -p "a cat" -W 768 -H 768 --dry-run`.
 The default log shows each component's backend, weight size, peak compute
 memory and reserve. This works on CPU and single GPUs, including with
 `--auto-fit off`. Image batches measure the first image.

@@ -188,7 +188,6 @@ namespace sd::dgl::models {
         auto tiling_params                = first_stage_model->resolve_tiling_params(vae_tiling_params);
         const bool prefer_temporal_tiling = decode_video && latents.dim() == 5 && latents.shape()[2] > 1 &&
                                             first_stage_model->can_temporal_tile_decode();
-        sd::DryRun::Fallback fallback;
         for (;;) {
             int tile_size_w = static_cast<int>(latents.shape()[0]);
             int tile_size_h = static_cast<int>(latents.shape()[1]);
@@ -198,6 +197,10 @@ namespace sd::dgl::models {
                                                    latents.shape()[0], latents.shape()[1])) {
                 break;
             }
+            std::optional<sd::DryRun::Fallback> fallback;
+            if (sd::DryRun::active() && sd::backend_fit::can_retry_vae_tiling(tiling_params, prefer_temporal_tiling,
+                                                                              tile_size_w, tile_size_h, first_stage_model->get_scale_factor()))
+                fallback.emplace();
             auto decoded = first_stage_model->decode(n_threads, latents, tiling_params, decode_video, circular_x, circular_y, false, packed);
             if (packed && !packed->empty()) {
                 if (sd_version_is_minimax_h3_image(version()))
