@@ -1389,7 +1389,7 @@ or PCM16. The built-in WebM encoder writes silent independent VP8 frames.
 WebM with audio uses FFmpeg and Opus. Without FFmpeg, saving WebM with audio
 fails and writes no file; save as `.avi` instead. With FFmpeg but without its
 `libvpx-vp9`/`libopus` encoders, saving WebM with audio also fails; `.mp4`
-(when FFmpeg provides `libx264`) or `.avi` work instead. Select
+(when FFmpeg provides `libx264` and `aac`) or `.avi` work instead. Select
 `codec="vp9"` to use the FFmpeg encoder for silent WebM as well.
 The FFmpeg MP4 encoder uses H.264/AAC and pads odd dimensions to even values.
 Animated WebP uses the built-in WebP encoder and supports video only.

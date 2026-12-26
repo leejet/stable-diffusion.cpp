@@ -1691,6 +1691,7 @@ Output format behavior:
 - `webp` means animated WebP
 - `avi` means MJPG AVI
 - `webm` uses built-in silent VP8 WebM when available; WebM with audio requires FFmpeg (VP9/Opus) and fails with an actionable error when FFmpeg is unavailable
+- with `SD_WEBM=OFF` and no FFmpeg, `webm` is omitted from the supported formats and requests using it are rejected as an invalid `output_format` before encoding
 - `mp4` uses FFmpeg and returns fragmented H.264/AAC MP4
 
 ### Result Payload
