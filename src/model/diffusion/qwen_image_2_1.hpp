@@ -350,7 +350,6 @@ namespace Qwen {
                 }
             }
             sd::ggml_graph_cut::mark_graph_cut(joint, "qwen_image_2_1.prelude", "joint");
-            pe = sd::ggml_graph_cut::retain_input(ctx->ggml_ctx, pe, "qwen_image_2_1.prelude", "pe");
             for (int i = 0; i < config.num_layers; ++i) {
                 const std::string layer = "transformer_blocks." + std::to_string(i);
                 auto layer_cache        = cache;

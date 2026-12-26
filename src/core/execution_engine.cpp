@@ -33,12 +33,14 @@ namespace sd {
         std::shared_ptr<DeviceResidencyManager> manager_;
         std::unordered_set<const ggml_tensor*> params_tensor_set_;
         std::unordered_set<const ggml_tensor*> dry_run_inputs_;
+        std::unordered_map<const ggml_tensor*, std::string> shared_inputs_;
         ggml_status last_compute_status_ = GGML_STATUS_FAILED;
         Tensor<float> output_;
         std::string device_memory_error_;
         AllocStatus failure_ = AllocStatus::Failed;
 
         using GraphCutPlan = ggml_graph_cut::Plan;
+        void collect_shared_inputs(ggml_cgraph* graph, const GraphCutPlan& plan);
         ggml_tensor* canonical_param_tensor(ggml_tensor* tensor);
         std::vector<ggml_tensor*> collect_used_param_tensors(ggml_cgraph* graph);
         ggml_backend_t backend_for_weight(const ggml_tensor* tensor) const;
@@ -243,8 +245,26 @@ namespace sd {
         return sd::make_sd_tensor_from_ggml<float>(tensor);
     }
 
+    void GraphExecution::collect_shared_inputs(ggml_cgraph* graph, const GraphCutPlan& plan) {
+        // A cached plan can be used with different host and device bindings.
+        for (const auto& [index, key] : plan.shared_inputs) {
+            auto* leaf = ggml_graph_cut::leaf_tensor(graph, index);
+            auto host  = task_.inputs.find(leaf);
+            if (!leaf->buffer && !leaf->data && host != task_.inputs.end() && host->second) {
+                shared_inputs_.emplace(leaf, key);
+            }
+        }
+    }
+
+    static size_t cache_bytes_for(ggml_backend_buffer_type_t type, ggml_tensor* tensor) {
+        return type ? GGML_PAD(ggml_backend_buft_get_alloc_size(type, tensor), ggml_backend_buft_get_alignment(type)) : SIZE_MAX;
+    }
+
     void GraphExecution::copy_data_to_backend_tensor(ggml_cgraph* gf) {
         GGML_ASSERT(gf != nullptr);
+        if (task_.inputs.size() == shared_inputs_.size()) {
+            return;
+        }
         std::unordered_set<const ggml_tensor*> graph_tensor_set;
         const int n_leafs = sd::ggml_graph_cut::leaf_count(gf);
         const int n_nodes = ggml_graph_n_nodes(gf);
@@ -259,7 +279,7 @@ namespace sd {
         for (auto& kv : task_.inputs) {
             auto tensor = kv.first;
             auto data   = kv.second;
-            if (tensor == nullptr || data == nullptr) {
+            if (tensor == nullptr || data == nullptr || shared_inputs_.count(tensor)) {
                 continue;
             }
             const char* name = ggml_get_name(tensor);
@@ -414,7 +434,8 @@ namespace sd {
 
     ComputeWorkspace::Measurement GraphExecution::measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs, bool dry_run) {
         auto external_backend = [&](const ggml_tensor* tensor) -> ggml_backend_t {
-            if ((external_outputs != nullptr && external_outputs->count(tensor)) || (dry_run && dry_run_inputs_.count(tensor))) {
+            if ((external_outputs != nullptr && external_outputs->count(tensor)) || shared_inputs_.count(tensor) ||
+                (dry_run && dry_run_inputs_.count(tensor))) {
                 return session_.backend_;
             }
             if (!params_tensor_set_.count(tensor)) {
@@ -459,9 +480,7 @@ namespace sd {
             for (size_t i = 0; i < segment.output_node_indices.size(); ++i) {
                 auto* output = ggml_graph_cut::output_tensor(graph, segment, i);
                 if (output != nullptr && ggml_graph_cut::is_graph_cut_tensor(output) && segment.future_cut_names.count(output->name)) {
-                    const size_t bytes     = buffer_type == nullptr ? SIZE_MAX
-                                                                    : GGML_PAD(ggml_backend_buft_get_alloc_size(buffer_type, ggml_graph_cut::cache_source_tensor(output)),
-                                                                               ggml_backend_buft_get_alignment(buffer_type));
+                    const size_t bytes     = cache_bytes_for(buffer_type, ggml_graph_cut::cache_source_tensor(output));
                     produced[output->name] = bytes;
                     cache_bytes            = add_bytes(cache_bytes, bytes);
                 }
@@ -491,8 +510,16 @@ namespace sd {
                 cache_outputs.insert(tensor);
             };
             for (const auto& input : segment.input_refs) {
-                auto* tensor = input.type == ggml_graph_cut::Segment::INPUT_PREVIOUS_CUT ? ggml_graph_cut::input_tensor(graph, input) : nullptr;
-                if (tensor == nullptr) {
+                auto* tensor = ggml_graph_cut::input_tensor(graph, input);
+                if (input.type == ggml_graph_cut::Segment::INPUT_EXTERNAL) {
+                    auto it = shared_inputs_.find(tensor);
+                    if (it != shared_inputs_.end() && !live_cuts.count(it->second)) {
+                        const size_t bytes   = cache_bytes_for(buffer_type, tensor);
+                        produced[it->second] = bytes;
+                        cache_bytes          = add_bytes(cache_bytes, bytes);
+                    }
+                }
+                if (input.type != ggml_graph_cut::Segment::INPUT_PREVIOUS_CUT || tensor == nullptr) {
                     continue;
                 }
                 detach(tensor);
@@ -571,6 +598,7 @@ namespace sd {
         }
         record.segment_buffers = record.buffers;
         if (can_segment) {
+            collect_shared_inputs(graph, plan);
             auto& cached = session_.dry_run_segments_;
             // Staged outputs may change independently of the graph layout. Cached segments
             // also borrow parameter pointers, so their leaf bindings must still match.
@@ -583,20 +611,29 @@ namespace sd {
                     auto* leaf = ggml_graph_cut::leaf_tensor(graph, i);
                     leaves.push_back(leaf);
                     layout.push_back(dry_run_inputs_.count(leaf));
+                    layout.push_back(shared_inputs_.count(leaf));
                 }
                 if (cached.segments.empty() || cached.layout != layout || cached.cut_markers != plan.cut_markers || cached.leaves != leaves) {
                     cached = {std::move(layout), plan.cut_markers, std::move(leaves), measure_segments(graph, plan)};
                 }
             }
-            bool segments_fit = !cached.segments.empty();
+            auto segments_fit = [&](const auto& segments) {
+                return !segments.empty() && std::all_of(segments.begin(), segments.end(), [&](const auto& segment) {
+                    return !manager_ || fits(memory_requests(segment.buffers, add_bytes(retained, segment.cache_bytes)),
+                                             segment.params, DeviceMemoryCheck::Reclaimable);
+                });
+            };
+            bool fit = segments_fit(cached.segments);
+            if (!fit && !shared_inputs_.empty()) {
+                shared_inputs_.clear();
+                cached = {{}, {}, {}, measure_segments(graph, plan)};
+                fit    = segments_fit(cached.segments);
+            }
             std::vector<BackendBufferSize> peak;
             for (const auto& segment : cached.segments) {
                 const auto cache_bytes = add_bytes(retained, segment.cache_bytes);
-                if (segments_fit && manager_ != nullptr) {
-                    segments_fit = fits(memory_requests(segment.buffers, cache_bytes), segment.params, DeviceMemoryCheck::Reclaimable);
-                }
-                auto buffers          = segment.buffers;
-                buffers.front().bytes = add_bytes(buffers.front().bytes, cache_bytes);
+                auto buffers           = segment.buffers;
+                buffers.front().bytes  = add_bytes(buffers.front().bytes, cache_bytes);
                 if (peak.empty()) {
                     peak = std::move(buffers);
                     continue;
@@ -611,7 +648,7 @@ namespace sd {
                     record.buffers = record.segment_buffers;
                 }
             }
-            fits_device = fits_device || segments_fit;
+            fits_device = fits_device || fit;
         }
         // A real run fails to allocate when no layout fits, and callers with a fallback, such as
         // tiling, retry with less work. Other callers may not handle a failure, and a real run
@@ -802,7 +839,8 @@ namespace sd {
                 constexpr size_t planning_headroom = 128ULL * 1024ULL * 1024ULL;
                 auto requests                      = memory_requests(full_measurement.buffers, session_.cache_.pending_bytes(graph));
                 for (auto& request : requests) {
-                    if (request.pending_allocation_bytes != 0) {
+                    // Host-only inputs can measure as zero on the device before execution pins their consumers.
+                    if (request.pending_allocation_bytes != 0 || (full_measurement.buffers.front().bytes == 0 && !cached_plan.shared_inputs.empty())) {
                         request.pending_allocation_bytes = add_bytes(request.pending_allocation_bytes, planning_headroom);
                     }
                 }
@@ -832,6 +870,9 @@ namespace sd {
             }
         }
         const auto& plan = segmented ? cached_plan : monolithic_plan;
+        if (segmented) {
+            collect_shared_inputs(graph, plan);
+        }
         SegmentProgressScope segment_progress(task_.description.c_str(), plan.segments.size(), segmented);
         const bool segments_changed = plan.segments.size() != session_.logged_segment_count_;
         if (!segment_progress.active() && segments_changed && (segmented || session_.logged_segment_count_ > 1)) {
@@ -940,7 +981,8 @@ namespace sd {
             }
         } active{*this, weights, segment_progress};
 
-        for (size_t index = 0; index < plan.segments.size(); ++index) {
+        for (size_t next = 0; next < plan.segments.size();) {
+            const size_t index  = next++;
             const auto& segment = plan.segments[index];
             const bool last     = index + 1 == plan.segments.size();
             auto fail_segment   = [&](const char* phase) {
@@ -966,6 +1008,21 @@ namespace sd {
                                                 : graph;
             GraphContext context(segment_context, ggml_free);
 
+            std::vector<ggml_tensor*> shared;
+            size_t input_bytes = 0;
+            if (!shared_inputs_.empty()) {
+                auto type = ggml_backend_get_default_buffer_type(session_.backend_);
+                for (int i = 0; i < ggml_graph_cut::leaf_count(segment_graph); ++i) {
+                    auto* leaf = ggml_graph_cut::leaf_tensor(segment_graph, i);
+                    if (auto it = shared_inputs_.find(leaf); it != shared_inputs_.end()) {
+                        shared.push_back(leaf);
+                        if (!session_.cut_cache_.get(it->second)) {
+                            input_bytes = add_bytes(input_bytes, cache_bytes_for(type, leaf));
+                        }
+                    }
+                }
+            }
+
             std::unordered_set<const ggml_tensor*> cache_outputs;
             if (segmented) {
                 for (int output_index : segment.output_node_indices) {
@@ -984,9 +1041,11 @@ namespace sd {
             if (session_.workspace_.active()) {
                 // A host write to the arena, or returning a cut to the general
                 // buffer pool, cannot be ordered by the compute stream alone.
-                bool host_input = false;
-                for (int i = 0; !host_input && i < ggml_graph_cut::leaf_count(segment_graph); ++i)
-                    host_input = task_.inputs.count(ggml_graph_cut::leaf_tensor(segment_graph, i)) != 0;
+                bool host_input = input_bytes != 0;
+                for (int i = 0; !host_input && i < ggml_graph_cut::leaf_count(segment_graph); ++i) {
+                    auto* leaf = ggml_graph_cut::leaf_tensor(segment_graph, i);
+                    host_input = task_.inputs.count(leaf) && !shared_inputs_.count(leaf);
+                }
                 for (int i = 0; !host_input && i < ggml_graph_n_nodes(segment_graph); ++i)
                     host_input = task_.inputs.count(ggml_graph_node(segment_graph, i)) != 0;
                 if (!host_input && unused_cut_outputs.empty() && active.defer(index)) {
@@ -1024,7 +1083,7 @@ namespace sd {
                 checkout_scratch();
             }
             const size_t cut_bytes = last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment);
-            size_t new_cache_bytes = add_bytes(cut_bytes, session_.cache_.pending_bytes(segment_graph));
+            size_t new_cache_bytes = add_bytes(input_bytes, add_bytes(cut_bytes, session_.cache_.pending_bytes(segment_graph)));
             auto ensure_capacity   = [&]() {
                 sync_runtime_residency();
                 auto requests = memory_requests(measurement.buffers, new_cache_bytes);
@@ -1058,10 +1117,35 @@ namespace sd {
                     sync_runtime_residency();
                     requests = memory_requests(measurement.buffers, new_cache_bytes);
                 }
+                if (!shared_inputs_.empty() && !fits(requests, weights.params(index), DeviceMemoryCheck::Reclaimable)) {
+                    return AllocStatus::DeviceAllocFailed;
+                }
                 return weights.ensure_segment_capacity(index, requests, &device_memory_error_);
+            };
+            // Keeping an input across a gap can crowd out the next segment. Retry only
+            // the unsubmitted segment, preserving all computed cuts.
+            auto retry_without_inputs = [&](AllocStatus status) {
+                if (status != AllocStatus::DeviceAllocFailed || shared_inputs_.empty() || !active.finish()) {
+                    return false;
+                }
+                bindings.restore();
+                for (auto* output : cache_outputs) {
+                    session_.cut_cache_.erase(output->name);
+                }
+                for (const auto& input : shared_inputs_) {
+                    session_.cut_cache_.erase(input.second);
+                }
+                shared_inputs_.clear();
+                device_memory_error_.clear();
+                next = index;
+                LOG_DEBUG("%s retrying segment %zu without shared inputs", task_.description.c_str(), index + 1);
+                return true;
             };
             const auto prepared = weights.segment_start(index, ensure_capacity, session_.prefetch_enabled_ && !is_multi_device());
             if (prepared != AllocStatus::Success) {
+                if (retry_without_inputs(prepared)) {
+                    continue;
+                }
                 record_failure(prepared);
                 return fail_segment("weight preparation");
             }
@@ -1076,6 +1160,9 @@ namespace sd {
             }
             const auto capacity = ensure_capacity();
             if (capacity != AllocStatus::Success) {
+                if (retry_without_inputs(capacity)) {
+                    continue;
+                }
                 record_failure(capacity);
                 return fail_segment("workspace capacity check");
             }
@@ -1085,8 +1172,19 @@ namespace sd {
             if (had_cached_scratch) {
                 return_scratch();
             }
+            if (!std::all_of(shared.begin(), shared.end(), [&](ggml_tensor* leaf) {
+                    return session_.cut_cache_.bind_input(shared_inputs_.at(leaf), leaf, task_.inputs.at(leaf));
+                })) {
+                if (retry_without_inputs(AllocStatus::DeviceAllocFailed)) {
+                    continue;
+                }
+                return fail_segment("shared input allocation");
+            }
             const auto bound = session_.cut_cache_.bind_outputs(cache_outputs);
             if (bound != AllocStatus::Success) {
+                if (retry_without_inputs(bound)) {
+                    continue;
+                }
                 record_failure(bound);
                 return fail_segment("output cache allocation");
             }
@@ -1109,6 +1207,9 @@ namespace sd {
                 segment_graph, measurement, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) { pin_multi_device_nodes(scheduler, current); },
                 ensure_host_memory);
             if (allocated != AllocStatus::Success) {
+                if (retry_without_inputs(allocated)) {
+                    continue;
+                }
                 record_failure(allocated);
                 return fail_segment("workspace allocation");
             }
@@ -1123,6 +1224,9 @@ namespace sd {
             }
             const auto allocated_capacity = ensure_capacity();
             if (allocated_capacity != AllocStatus::Success) {
+                if (retry_without_inputs(allocated_capacity)) {
+                    continue;
+                }
                 record_failure(allocated_capacity);
                 return fail_segment("allocated capacity check");
             }

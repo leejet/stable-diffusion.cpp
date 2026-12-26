@@ -190,7 +190,7 @@ namespace sd::dgl {
         const auto start = std::chrono::steady_clock::now();
         sd::DryRun recorder;
         const auto initial_models = models_.size();
-        bool complete = false;
+        bool complete             = false;
         try {
             dry_run(graph_, state_, *this, inputs);
             complete = true;
@@ -242,12 +242,12 @@ namespace sd::dgl {
             // Weights an incomplete run did not reach may still load.
             if (!complete)
                 entry.used_bytes = entry.memory.params_bytes;
-            const auto device  = entry.memory.compute_backends.empty() ? std::string()
-                                                                       : sd::weights::physical_device_key(ggml_backend_get_device(entry.memory.compute_backends.front()));
-            const auto budget  = budgets_.find(device);
-            const auto compute = budget != budgets_.end() && add_size(weight_bytes(entry), entry.compute) > budget->second.bytes
-                                     ? entry.segment_compute
-                                     : entry.compute;
+            const auto device           = entry.memory.compute_backends.empty() ? std::string()
+                                                                                : sd::weights::physical_device_key(ggml_backend_get_device(entry.memory.compute_backends.front()));
+            const auto budget           = budgets_.find(device);
+            const auto compute          = budget != budgets_.end() && add_size(weight_bytes(entry), entry.compute) > budget->second.bytes
+                                              ? entry.segment_compute
+                                              : entry.compute;
             const auto measured_reserve = add_size(compute, headroom);
             entry.reserve               = complete ? measured_reserve : std::max(entry.reserve, measured_reserve);
         }

@@ -432,6 +432,7 @@ std::optional<sd::Tensor<float>> GGMLRunner::dry_run_compute(sd::DryRun& dry_run
     task.graph                        = graph;
     task.output                       = no_return ? nullptr : ggml_get_tensor(compute_ctx, final_result_name.c_str());
     task.weights                      = collect_used_param_tensors(graph);
+    task.inputs                       = backend_tensor_data_map;
     task.n_threads                    = 1;
     task.no_return                    = no_return;
     task.capacity_failure_recoverable = capacity_failure_recoverable;

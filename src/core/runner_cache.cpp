@@ -238,6 +238,24 @@ namespace sd {
         return cached_tensor(tensors_, name);
     }
 
+    bool GraphCutTensorCache::bind_input(const std::string& key, ggml_tensor* input, const void* data) {
+        auto* cached = get(key);
+        if (cached == nullptr) {
+            AllocStatus status;
+            auto entry = CachedTensor::allocate(backend_, key, input, status);
+            if (!entry) {
+                return false;
+            }
+            cached = entry->tensor;
+            ggml_backend_tensor_set(cached, data, 0, ggml_nbytes(input));
+            tensors_.emplace(key, std::move(entry));
+        }
+        input->buffer = cached->buffer;
+        input->data   = cached->data;
+        input->extra  = cached->extra;
+        return true;
+    }
+
     size_t GraphCutTensorCache::resident_bytes(ggml_backend_dev_t device) const {
         return sd::resident_bytes(tensors_, device);
     }

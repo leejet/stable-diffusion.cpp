@@ -38,8 +38,8 @@ namespace sd::backend_fit {
             tiling_params.temporal_tiling = true;
             retry_mode                    = tiling_params.enabled ? "spatial+temporal" : "temporal";
         } else {
-            const int tile_size_w = smaller_tile(latent_tile_size_w);
-            const int tile_size_h = smaller_tile(latent_tile_size_h);
+            const int tile_size_w     = smaller_tile(latent_tile_size_w);
+            const int tile_size_h     = smaller_tile(latent_tile_size_h);
             tiling_params.enabled     = true;
             tiling_params.rel_size_w  = 0.0f;
             tiling_params.rel_size_h  = 0.0f;
