@@ -6,7 +6,7 @@ var {
     model_path = "models/lilipixel/LiliPixel-V1-190M/transformer/diffusion_pytorch_model.safetensors"
     # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
     text_path = "models/lilipixel/voyage-4-nano/model.safetensors"
-    # @input {"type":"file","label":"Tokenizer","category":"tokenizers"}
+    # @input {"type":"model","label":"Tokenizer","category":"tokenizers"}
     tokenizer_path = "models/lilipixel/voyage-4-nano/tokenizer.json"
 
     # @output {"label":"Output image"}
