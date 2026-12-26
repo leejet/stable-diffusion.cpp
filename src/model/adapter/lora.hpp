@@ -1057,11 +1057,13 @@ struct LoraModel : public GGMLRunner {
 
             ggml_tensor* final_tensor;
             if (model_tensor->type != GGML_TYPE_F32 && model_tensor->type != GGML_TYPE_F16) {
+#ifndef SD_USE_UPSTREAM_GGML
                 if (model_tensor->type == GGML_TYPE_F8_E5M2) {
                     LOG_ERROR("LoRA mode 'merge' cannot write to %s weight '%s' on %s; use --lora-apply-mode forward",
                               ggml_type_name(model_tensor->type), model_tensor_name.c_str(), ggml_backend_name(runtime_backend));
                     return nullptr;
                 }
+#endif
                 final_tensor = ggml_ext_cast_f32(&runner_ctx, model_tensor);
                 final_tensor = ggml_add_inplace(compute_ctx, final_tensor, diff);
                 final_tensor = ggml_cpy(compute_ctx, final_tensor, model_tensor);
