@@ -12,8 +12,8 @@ var {
     # @output {"label":"Output image"}
     output_path = "output/lilipixel-txt2img_%05d.png"
 
-    # @input {"type":"textarea","label":"Prompt"}
     # Sprites (16/32) look best with ", transparent background" appended.
+    # @input {"type":"textarea","label":"Prompt"}
     prompt = "a lovely cat, transparent background"
 
     # @input {"type":"integer","label":"Seed"}
