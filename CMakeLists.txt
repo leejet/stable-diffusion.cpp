@@ -389,10 +389,7 @@ endif()
 include(cmake/ggml.cmake)
 
 function(sd_add_thirdparty)
-    if(MSVC AND SD_WEBM AND NOT SD_USE_SYSTEM_WEBM)
-        # libwebm's inline Colour constructor references static data missing from its DLL import library.
-        set(BUILD_SHARED_LIBS OFF)
-    endif()
+    set(BUILD_SHARED_LIBS OFF)
     add_subdirectory(thirdparty)
 endfunction()
 sd_add_thirdparty()

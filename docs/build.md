@@ -65,7 +65,10 @@ tree for the compatibility layer's private headers.
 
 WebP and WebM support are enabled by default. The library links `libwebp`,
 `libwebpdemux`, the WebP muxer and `libwebm`. These codecs are shared by
-DGL, the CLI and the server. The built-in WebM reader handles independent VP8
+DGL, the CLI and the server. CMake builds the bundled codecs as static
+libraries even when sd.cpp or ggml is built as a shared library.
+
+The built-in WebM reader handles independent VP8
 frames, including older files with PCM16 audio. The built-in writer produces
 silent VP8 WebM. WebM with audio uses FFmpeg with Opus. AVI supports PCM16 audio.
 See [DGL media input and output](dgl.md#media-input-and-output) for format and
