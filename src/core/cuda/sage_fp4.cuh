@@ -141,17 +141,24 @@ namespace sd_cuda::sage {
         return {{a[0], a[64], a[4], a[68]}, m.scales[i + (lane & 1) * 8]};
     }
 
-    static __device__ __forceinline__ void fp4_mma(float* c, const FP4Fragment& a, FP4Matrix m, int row, int lane) {
+    static __device__ __forceinline__ void fp4_mma_smem(float* c, const FP4Fragment& a, const uint32_t* s_vals, const uint32_t* s_scales, int row, int lane) {
 #ifdef SD_SAGE_NVFP4
         const int i   = row + lane / 4;
-        const auto* b = m.values + i * 8 + lane % 4;
+        const auto* b = s_vals + i * 8 + lane % 4;
         asm volatile(
             "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0,0}, {%11}, {0,0};"
             : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-            : "r"(a.a[0]), "r"(a.a[1]), "r"(a.a[2]), "r"(a.a[3]), "r"(b[0]), "r"(b[4]), "r"(a.scale), "r"(m.scales[i]));
+            : "r"(a.a[0]), "r"(a.a[1]), "r"(a.a[2]), "r"(a.a[3]), "r"(b[0]), "r"(b[4]), "r"(a.scale), "r"(s_scales[i]));
 #else
         asm volatile("trap;");
+#endif
+    }
+
+    static __device__ __forceinline__ void fp4_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
+#ifdef SD_SAGE_NVFP4
+        const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(smem_addr), "l"(gmem_ptr));
 #endif
     }
 
@@ -184,82 +191,133 @@ namespace sd_cuda::sage {
     }
 
     template <int D>
-    static __global__ void fp4_attention(Problem p, int first, int groups, int nk, FP4Matrix q, FP4Matrix k, FP4Matrix v, const float* delta) {
+    static __global__ __launch_bounds__(256, 2) void fp4_attention(Problem p, int first, int groups, int nk, FP4Matrix q, FP4Matrix k, FP4Matrix v, const float* delta) {
 #ifdef SD_SAGE_NVFP4
-        constexpr int tiles = D / 64;
-        const int group     = first + blockIdx.x;
-        const int plane     = group / groups;
-        const int kv        = plane / (p.hq / p.hk);
-        const int warp      = threadIdx.x / 32;
-        const int lane      = threadIdx.x % 32;
-        if (group % groups * 128 + warp * 16 >= p.lq)
-            return;
+        constexpr int tiles        = D / 64;
+        constexpr int kv_vals_u32  = tiles * 512;  // 64 keys * D/8 uint32 (512 for D=64, 1024 for D=128)
+        constexpr int kv_scale_u32 = tiles * 64;   // 64 keys * D/64 uint32 (64 for D=64, 128 for D=128)
+        static_assert(kv_vals_u32 <= 256 * 4, "fp4_attention assumes D <= 128 for single-pass cp.async");
+        __shared__ alignas(16) uint32_t s_k_vals[2][kv_vals_u32];
+        __shared__ alignas(16) uint32_t s_v_vals[2][kv_vals_u32];
+        __shared__ alignas(16) uint32_t s_k_scales[2][kv_scale_u32];
+        __shared__ alignas(16) uint32_t s_v_scales[2][kv_scale_u32];
+        __shared__ alignas(16) float s_delta[2][64];
+
+        const int group   = first + blockIdx.x;
+        const int plane   = group / groups;
+        const int kv      = plane / (p.hq / p.hk);
+        const int tid     = threadIdx.x;
+        const int warp    = tid / 32;
+        const int lane    = tid % 32;
+        const bool active = (group % groups) * 128 + warp * 16 < p.lq;
         const int row     = warp * 16 + lane / 4;
-        const int token   = group % groups * 128 + row;
+        const int token   = (group % groups) * 128 + row;
         const float scale = p.scale * sageattention::math::log2e;
         FP4Fragment query[tiles];
+        if (active) {
 #pragma unroll
-        for (int d = 0; d < tiles; ++d)
-            query[d] = fp4_left(q, ((group * 2 + row / 64) * tiles + d) * 64 + warp % 4 * 16, lane);
+            for (int d = 0; d < tiles; ++d)
+                query[d] = fp4_left(q, ((group * 2 + row / 64) * tiles + d) * 64 + (warp % 4) * 16, lane);
+        }
+
+        auto prefetch_tile = [&](int buf, int start) {
+            const size_t tile_idx = (size_t(kv) * nk + start) / 64;
+            if (tid < kv_vals_u32 / 4) {
+                fp4_cp_async_16(s_k_vals[buf] + tid * 4, k.values + tile_idx * kv_vals_u32 + tid * 4);
+                fp4_cp_async_16(s_v_vals[buf] + tid * 4, v.values + tile_idx * kv_vals_u32 + tid * 4);
+            }
+            if (tid < kv_scale_u32 / 4) {
+                fp4_cp_async_16(s_k_scales[buf] + tid * 4, k.scales + tile_idx * kv_scale_u32 + tid * 4);
+                fp4_cp_async_16(s_v_scales[buf] + tid * 4, v.scales + tile_idx * kv_scale_u32 + tid * 4);
+            }
+            if (tid < 16) {
+                fp4_cp_async_16(s_delta[buf] + tid * 4, delta + size_t(blockIdx.x) * nk + start + tid * 4);
+            }
+            asm volatile("cp.async.commit_group;\n" ::);
+        };
 
         float out[D / 8][4] = {};
         float maximum[2]    = {-INFINITY, -INFINITY};
         float sums[2]       = {};
-        for (int start = nk - 128; start >= 0; start -= 128) {
-            float scores[16][4];
-            float next[2] = {maximum[0], maximum[1]};
-#pragma unroll
-            for (int n = 0; n < 16; ++n) {
-                const int key     = start + n * 8;
-                const int t       = permute_key(key + (lane % 4) * 2);
-                const float2 bias = *reinterpret_cast<const float2*>(delta + blockIdx.x * nk + t);
-                scores[n][0] = scores[n][2] = bias.x;
-                scores[n][1] = scores[n][3] = bias.y;
-#pragma unroll
-                for (int d = 0; d < tiles; ++d)
-                    fp4_mma(scores[n], query[d], k, ((kv * nk + key) / 64 * tiles + d) * 64 + key % 64, lane);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    scores[n][j] *= scale;
-                    next[j / 2] = fmaxf(next[j / 2], scores[n][j]);
-                }
+
+        const int num_tiles = (p.lk + 63) / 64;
+        int buf             = 0;
+        if (num_tiles > 0)
+            prefetch_tile(buf, (num_tiles - 1) * 64);
+
+        for (int ti = num_tiles - 1; ti >= 0; --ti) {
+            const int cur = buf;
+            const int nxt = buf ^ 1;
+            if (ti > 0) {
+                prefetch_tile(nxt, (ti - 1) * 64);
+                asm volatile("cp.async.wait_group 1;\n" ::);
+            } else {
+                asm volatile("cp.async.wait_group 0;\n" ::);
             }
+            __syncthreads();
+
+            if (active) {
+                const uint32_t* sk_v = s_k_vals[cur];
+                const uint32_t* sk_s = s_k_scales[cur];
+                const uint32_t* sv_v = s_v_vals[cur];
+                const uint32_t* sv_s = s_v_scales[cur];
+                const float* sd      = s_delta[cur];
+
+                float scores[8][4];
+                float next[2] = {maximum[0], maximum[1]};
 #pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                next[r]             = fmaxf(next[r], __shfl_xor_sync(0xffffffff, next[r], 1));
-                next[r]             = fmaxf(next[r], __shfl_xor_sync(0xffffffff, next[r], 2));
-                const float rescale = exp2f(maximum[r] - next[r]);
-                maximum[r]          = next[r];
-                sums[r] *= rescale;
+                for (int n = 0; n < 8; ++n) {
+                    const int local_key = n * 8;
+                    const int t         = permute_key(local_key + (lane % 4) * 2);
+                    const float2 bias   = *reinterpret_cast<const float2*>(sd + t);
+                    scores[n][0] = scores[n][2] = bias.x;
+                    scores[n][1] = scores[n][3] = bias.y;
 #pragma unroll
-                for (int d = 0; d < D / 8; ++d) {
-                    out[d][2 * r] *= rescale;
-                    out[d][2 * r + 1] *= rescale;
+                    for (int d = 0; d < tiles; ++d)
+                        fp4_mma_smem(scores[n], query[d], sk_v, sk_s, d * 64 + local_key, lane);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        scores[n][j] *= scale;
+                        next[j / 2] = fmaxf(next[j / 2], scores[n][j]);
+                    }
                 }
-            }
 #pragma unroll
-            for (int part = 0; part < 2; ++part) {
-                const auto prob = fp4_probabilities(scores + part * 8, maximum, sums, lane);
-                const int base  = ((kv * nk + start) / 64 + part) * D;
+                for (int r = 0; r < 2; ++r) {
+                    next[r]             = fmaxf(next[r], __shfl_xor_sync(0xffffffff, next[r], 1));
+                    next[r]             = fmaxf(next[r], __shfl_xor_sync(0xffffffff, next[r], 2));
+                    const float rescale = (maximum[r] == next[r]) ? 1.f : exp2f(maximum[r] - next[r]);
+                    maximum[r]          = next[r];
+                    sums[r] *= rescale;
+#pragma unroll
+                    for (int d = 0; d < D / 8; ++d) {
+                        out[d][2 * r] *= rescale;
+                        out[d][2 * r + 1] *= rescale;
+                    }
+                }
+                const auto prob = fp4_probabilities(scores, maximum, sums, lane);
 #pragma unroll
                 for (int d = 0; d < D / 8; ++d)
-                    fp4_mma(out[d], prob, v, base + d * 8, lane);
+                    fp4_mma_smem(out[d], prob, sv_v, sv_s, d * 8, lane);
             }
+            __syncthreads();
+            buf = nxt;
         }
+        if (active && num_tiles > 0) {
 #pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            sums[r] += __shfl_xor_sync(0xffffffff, sums[r], 1);
-            sums[r] += __shfl_xor_sync(0xffffffff, sums[r], 2);
-            const int t = token + 8 * r;
-            if (t < p.lq) {
-                const int base = ((plane / p.hq * p.lq + t) * p.hq + plane % p.hq) * p.head_dim;
+            for (int r = 0; r < 2; ++r) {
+                sums[r] += __shfl_xor_sync(0xffffffff, sums[r], 1);
+                sums[r] += __shfl_xor_sync(0xffffffff, sums[r], 2);
+                const int t = token + 8 * r;
+                if (t < p.lq) {
+                    const int base = ((plane / p.hq * p.lq + t) * p.hq + plane % p.hq) * p.head_dim;
 #pragma unroll
-                for (int j = 0; j < D / 8; ++j) {
-                    const int d = j * 8 + lane % 4 * 2;
-                    if (d < p.head_dim)
-                        p.out[base + d] = out[j][2 * r] / sums[r];
-                    if (d + 1 < p.head_dim)
-                        p.out[base + d + 1] = out[j][2 * r + 1] / sums[r];
+                    for (int j = 0; j < D / 8; ++j) {
+                        const int d = j * 8 + (lane % 4) * 2;
+                        if (d < p.head_dim)
+                            p.out[base + d] = out[j][2 * r] / sums[r];
+                        if (d + 1 < p.head_dim)
+                            p.out[base + d + 1] = out[j][2 * r + 1] / sums[r];
+                    }
                 }
             }
         }
