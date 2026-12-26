@@ -50,30 +50,40 @@ void T5UniGramTokenizer::InitializePieces(const std::string& json_str) {
     try {
         data = nlohmann::json::parse(json_str);
     } catch (const nlohmann::json::parse_error&) {
-        status_ = INVLIAD_JSON;
+        status_ = INVALID_JSON;
         return;
     }
     if (!data.contains("model")) {
-        status_ = INVLIAD_JSON;
+        status_ = INVALID_JSON;
         return;
     }
     nlohmann::json model = data["model"];
     if (!model.contains("vocab")) {
-        status_ = INVLIAD_JSON;
+        status_ = INVALID_JSON;
         return;
     }
     if (model.contains("unk_id")) {
-        UNK_TOKEN_ID = model["unk_id"];
+        if (!model["unk_id"].is_number_integer()) {
+            status_ = INVALID_JSON;
+            return;
+        }
+        UNK_TOKEN_ID = model["unk_id"].get<int>();
     }
 
-    replacement      = data["pre_tokenizer"]["replacement"];
-    add_prefix_space = data["pre_tokenizer"]["add_prefix_space"];
+    if (!data.contains("pre_tokenizer") || !data["pre_tokenizer"].is_object() ||
+        !data["pre_tokenizer"].contains("replacement") || !data["pre_tokenizer"]["replacement"].is_string() ||
+        !data["pre_tokenizer"].contains("add_prefix_space") || !data["pre_tokenizer"]["add_prefix_space"].is_boolean()) {
+        status_ = INVALID_JSON;
+        return;
+    }
+    replacement      = data["pre_tokenizer"]["replacement"].get<std::string>();
+    add_prefix_space = data["pre_tokenizer"]["add_prefix_space"].get<bool>();
 
     pre_tokenizer = MetaspacePreTokenizer(replacement, add_prefix_space);
 
     for (const auto& item : model["vocab"]) {
         if (item.size() != 2 || !item[0].is_string() || !item[1].is_number_float()) {
-            status_ = INVLIAD_JSON;
+            status_ = INVALID_JSON;
             return;
         }
         std::string piece = item[0];
@@ -210,7 +220,7 @@ EncodeResult T5UniGramTokenizer::EncodeOptimized(const std::string& normalized) 
     return results;
 }
 
-T5UniGramTokenizer::T5UniGramTokenizer(bool is_umt5) {
+T5UniGramTokenizer::T5UniGramTokenizer(bool is_umt5, const std::string& json) {
     add_bos_token = false;
     add_eos_token = true;
 
@@ -244,7 +254,9 @@ T5UniGramTokenizer::T5UniGramTokenizer(bool is_umt5) {
         special_tokens.push_back("<s>");
     }
 
-    if (is_umt5) {
+    if (!json.empty()) {
+        InitializePieces(json);
+    } else if (is_umt5) {
         InitializePieces(load_umt5_tokenizer_json());
     } else {
         InitializePieces(load_t5_tokenizer_json());
@@ -267,6 +279,45 @@ T5UniGramTokenizer::T5UniGramTokenizer(bool is_umt5) {
 }
 
 T5UniGramTokenizer::~T5UniGramTokenizer() = default;
+bool T5UniGramTokenizer::validate_vocab_size(int64_t embedding_rows) const {
+    if (embedding_rows <= 0 || status_ != OK || piece_score_pairs.empty() ||
+        static_cast<int64_t>(piece_score_pairs.size()) > embedding_rows) {
+        return false;
+    }
+    const auto in_range = [&](int id) { return id >= 0 && static_cast<int64_t>(id) < embedding_rows; };
+    return in_range(PAD_TOKEN_ID) && in_range(EOS_TOKEN_ID) && in_range(BOS_TOKEN_ID) && in_range(UNK_TOKEN_ID);
+}
+T5UniGramTokenizer& T5UniGramTokenizer::operator=(T5UniGramTokenizer&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    // Move every member, including the base Tokenizer state and the trie.
+    special_tokens       = std::move(other.special_tokens);
+    add_bos_token       = other.add_bos_token;
+    add_eos_token       = other.add_eos_token;
+    pad_left            = other.pad_left;
+    normalize_before_split = other.normalize_before_split;
+    end_of_word_suffix  = std::move(other.end_of_word_suffix);
+    UNK_TOKEN          = std::move(other.UNK_TOKEN);
+    BOS_TOKEN          = std::move(other.BOS_TOKEN);
+    EOS_TOKEN          = std::move(other.EOS_TOKEN);
+    PAD_TOKEN          = std::move(other.PAD_TOKEN);
+    UNK_TOKEN_ID       = other.UNK_TOKEN_ID;
+    BOS_TOKEN_ID       = other.BOS_TOKEN_ID;
+    EOS_TOKEN_ID       = other.EOS_TOKEN_ID;
+    PAD_TOKEN_ID       = other.PAD_TOKEN_ID;
+    pre_tokenizer      = std::move(other.pre_tokenizer);
+    piece_score_pairs  = std::move(other.piece_score_pairs);
+    min_score_         = other.min_score_;
+    max_score_         = other.max_score_;
+    trie_              = std::move(other.trie_);
+    trie_results_size_ = other.trie_results_size_;
+    status_            = other.status_;
+    kUnkPenalty        = other.kUnkPenalty;
+    replacement        = std::move(other.replacement);
+    add_prefix_space   = other.add_prefix_space;
+    return *this;
+}
 
 std::string T5UniGramTokenizer::decode_token(int token_id) const {
     if (token_id < 0 || token_id >= static_cast<int>(piece_score_pairs.size())) {
@@ -291,6 +342,12 @@ bool T5UniGramTokenizer::encode(const std::string& input, std::vector<int>& resu
     result.clear();
     if (error) {
         error->clear();
+    }
+    if (status_ != OK) {
+        if (error) {
+            *error = "T5 unigram tokenizer initialization failed";
+        }
+        return false;
     }
     std::vector<int32_t> tokens;
     std::vector<std::string> token_strs;

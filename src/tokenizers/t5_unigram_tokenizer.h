@@ -31,7 +31,7 @@ public:
         NO_ENTRY_FOUND,
         BUILD_DOUBLE_ARRAY_FAILED,
         PIECE_ALREADY_DEFINED,
-        INVLIAD_JSON
+        INVALID_JSON
     };
 
 protected:
@@ -61,8 +61,14 @@ protected:
     std::string normalize(const std::string& input) const override;
 
 public:
-    explicit T5UniGramTokenizer(bool is_umt5 = false);
+    // True only if initialization succeeded and every piece ID (implicitly
+    // 0..vocab_size-1) and every special ID (PAD/EOS/BOS/UNK) fits in an
+    // embedding table of `embedding_rows` rows. Used to reject embedded
+    // GGUF vocabularies that do not match the active text encoder.
+    bool validate_vocab_size(int64_t embedding_rows) const;
+    explicit T5UniGramTokenizer(bool is_umt5 = false, const std::string& json = "");
     ~T5UniGramTokenizer();
+    T5UniGramTokenizer& operator=(T5UniGramTokenizer&& other) noexcept;
 
     bool encode(const std::string& input, std::vector<int>& tokens, on_new_token_cb_t on_new_token_cb = nullptr, std::string* error = nullptr) override;
 };
