@@ -985,8 +985,17 @@ namespace Rope {
         // return: [N, L, n_head*d_head]
         int64_t n_head = q->ne[1];
 
-        q = apply_rope(ctx->ggml_ctx, q, pe, rope_interleaved);  // [N*n_head, L, d_head]
-        k = apply_rope(ctx->ggml_ctx, k, pe, rope_interleaved);  // [N*n_head, L, d_head]
+        auto rotate = [&](ggml_tensor* x) {
+            if (rope_interleaved && ctx->backend && x->type == GGML_TYPE_F32 && pe->type == GGML_TYPE_F32) {
+                auto* out = ggml_qknorm_rope(ctx->ggml_ctx, x, nullptr, pe, 0.f);
+                if (ggml_backend_supports_op(ctx->backend, out)) {
+                    return out;
+                }
+            }
+            return apply_rope(ctx->ggml_ctx, x, pe, rope_interleaved);
+        };
+        q = rotate(q);
+        k = rotate(k);
 
         auto x = ggml_ext_attention_ext(ctx->ggml_ctx, ctx->backend, q, k, v, n_head, mask, true, ctx->flash_attn_enabled, kv_scale);  // [N, L, n_head*d_head]
         return x;

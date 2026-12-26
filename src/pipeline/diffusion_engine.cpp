@@ -1791,22 +1791,19 @@ std::vector<float> StableDiffusionGGML::process_timesteps(const std::vector<floa
         return {sefi_denoiser->sem_timesteps[sched_idx],
                 sefi_denoiser->tex_timesteps[sched_idx]};
     }
-    if (diffusion_model->get_desc() == "Wan2.2-TI2V-5B") {
+    if (version == VERSION_WAN2_2_TI2V && !denoise_mask.empty() &&
+        denoise_mask.dim() >= 4 && denoise_mask.shape()[2] == init_latent.shape()[2]) {
         int64_t frame_count = init_latent.shape()[2];
         auto new_timesteps  = std::vector<float>(static_cast<size_t>(frame_count), timesteps[0]);
-
-        if (!denoise_mask.empty() && denoise_mask.dim() >= 4 && denoise_mask.shape()[2] == frame_count) {
-            for (int64_t frame = 0; frame < frame_count; ++frame) {
-                float value = denoise_mask.dim() == 5 ? denoise_mask.index(0, 0, frame, 0, 0) : denoise_mask.index(0, 0, frame, 0);
-                if (value == 0.f) {
-                    new_timesteps[static_cast<size_t>(frame)] = 0.f;
-                }
+        for (int64_t frame = 0; frame < frame_count; ++frame) {
+            float value = denoise_mask.dim() == 5 ? denoise_mask.index(0, 0, frame, 0, 0) : denoise_mask.index(0, 0, frame, 0);
+            if (value == 0.f) {
+                new_timesteps[static_cast<size_t>(frame)] = 0.f;
             }
         }
         return new_timesteps;
-    } else {
-        return timesteps;
     }
+    return timesteps;
 }
 
 std::vector<float> StableDiffusionGGML::process_ltxav_video_timesteps(const std::vector<float>& timesteps,

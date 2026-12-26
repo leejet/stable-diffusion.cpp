@@ -265,32 +265,21 @@ namespace WAN {
         }
     };
 
-    static ggml_tensor* modulate_add(ggml_context* ctx, ggml_tensor* x, ggml_tensor* e) {
-        // x: [N, n_token, dim]
-        // e: [N, 1, dim] or [N, T, 1, dim]
-        if (ggml_n_dims(e) == 3) {
-            int64_t T = e->ne[2];
-            x         = ggml_reshape_4d(ctx, x, x->ne[0], x->ne[1] / T, T, x->ne[2]);  // [N, T, n_token/T, dim]
-            x         = ggml_add(ctx, x, e);
-            x         = ggml_reshape_3d(ctx, x, x->ne[0], x->ne[1] * x->ne[2], x->ne[3]);  // [N, n_token, dim]
-        } else {
-            x = ggml_add(ctx, x, e);
-        }
-        return x;
+    // A masked video can have a different modulation for each latent frame.
+    static ggml_tensor* frame_view(ggml_context* ctx, ggml_tensor* x, int64_t frames) {
+        return ggml_reshape_4d(ctx, x, x->ne[0], x->ne[1] / frames, frames, x->ne[2]);
     }
 
-    static ggml_tensor* modulate_mul(ggml_context* ctx, ggml_tensor* x, ggml_tensor* e) {
-        // x: [N, n_token, dim]
-        // e: [N, 1, dim] or [N, T, 1, dim]
-        if (ggml_n_dims(e) == 3) {
-            int64_t T = e->ne[2];
-            x         = ggml_reshape_4d(ctx, x, x->ne[0], x->ne[1] / T, T, x->ne[2]);  // [N, T, n_token/T, dim]
-            x         = ggml_mul(ctx, x, e);
-            x         = ggml_reshape_3d(ctx, x, x->ne[0], x->ne[1] * x->ne[2], x->ne[3]);  // [N, n_token, dim]
-        } else {
-            x = ggml_mul(ctx, x, e);
-        }
-        return x;
+    static ggml_tensor* modulate(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* shift, ggml_tensor* scale) {
+        auto y = frame_view(ctx->ggml_ctx, x, scale->ne[2]);
+        y      = Flux::modulate(ctx->ggml_ctx, y, shift, scale, true, ctx->backend);
+        return ggml_reshape(ctx->ggml_ctx, y, x);
+    }
+
+    static ggml_tensor* gated_residual(GGMLRunnerContext* ctx, ggml_tensor* base, ggml_tensor* branch, ggml_tensor* gate) {
+        auto x = frame_view(ctx->ggml_ctx, base, gate->ne[2]);
+        auto y = frame_view(ctx->ggml_ctx, branch, gate->ne[2]);
+        return ggml_reshape(ctx->ggml_ctx, Flux::gated_residual(ctx, x, y, gate), base);
     }
 
     class WanAttentionBlock : public GGMLBlock {
@@ -356,11 +345,10 @@ namespace WAN {
 
             // self-attention
             auto y = norm1->forward(ctx, x);
-            y      = ggml_add(ctx->ggml_ctx, y, modulate_mul(ctx->ggml_ctx, y, es[1]));
-            y      = modulate_add(ctx->ggml_ctx, y, es[0]);
+            y      = modulate(ctx, y, es[0], es[1]);
             y      = self_attn->forward(ctx, y, pe);
 
-            x = ggml_add(ctx->ggml_ctx, x, modulate_mul(ctx->ggml_ctx, y, es[2]));
+            x = gated_residual(ctx, x, y, es[2]);
 
             // cross-attention
             x = ggml_add(ctx->ggml_ctx,
@@ -369,14 +357,13 @@ namespace WAN {
 
             // ffn
             y = norm2->forward(ctx, x);
-            y = ggml_add(ctx->ggml_ctx, y, modulate_mul(ctx->ggml_ctx, y, es[4]));
-            y = modulate_add(ctx->ggml_ctx, y, es[3]);
+            y = modulate(ctx, y, es[3], es[4]);
 
             y = ffn_0->forward(ctx, y);
             y = ggml_ext_gelu(ctx->ggml_ctx, y, true);
             y = ffn_2->forward(ctx, y);
 
-            x = ggml_add(ctx->ggml_ctx, x, modulate_mul(ctx->ggml_ctx, y, es[5]));
+            x = gated_residual(ctx, x, y, es[5]);
 
             return x;
         }
@@ -472,8 +459,7 @@ namespace WAN {
             auto head = std::dynamic_pointer_cast<Linear>(blocks["head"]);
 
             x = norm->forward(ctx, x);
-            x = ggml_add(ctx->ggml_ctx, x, modulate_mul(ctx->ggml_ctx, x, es[1]));
-            x = modulate_add(ctx->ggml_ctx, x, es[0]);
+            x = modulate(ctx, x, es[0], es[1]);
             x = head->forward(ctx, x);
             return x;
         }
@@ -528,6 +514,25 @@ namespace WAN {
         }
     };
 
+    struct PatchEmbedding : Conv3d {
+        PatchEmbedding(int64_t in_dim, int64_t dim, std::tuple<int, int, int> patch)
+            : Conv3d(in_dim, dim, patch, patch) {}
+
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            auto* gc = ctx->ggml_ctx;
+            if (sd_backend_is(ctx->backend, "HTP") && !ctx->weight_adapter) {
+                // Non-overlapping patches match Conv3d's [out, in, t, h, w] weight order.
+                auto [pt, ph, pw] = kernel_size;
+                auto patches      = DiT::patchify_3d(gc, x, pt, ph, pw);
+                auto w            = ggml_reshape_2d(gc, params["weight"], patches->ne[0], out_channels);
+                return ggml_ext_linear(gc, patches, w, params["bias"]);
+            }
+            x = Conv3d::forward(ctx, x);
+            x = ggml_reshape_3d(gc, x, x->ne[0] * x->ne[1] * x->ne[2], x->ne[3], 1);
+            return ggml_ext_cont(gc, ggml_ext_torch_permute(gc, x, 1, 0, 2, 3));
+        }
+    };
+
     class Wan : public GGMLBlock {
     protected:
         WanConfig config;
@@ -537,7 +542,7 @@ namespace WAN {
         Wan(WanConfig config)
             : config(config) {
             // patch_embedding
-            blocks["patch_embedding"] = std::shared_ptr<GGMLBlock>(new Conv3d(config.in_dim, config.dim, config.patch_size, config.patch_size));
+            blocks["patch_embedding"] = std::shared_ptr<GGMLBlock>(new PatchEmbedding(config.in_dim, config.dim, config.patch_size));
 
             // text_embedding
             blocks["text_embedding.0"] = std::shared_ptr<GGMLBlock>(new Linear(config.text_dim, config.dim));
@@ -593,7 +598,7 @@ namespace WAN {
                     n++;
                 }
 
-                blocks["vace_patch_embedding"] = std::shared_ptr<GGMLBlock>(new Conv3d(config.vace_in_dim, config.dim, config.patch_size, config.patch_size));
+                blocks["vace_patch_embedding"] = std::shared_ptr<GGMLBlock>(new PatchEmbedding(config.vace_in_dim, config.dim, config.patch_size));
             }
         }
 
@@ -654,7 +659,7 @@ namespace WAN {
 
             GGML_ASSERT(N == 1);
 
-            auto patch_embedding = std::dynamic_pointer_cast<Conv3d>(blocks["patch_embedding"]);
+            auto patch_embedding = std::dynamic_pointer_cast<PatchEmbedding>(blocks["patch_embedding"]);
 
             auto text_embedding_0 = std::dynamic_pointer_cast<Linear>(blocks["text_embedding.0"]);
             auto text_embedding_2 = std::dynamic_pointer_cast<Linear>(blocks["text_embedding.2"]);
@@ -666,9 +671,7 @@ namespace WAN {
             auto head = std::dynamic_pointer_cast<Head>(blocks["head"]);
 
             // patch_embedding
-            x = patch_embedding->forward(ctx, x);                                                    // [N*dim, t_len, h_len, w_len]
-            x = ggml_reshape_3d(ctx->ggml_ctx, x, x->ne[0] * x->ne[1] * x->ne[2], x->ne[3] / N, N);  // [N, dim, t_len*h_len*w_len]
-            x = ggml_ext_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, x, 1, 0, 2, 3));  // [N, t_len*h_len*w_len, dim]
+            x = patch_embedding->forward(ctx, x);
 
             // time_embedding
             auto e = ggml_ext_timestep_embedding(ctx->ggml_ctx, timestep, config.freq_dim);
@@ -698,11 +701,9 @@ namespace WAN {
             // vace_patch_embedding
             ggml_tensor* c = nullptr;
             if (config.vace_layers > 0) {
-                auto vace_patch_embedding = std::dynamic_pointer_cast<Conv3d>(blocks["vace_patch_embedding"]);
+                auto vace_patch_embedding = std::dynamic_pointer_cast<PatchEmbedding>(blocks["vace_patch_embedding"]);
 
-                c = vace_patch_embedding->forward(ctx, vace_context);                                    // [N*dim, t_len, h_len, w_len]
-                c = ggml_reshape_3d(ctx->ggml_ctx, c, c->ne[0] * c->ne[1] * c->ne[2], c->ne[3] / N, N);  // [N, dim, t_len*h_len*w_len]
-                c = ggml_ext_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, c, 1, 0, 2, 3));  // [N, t_len*h_len*w_len, dim]
+                c = vace_patch_embedding->forward(ctx, vace_context);
             }
             sd::ggml_graph_cut::mark_graph_cut(x, "wan.prelude", "x");
             // sd::ggml_graph_cut::mark_graph_cut(e, "wan.prelude", "e");
