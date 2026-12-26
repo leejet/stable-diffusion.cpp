@@ -519,9 +519,10 @@ graph-cut cache, the CPU can submit the next segment before the GPU
 finishes the current one. The backend must explicitly support ordered
 execution and nonblocking event queries. Queue order protects reuse of
 the compute arena and cut buffers. The measurement scheduler can size
-the next graph without synchronizing the backend. Replacing live storage,
-writing host inputs into the arena or returning cuts to the general pool
-requires waiting for earlier work. Evaluation callbacks and output capture
+the next graph without synchronizing the backend. Replacing live storage or
+writing host inputs into the arena requires waiting for earlier work; on
+ordered backends, retiring consumed cuts waits on their segment completion
+event instead of stalling submission. Evaluation callbacks and output capture
 keep the synchronous path.
 
 A completion event keeps each submission's graph context and extension plan
