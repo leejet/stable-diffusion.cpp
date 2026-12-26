@@ -250,7 +250,7 @@ jobs:
         with:
           cuda: "12.8.1"
           method: "network"
-          sub-packages: '["nvcc", "cudart-dev"]'
+          sub-packages: '["nvcc", "cudart-dev", "nvml-dev"]'
           non-cuda-sub-packages: '["libcublas-dev"]'
 
       - name: ccache
