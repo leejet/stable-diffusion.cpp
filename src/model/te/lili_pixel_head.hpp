@@ -59,7 +59,10 @@ struct LiliPixelTextHeadRunner : public GGMLRunner {
             ggml_build_forward_expand(gf, model.forward(&runner_ctx, x));
             return gf;
         };
-        return take_or_empty(GGMLRunner::compute(get_graph, n_threads, false));
+        // A one-token caption yields a rank-1 [2048] ggml result (trailing singletons
+        // are dropped); restore the token axis so the consumer sees [2048, L] as it
+        // does for the LLM path.
+        return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), 2);
     }
 };
 
