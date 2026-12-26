@@ -470,10 +470,6 @@ namespace sd_hip {
         }
     };
 
-    enum class Wave64Mode { Disabled,
-                            DirectK,
-                            PackedKV };
-
     struct AttentionConfig {
         bool projections;
         Wave64Mode wave64_mode;
@@ -533,7 +529,7 @@ namespace sd_hip {
                     return GGML_STATUS_FAILED;
                 const AttentionInput packed_key = {packed, 0, head_size * sizeof(*packed), head_size * k->ne[2] * sizeof(*packed)};
                 if (mode == Wave64Mode::PackedKV)
-                    return wave64::launch(stream, input(q), packed_key, packed + total, output,
+                    return wave64::launch(stream, mode, input(q), packed_key, packed + total, output,
                                           q->ne[1], k->ne[1], q->ne[2], k->ne[2], q->ne[3], scale, output_scale);
                 const dim3 grid((q->ne[1] + WMMA_TILE - 1) / WMMA_TILE, q->ne[2], q->ne[3]);
                 // The projected input stays live while the weights reuse the K/V buffer.
@@ -561,7 +557,7 @@ namespace sd_hip {
 
         // gfx11 reads complete K rows directly and reuses the transposed V tiles.
         if (direct_k)
-            return wave64::launch(stream, input(q), input(k), packed, output,
+            return wave64::launch(stream, mode, input(q), input(k), packed, output,
                                   q->ne[1], k->ne[1], q->ne[2], k->ne[2], q->ne[3], scale, output_scale);
 
         const dim3 grid((q->ne[1] + Tile::queries - 1) / Tile::queries, q->ne[2], q->ne[3]);
