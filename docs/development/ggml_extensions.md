@@ -341,7 +341,7 @@ concatenation for custom GEMM nodes. Weight scales remain explicit
 inputs, including the gate/up scale permutation recorded on every SwiGLU launch.
 For biased packed SwiGLU, the scale permutation kernel also pairs bias values
 in a second array. The epilogue adds each bias after rescaling and before
-activation. Set `SD_I8_GATED_BIAS=0` to disable this fusion across all models.
+activation. This fusion honors `GGML_CUDA_DISABLE_FUSION`.
 Bias-free plans keep the original epilogue and scale-only packing.
 
 Two independent INT8 GEMMs sharing a quantized input can also fuse with split

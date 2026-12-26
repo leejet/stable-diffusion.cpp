@@ -742,11 +742,7 @@ namespace SD_CUDA_NAMESPACE {
                 return 0;
 #ifdef SD_CUDA_I8_CUTLASS
             if (op.bias || situ) {
-                static const bool gated_bias = [] {
-                    const char* v = std::getenv("SD_I8_GATED_BIAS");
-                    return v == nullptr || std::atoi(v) != 0;
-                }();
-                if (op.bias && (!gated_bias || situ || op.codebook || !blas_supported(device, cuda_device_info(device), mat->ne[0])))
+                if (op.bias && (situ || op.codebook || !blas_supported(device, cuda_device_info(device), mat->ne[0])))
                     return 0;
                 if ((situ && (next->data || next->buffer)) || next->view_src || !cutlass_compatible(op, next))
                     return 0;

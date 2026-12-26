@@ -329,20 +329,14 @@ namespace MiniMaxH3VAE {
             auto qkv            = ggml_reshape_4d(ggml_ctx, projection, 3 * head_dim, num_head, x->ne[1], x->ne[2] * x->ne[3]);
 #ifndef SD_USE_UPSTREAM_GGML
             if (as_rows && ctx->backend) {
-                static const bool enabled = [] {
-                    const char* v = std::getenv("SD_FUSED_SOL_VAE_QKV");
-                    return !v || std::atoi(v) != 0;
-                }();
-                if (enabled) {
-                    sd_ggml_register_extensions(ctx->backend);
-                    ggml_tensor* inputs[] = {qkv, pe};
-                    auto packed           = ggml_ext_op_create(ggml_ctx, sd_ggml_qkv_rms_rope_op(), inputs, 2, &eps);
-                    if (packed && ggml_backend_supports_op(ctx->backend, packed)) {
-                        auto plane = [&](int i) {
-                            return ggml_view_2d(ggml_ctx, packed, dim, x->ne[1], packed->nb[1], i * packed->nb[2]);
-                        };
-                        return {plane(0), plane(1), plane(2)};
-                    }
+                sd_ggml_register_extensions(ctx->backend);
+                ggml_tensor* inputs[] = {qkv, pe};
+                auto packed           = ggml_ext_op_create(ggml_ctx, sd_ggml_qkv_rms_rope_op(), inputs, 2, &eps);
+                if (packed && ggml_backend_supports_op(ctx->backend, packed)) {
+                    auto plane = [&](int i) {
+                        return ggml_view_2d(ggml_ctx, packed, dim, x->ne[1], packed->nb[1], i * packed->nb[2]);
+                    };
+                    return {plane(0), plane(1), plane(2)};
                 }
             }
 #endif
@@ -533,9 +527,7 @@ namespace MiniMaxH3VAE {
             }
             h = ggml_concat(ctx->ggml_ctx, h, registers, 1);
 
-            const char* no_chunk_env     = std::getenv("SD_SOL_VAE_NO_CHUNK");
-            const bool no_chunk          = no_chunk_env && std::atoi(no_chunk_env) == 1;
-            const int64_t rows_per_chunk = (sol && !no_chunk) ? width * height + sol_global_rows : 0;
+            const int64_t rows_per_chunk = sol ? width * height + sol_global_rows : 0;
             for (int i = 0; i < num_layers; ++i) {
                 auto block = std::dynamic_pointer_cast<DecoderBlock>(
                     blocks[(sol ? "blocks." : "transformer_blocks.") + std::to_string(i)]);
