@@ -4,8 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
-#include <string>
 #include <map>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -75,6 +75,13 @@ namespace MiniMaxH3VAE {
                 std::vector<int32_t> previous_queries;
                 std::vector<int32_t> previous_keys;
             };
+            // A requested fast path may still fall back to materializing the full attention scores.
+            static const size_t max_windows = []() -> size_t {
+                constexpr size_t default_limit = 4;
+                const char* v                  = std::getenv("SD_SOL_VAE_MAX_WINDOWS");
+                const int n                    = v ? std::atoi(v) : 0;
+                return n > 0 ? static_cast<size_t>(n) : default_limit;
+            }();
             for (int64_t t = -time_shift; t < frames; t += sol_block_size) {
                 const int64_t first       = std::max<int64_t>(0, t);
                 const int64_t end         = std::min(frames, t + sol_block_size);
@@ -107,12 +114,6 @@ namespace MiniMaxH3VAE {
                         groups[window.output_rows.size()].push_back(std::move(window));
                     }
                 }
-                // Bound the workspace of backends that fall back to unfused attention.
-                static const size_t max_windows = []() -> size_t {
-                    const char* v = std::getenv("SD_SOL_VAE_MAX_WINDOWS");
-                    int n         = v ? std::atoi(v) : 64;
-                    return n > 0 ? static_cast<size_t>(n) : 4;
-                }();
                 for (const auto& group : groups) {
                     const auto& windows = group.second;
                     for (size_t first_window = 0; first_window < windows.size(); first_window += max_windows) {
@@ -157,6 +158,24 @@ namespace MiniMaxH3VAE {
                     auto flat = ggml_reshape_1d(ctx, indices, ggml_nelements(indices));
                     return ggml_reshape_3d(ctx, ggml_get_rows(ctx, rows, flat), dim, indices->ne[0], indices->ne[1]);
                 };
+                static const SDAttentionType override_type = [] {
+                    const char* v = std::getenv("SD_SOL_VAE_ATTN");
+                    if (!v || !*v)
+                        return SDAttentionType::DEFAULT;
+                    const std::string s(v);
+                    if (s == "sage3")
+                        return SDAttentionType::SAGE3;
+                    if (s == "sage2++")
+                        return SDAttentionType::SAGE2_PLUS_PLUS;
+                    if (s == "sage2")
+                        return SDAttentionType::SAGE2;
+                    if (s == "int8" || s == "i8")
+                        return SDAttentionType::INT8;
+                    if (s == "flash")
+                        return SDAttentionType::FLASH;
+                    return SDAttentionType::DEFAULT;
+                }();
+                const auto vae_attn = override_type == SDAttentionType::DEFAULT ? runner_ctx->attn_type : override_type;
                 std::array<ggml_tensor*, 3> previous{};
                 for (const auto& block : blocks) {
                     auto local_pe = ggml_reshape_4d(ctx, ggml_get_rows(ctx, positions, block.rows),
@@ -172,31 +191,11 @@ namespace MiniMaxH3VAE {
                             }
                             return rows;
                         };
-                        static const SDAttentionType sol_vae_attn_override = []() -> SDAttentionType {
-                            const char* v = std::getenv("SD_SOL_VAE_ATTN");
-                            if (!v || !*v)
-                                return SDAttentionType::DEFAULT;
-                            std::string s(v);
-                            if (s == "sage3")
-                                return SDAttentionType::SAGE3;
-                            if (s == "sage2++")
-                                return SDAttentionType::SAGE2_PLUS_PLUS;
-                            if (s == "sage2")
-                                return SDAttentionType::SAGE2;
-                            if (s == "int8" || s == "i8")
-                                return SDAttentionType::INT8;
-                            if (s == "flash")
-                                return SDAttentionType::FLASH;
-                            return SDAttentionType::DEFAULT;
-                        }();
-                        const auto vae_attn = sol_vae_attn_override != SDAttentionType::DEFAULT
-                                                  ? sol_vae_attn_override
-                                                  : runner_ctx->attn_type;
-                        auto attended       = ggml_ext_attention_ext(runner_ctx,
-                                                                     window(0, batch.queries, batch.previous_queries),
-                                                                     window(1, batch.keys, batch.previous_keys),
-                                                                     window(2, batch.keys, batch.previous_keys),
-                                                                     heads, nullptr, false, vae_attn);
+                        auto attended = ggml_ext_attention_ext(runner_ctx,
+                                                               window(0, batch.queries, batch.previous_queries),
+                                                               window(1, batch.keys, batch.previous_keys),
+                                                               window(2, batch.keys, batch.previous_keys),
+                                                               heads, nullptr, false, vae_attn);
                         auto indices  = ggml_reshape_1d(ctx, batch.output_rows, ggml_nelements(batch.output_rows));
                         output        = ggml_set_rows(ctx, output, ggml_reshape_2d(ctx, attended, dim, indices->ne[0]), indices);
                         runner_ctx->expand_graph(output);

@@ -7,10 +7,20 @@
 #include <type_traits>
 
 namespace SD_CUDA_NAMESPACE {
+    template <int Width = 32>
     static __device__ __forceinline__ float sd_warp_sum(float v) {
-        for (int mask = 16; mask > 0; mask >>= 1)
-            v = __fadd_rn(v, cuda_shuffle_xor(v, mask));
+        for (int mask = Width / 2; mask > 0; mask >>= 1)
+            v = __fadd_rn(v, cuda_shuffle_xor(v, mask, Width));
         return v;
+    }
+
+    static __device__ __forceinline__ float sum_squares(float4 v) {
+        return v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+
+    static __device__ __forceinline__ float2 rotate_pair(float a, float b, float c, float s) {
+        return make_float2(__fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s)),
+                           __fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c)));
     }
 
     // With a 96-channel rotary span the partner is 48 columns away, in the
@@ -105,7 +115,7 @@ namespace SD_CUDA_NAMESPACE {
                 float sum = 0.f;
                 if (lane < D / 4) {
                     const auto values = reinterpret_cast<const float4*>(x_row)[lane];
-                    sum               = values.x * values.x + values.y * values.y + values.z * values.z + values.w * values.w;
+                    sum               = sum_squares(values);
                 }
                 scale = rsqrtf(sd_warp_sum(sum) / float(D) + eps);
             }
@@ -236,8 +246,9 @@ namespace SD_CUDA_NAMESPACE {
             out[i0] = __fadd_rn(__fmul_rn(a, c), __fmul_rn(b, matrix[strides.pe[0]]));
             out[i1] = __fadd_rn(__fmul_rn(a, s), __fmul_rn(b, matrix[strides.pe[0] + strides.pe[1]]));
         } else {
-            out[i0] = __fsub_rn(__fmul_rn(a, c), __fmul_rn(b, s));
-            out[i1] = __fadd_rn(__fmul_rn(a, s), __fmul_rn(b, c));
+            const float2 pair = rotate_pair(a, b, c, s);
+            out[i0]           = pair.x;
+            out[i1]           = pair.y;
         }
     }
 
@@ -580,9 +591,16 @@ namespace SD_CUDA_NAMESPACE {
     }
 #endif
 
+    static bool rope_fusion_disabled() {
+        static const bool disabled = [] {
+            const char* value = std::getenv("GGML_CUDA_DISABLE_FUSION");
+            return value && std::atoi(value) != 0;
+        }();
+        return disabled;
+    }
+
     static int rope_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
-        static const bool disabled = [] {const char* value=std::getenv("GGML_CUDA_DISABLE_FUSION"); return value && std::atoi(value)!=0; }();
-        if (disabled)
+        if (rope_fusion_disabled())
             return 0;
         auto* g = const_cast<ggml_cgraph*>(graph);
         if (first + 3 < ggml_graph_n_nodes(g) &&
@@ -624,11 +642,7 @@ namespace SD_CUDA_NAMESPACE {
     }
 
     static void rope_optimize(ggml_backend_dev_t, ggml_cgraph* graph, void*) {
-        static const bool disabled = [] {
-            const char* value = std::getenv("GGML_CUDA_DISABLE_FUSION");
-            return value && std::atoi(value) != 0;
-        }();
-        if (disabled)
+        if (rope_fusion_disabled())
             return;
         const int total = ggml_graph_n_nodes(graph);
         for (int i = 2; i + 1 < total; ++i) {
@@ -748,6 +762,71 @@ namespace SD_CUDA_NAMESPACE {
         return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
+#if defined(SD_CUDA_VENDOR_CUDA)
+    // Each half warp loads one head of Q or K, with the same float4 grouping as native RMSNorm.
+    static constexpr int qkv_lanes    = 32;
+    static constexpr int qkv_warps    = 4;
+    static constexpr int qkv_head_dim = (qkv_lanes / 2) * (sizeof(float4) / sizeof(float));
+
+    static __global__ void qkv_rms_rope(const float* x, const float* pe, float* dst, int64_t heads, int64_t rows, int rot_half, float eps) {
+        const int lane    = threadIdx.x;
+        const int64_t row = int64_t(blockIdx.x) * qkv_warps + threadIdx.y;
+        if (row >= rows)
+            return;
+        const float* src   = x + row * (3 * qkv_head_dim);
+        const float4 qk    = reinterpret_cast<const float4*>(src)[lane];
+        const float2 value = reinterpret_cast<const float2*>(src + 2 * qkv_head_dim)[lane];
+        const float scale  = rsqrtf(sd_warp_sum<qkv_lanes / 2>(sum_squares(qk)) / qkv_head_dim + eps);
+        __shared__ float4 normalized[qkv_warps][qkv_lanes];
+        normalized[threadIdx.y][lane] = make_float4(scale * qk.x, scale * qk.y, scale * qk.z, scale * qk.w);
+        __syncwarp();
+
+        const auto* q                                    = reinterpret_cast<const float*>(normalized[threadIdx.y]);
+        const auto* k                                    = q + qkv_head_dim;
+        const int64_t plane                              = rows * qkv_head_dim;
+        float* out                                       = dst + row * qkv_head_dim;
+        reinterpret_cast<float2*>(out + 2 * plane)[lane] = value;
+        if (lane < rot_half) {
+            const float* m               = pe + 4 * ((row / heads) * rot_half + lane);
+            const float2 qr              = rotate_pair(q[lane], q[lane + rot_half], m[0], m[2]);
+            const float2 kr              = rotate_pair(k[lane], k[lane + rot_half], m[0], m[2]);
+            out[lane]                    = qr.x;
+            out[lane + rot_half]         = qr.y;
+            out[plane + lane]            = kr.x;
+            out[plane + lane + rot_half] = kr.y;
+        } else {
+            reinterpret_cast<float2*>(out)[lane]         = reinterpret_cast<const float2*>(q)[lane];
+            reinterpret_cast<float2*>(out + plane)[lane] = reinterpret_cast<const float2*>(k)[lane];
+        }
+    }
+
+    static bool qkv_rms_rope_supports(ggml_backend_dev_t, const ggml_tensor* dst, void*) {
+        if (rope_fusion_disabled() || !sd_ggml_qkv_rms_rope_describe(dst))
+            return false;
+        const auto* x    = dst->src[0];
+        const auto* base = x->view_src ? x->view_src : x;
+        return x->ne[0] == 3 * qkv_head_dim && ggml_nrows(x) <= int64_t(INT_MAX) * qkv_warps &&
+               (reinterpret_cast<uintptr_t>(base->data) + x->view_offs) % alignof(float4) == 0 &&
+               reinterpret_cast<uintptr_t>(dst->data) % alignof(float2) == 0;
+    }
+
+    static ggml_status qkv_rms_rope_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
+        ggml_ext_gpu_context context;
+        if (!cuda_context(execution->backend, &context))
+            return GGML_STATUS_FAILED;
+        auto* dst       = nodes[0];
+        const auto* x   = dst->src[0];
+        const auto* pe  = dst->src[1];
+        const auto rows = ggml_nrows(x);
+        float eps;
+        std::memcpy(&eps, ggml_ext_op_attributes(dst), sizeof(eps));
+        qkv_rms_rope<<<unsigned((rows + qkv_warps - 1) / qkv_warps), dim3(qkv_lanes, qkv_warps), 0, static_cast<CUDAStream>(context.stream)>>>(
+            static_cast<const float*>(x->data), static_cast<const float*>(pe->data), static_cast<float*>(dst->data),
+            x->ne[1], rows, int(pe->ne[2]), eps);
+        return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
+#endif
+
     void register_rope(ggml_backend_dev_t device) {
         ggml_ext_kernel_desc desc = {};
         desc.abi_version          = GGML_EXT_ABI_VERSION;
@@ -760,6 +839,17 @@ namespace SD_CUDA_NAMESPACE {
         desc.destroy              = rope_destroy;
         desc.execute              = rope_execute;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#if defined(SD_CUDA_VENDOR_CUDA)
+        ggml_ext_kernel_desc packed = {};
+        packed.abi_version          = GGML_EXT_ABI_VERSION;
+        packed.name                 = "sd.qkv_rms_rope.cuda.v1";
+        packed.op                   = GGML_OP_CUSTOM;
+        packed.custom_op            = sd_ggml_qkv_rms_rope_op();
+        packed.priority             = 100;
+        packed.supports             = qkv_rms_rope_supports;
+        packed.execute              = qkv_rms_rope_execute;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &packed, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#endif
         desc.name      = "sd.rms_norm_mul_rope." SD_CUDA_NAME ".v1";
         desc.op        = GGML_OP_RMS_NORM;
         desc.custom_op = nullptr;

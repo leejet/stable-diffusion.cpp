@@ -194,10 +194,15 @@ namespace sd_i8_cutlass {
         }
     };
 
-    static __global__ void pair_scales(const float* src, const float* up, float* dst, int n) {
+    template <bool Bias>
+    static __global__ void pair_scales(const float* src, const float* up, float* dst, int n, const float* bias) {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i < n)
-            dst[i] = up ? (i % 2 ? up[i / 2] : src[i / 2]) : src[i / 2 + (i % 2) * (n / 2)];
+        if (i >= n)
+            return;
+        const int col = i / 2 + (i % 2) * (n / 2);
+        dst[i]        = up ? (i % 2 ? up[i / 2] : src[i / 2]) : src[col];
+        if constexpr (Bias)
+            dst[size_t(n) + i] = bias[col];
     }
 
     template <class Fragment>
@@ -256,10 +261,10 @@ namespace sd_i8_cutlass {
             std::conditional_t<PackedW4, cutlass::arch::OpMultiplyAddMixedInputUpcast, cutlass::arch::OpMultiplyAddSaturate>>::GemmKernel;
         using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
     };
-    template <class Config, bool StreamK, bool Split = false>
+    template <class Config, bool StreamK, bool Split = false, bool Bias = false>
     struct GatedTypes {
         static constexpr bool kSplit = Split;
-        static constexpr bool kBias  = !Split;
+        static constexpr bool kBias  = Bias;
         static constexpr bool kGated = true;
         using Weight                 = int8_t;
         using Tile                   = typename Config::Tile;
@@ -342,13 +347,13 @@ namespace sd_i8_cutlass {
              reinterpret_cast<uintptr_t>(ws) | reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(up) | reinterpret_cast<uintptr_t>(up_scales) | reinterpret_cast<uintptr_t>(bias)) %
             16)
             return GGML_STATUS_FAILED;
-        auto* paired         = static_cast<float*>(scratch);
-        const size_t pair_sz = (size_t(p.n) * sizeof(float) + 255) / 256 * 256;
-        auto* paired_bias    = (p.activation != SDI8GemmActivation::None && bias && scratch)
-                                   ? reinterpret_cast<float*>(static_cast<char*>(scratch) + pair_sz)
-                                   : nullptr;
-        auto args            = arguments<Types>(p, x, w, xs, p.activation != SDI8GemmActivation::None ? paired : ws, out,
-                                                p.activation != SDI8GemmActivation::None ? paired_bias : bias);
+        auto* paired = static_cast<float*>(scratch);
+        if constexpr (Types::kGated) {
+            if (!paired || Types::kBias != (bias != nullptr))
+                return GGML_STATUS_FAILED;
+        }
+        auto args = arguments<Types>(p, x, w, xs, Types::kGated ? paired : ws, out,
+                                     Types::kGated && Types::kBias ? paired + p.n : bias);
         if (Kernel::can_implement(args) != cutlass::Status::kSuccess)
             return GGML_STATUS_FAILED;
         if (!p.occupancy) {
@@ -374,15 +379,11 @@ namespace sd_i8_cutlass {
         }
         if (params.get_workspace_size() > p.kernel_bytes)
             return GGML_STATUS_FAILED;
-        if (p.activation != SDI8GemmActivation::None) {
-            pair_scales<<<unsigned((p.n + 255) / 256), 256, 0, stream>>>(ws, up_scales, paired, int(p.n));
+        if constexpr (Types::kGated) {
+            constexpr unsigned threads = 256;
+            pair_scales<Types::kBias><<<unsigned((p.n + threads - 1) / threads), threads, 0, stream>>>(ws, up_scales, paired, int(p.n), bias);
             if (cudaGetLastError() != cudaSuccess)
                 return GGML_STATUS_FAILED;
-            if (bias && paired_bias) {
-                pair_scales<<<unsigned((p.n + 255) / 256), 256, 0, stream>>>(bias, nullptr, paired_bias, int(p.n));
-                if (cudaGetLastError() != cudaSuccess)
-                    return GGML_STATUS_FAILED;
-            }
         }
         if (params.init_workspace(scratch ? static_cast<char*>(scratch) + p.scratch_offset : nullptr, stream) != cutlass::Status::kSuccess)
             return GGML_STATUS_FAILED;
@@ -407,7 +408,8 @@ namespace sd_i8_cutlass {
             bytes = std::max(bytes, params.get_workspace_size());
         }
         p.kernel_bytes   = bytes;
-        p.scratch_offset = p.activation != SDI8GemmActivation::None ? 2 * ((size_t(p.n) * sizeof(float) + 255) / 256 * 256) : 0;
+        // Gated N is a multiple of 256, so the paired arrays preserve workspace alignment.
+        p.scratch_offset = Types::kGated ? size_t(p.n) * sizeof(float) * (Types::kBias ? 2 : 1) : 0;
         p.launch         = launch<Types>;
         return true;
     }
@@ -417,6 +419,8 @@ namespace sd_i8_cutlass {
             return configure_kernel<DenseTypes<Config, false, true>>(p);
         if (p.split)
             return p.rows >= 8192 ? configure_kernel<GatedTypes<Config, true, true>>(p) : configure_kernel<GatedTypes<Config, false, true>>(p);
+        if (p.activation == SDI8GemmActivation::SwigluBias)
+            return p.rows >= 8192 ? configure_kernel<GatedTypes<Config, true, false, true>>(p) : configure_kernel<GatedTypes<Config, false, false, true>>(p);
         if (p.activation != SDI8GemmActivation::None)
             return p.rows >= 8192 ? configure_kernel<GatedTypes<Config, true>>(p) : configure_kernel<GatedTypes<Config, false>>(p);
         return p.rows >= 8192 ? configure_kernel<DenseTypes<Config, true>>(p) : configure_kernel<DenseTypes<Config, false>>(p);
@@ -450,6 +454,8 @@ namespace sd_i8_cutlass {
             p.k >= 16 * Wide::Tile::kK && p.n >= 2 * p.k && p.n >= 8 * Wide::kBand * Wide::Tile::kN &&
             full_waves(p, 1)) {
             if (p.activation == SDI8GemmActivation::None && configure_wide<DenseTypes<Wide, false>>(p))
+                return true;
+            if (p.activation == SDI8GemmActivation::SwigluBias && configure_wide<GatedTypes<Wide, false, false, true>>(p))
                 return true;
             if (p.activation == SDI8GemmActivation::Swiglu && configure_wide<GatedTypes<Wide, false>>(p))
                 return true;

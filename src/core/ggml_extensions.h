@@ -23,6 +23,11 @@ ggml_ext_op_t sd_ggml_rope_op();
 
 bool sd_ggml_rope_describe(const ggml_tensor* node);
 
+// Split-half RoPE after non-affine Q/K RMSNorm. [3*D, heads, tokens] -> [D*heads, tokens, 3].
+ggml_ext_op_t sd_ggml_qkv_rms_rope_op();
+
+bool sd_ggml_qkv_rms_rope_describe(const ggml_tensor* node);
+
 struct SDVAEPad3DParams {
     int32_t left;
     int32_t right;
@@ -235,9 +240,6 @@ bool sd_ggml_window_attn_describe(const ggml_tensor* node, SDWindowAttentionPara
 ggml_ext_op_t sd_ggml_sol_attn_op();
 
 bool sd_ggml_sol_attn_describe(const ggml_tensor* node, SDSolAttentionParams* params);
-
-ggml_ext_op_t sd_ggml_sol_vae_qkv_rope_op();
-bool sd_ggml_sol_vae_qkv_rope_describe(const ggml_tensor* node);
 
 ggml_ext_op_t sd_ggml_spark_attn_op();
 

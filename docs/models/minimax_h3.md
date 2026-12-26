@@ -446,6 +446,16 @@ frames, and overlap must be smaller than the tile. The last tile may be shorter.
 Circular decoding requires spatial tiling on each circular axis, with a tile
 size smaller than the input on that axis.
 
+For performance comparisons, set these environment variables before starting
+the process. They apply to all Sol-H3-VAE decodes in that process.
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `SD_FUSED_SOL_VAE_QKV` | `1` | Set to `0` to disable packed QKV processing on CUDA. |
+| `SD_SOL_VAE_MAX_WINDOWS` | `4` | Maximum number of equal-sized windows per attention call. Larger batches can increase peak memory, especially if attention falls back to ordinary attention. |
+| `SD_SOL_VAE_ATTN` | Unset | Override the VAE attention setting with `flash`, `int8` (`i8`), `sage2`, `sage2++` or `sage3`. Unsupported operations fall back to flash or ordinary attention. Quantized attention can change the output. |
+| `SD_SOL_VAE_NO_CHUNK` | `0` | Set to `1` to process all feed-forward rows together. This can substantially increase peak memory. |
+
 #### Latent hires second pass (two-stage sampling)
 
 MiniMax-H3 supports `--hires` with two interchangeable second-stage upscalers:

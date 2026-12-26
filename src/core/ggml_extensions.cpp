@@ -221,6 +221,41 @@ bool sd_ggml_rope_describe(const ggml_tensor* node) {
            std::memcmp(output.ne, node->ne, sizeof(output.ne)) == 0;
 }
 
+static bool qkv_rms_rope_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 2 || !inputs[0] || !inputs[1] || !attributes)
+        return false;
+    const auto* x  = inputs[0];
+    const auto* pe = inputs[1];
+    float eps;
+    std::memcpy(&eps, attributes, sizeof(eps));
+    if (!std::isfinite(eps) || eps < 0.f || x->type != GGML_TYPE_F32 || pe->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(pe) || x->ne[3] != 1 ||
+        x->ne[0] <= 0 || x->ne[0] % 3 || x->ne[1] <= 0 || x->ne[2] <= 0 ||
+        pe->ne[0] != 2 || pe->ne[1] != 2 || pe->ne[2] <= 0 || pe->ne[2] > (x->ne[0] / 3) / 2 ||
+        pe->ne[3] != x->ne[2])
+        return false;
+    *out = {GGML_TYPE_F32, {x->ne[0] / 3 * x->ne[1], x->ne[2], 3, 1}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_qkv_rms_rope_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.qkv_rms_rope.v1", sizeof(float), qkv_rms_rope_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_qkv_rms_rope_describe(const ggml_tensor* node) {
+    if (ggml_ext_op_get(node) != sd_ggml_qkv_rms_rope_op() || !ggml_is_contiguous(node))
+        return false;
+    ggml_ext_tensor_desc out;
+    return qkv_rms_rope_infer(node->src, 2, ggml_ext_op_attributes(node), &out) &&
+           node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
+}
+
 static bool vae_pad_3d_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
     if (count != 1 || !attributes || !inputs[0] || inputs[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(inputs[0]))
         return false;
@@ -325,39 +360,6 @@ bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node) {
     ggml_ext_tensor_desc out;
     return ggml_ext_op_get(node) == sd_ggml_swiglu_bias_op() && !node->src[2] && ggml_is_contiguous(node) &&
            swiglu_bias_infer(node->src, 2, nullptr, &out) && node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
-}
-
-static bool sol_vae_qkv_rope_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
-    if (count != 2 || !inputs[0] || !inputs[1])
-        return false;
-    const auto* qkv = inputs[0];
-    const auto* pe  = inputs[1];
-    if (qkv->type != GGML_TYPE_F32 || pe->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(qkv) || !ggml_is_contiguous(pe) ||
-        qkv->ne[2] != 1 || qkv->ne[3] != 1 || qkv->ne[0] <= 0 || (qkv->ne[0] % 192) != 0 ||
-        qkv->ne[1] <= 0 || pe->ne[0] != 2 || pe->ne[1] != 2 ||
-        pe->ne[2] <= 0 || pe->ne[2] > 32 || pe->ne[3] != qkv->ne[1])
-        return false;
-    *out = {GGML_TYPE_F32, {qkv->ne[0] / 3, qkv->ne[1], 3, 1}};
-    return true;
-}
-
-ggml_ext_op_t sd_ggml_sol_vae_qkv_rope_op() {
-    static const auto op = [] {
-        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.sol_vae_qkv_rope.v1", 0, sol_vae_qkv_rope_infer};
-        auto result                 = ggml_ext_register_op(&desc);
-        GGML_ASSERT(result);
-        return result;
-    }();
-    return op;
-}
-
-bool sd_ggml_sol_vae_qkv_rope_describe(const ggml_tensor* node) {
-    if (ggml_ext_op_get(node) != sd_ggml_sol_vae_qkv_rope_op() || !ggml_is_contiguous(node))
-        return false;
-    ggml_ext_tensor_desc out;
-    return sol_vae_qkv_rope_infer(node->src, 2, nullptr, &out) &&
-           node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
 }
 
 bool sd_ggml_valid_convrot_group(int group) {
