@@ -1124,8 +1124,13 @@ namespace sd {
             };
             // Keeping an input across a gap can crowd out the next segment. Retry only
             // the unsubmitted segment, preserving all computed cuts.
-            auto retry_without_inputs = [&](AllocStatus status) {
-                if (status != AllocStatus::DeviceAllocFailed || shared_inputs_.empty() || !active.finish()) {
+            auto retry_or_record_failure = [&](AllocStatus status) {
+                if (status != AllocStatus::DeviceAllocFailed || shared_inputs_.empty()) {
+                    record_failure(status);
+                    return false;
+                }
+                if (!active.finish()) {
+                    record_failure(AllocStatus::Failed);
                     return false;
                 }
                 bindings.restore();
@@ -1143,10 +1148,9 @@ namespace sd {
             };
             const auto prepared = weights.segment_start(index, ensure_capacity, session_.prefetch_enabled_ && !is_multi_device());
             if (prepared != AllocStatus::Success) {
-                if (retry_without_inputs(prepared)) {
+                if (retry_or_record_failure(prepared)) {
                     continue;
                 }
-                record_failure(prepared);
                 return fail_segment("weight preparation");
             }
             if (segment_progress.active() && index >= ready) {
@@ -1160,10 +1164,9 @@ namespace sd {
             }
             const auto capacity = ensure_capacity();
             if (capacity != AllocStatus::Success) {
-                if (retry_without_inputs(capacity)) {
+                if (retry_or_record_failure(capacity)) {
                     continue;
                 }
-                record_failure(capacity);
                 return fail_segment("workspace capacity check");
             }
             // The retained scheduler size includes the previous plan's scratch. Even
@@ -1175,17 +1178,16 @@ namespace sd {
             if (!std::all_of(shared.begin(), shared.end(), [&](ggml_tensor* leaf) {
                     return session_.cut_cache_.bind_input(shared_inputs_.at(leaf), leaf, task_.inputs.at(leaf));
                 })) {
-                if (retry_without_inputs(AllocStatus::DeviceAllocFailed)) {
+                if (retry_or_record_failure(AllocStatus::DeviceAllocFailed)) {
                     continue;
                 }
                 return fail_segment("shared input allocation");
             }
             const auto bound = session_.cut_cache_.bind_outputs(cache_outputs);
             if (bound != AllocStatus::Success) {
-                if (retry_without_inputs(bound)) {
+                if (retry_or_record_failure(bound)) {
                     continue;
                 }
-                record_failure(bound);
                 return fail_segment("output cache allocation");
             }
             new_cache_bytes         = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
@@ -1207,10 +1209,9 @@ namespace sd {
                 segment_graph, measurement, [&](ggml_backend_sched_t scheduler, ggml_cgraph* current) { pin_multi_device_nodes(scheduler, current); },
                 ensure_host_memory);
             if (allocated != AllocStatus::Success) {
-                if (retry_without_inputs(allocated)) {
+                if (retry_or_record_failure(allocated)) {
                     continue;
                 }
-                record_failure(allocated);
                 return fail_segment("workspace allocation");
             }
             if (had_cached_scratch) {
@@ -1224,10 +1225,9 @@ namespace sd {
             }
             const auto allocated_capacity = ensure_capacity();
             if (allocated_capacity != AllocStatus::Success) {
-                if (retry_without_inputs(allocated_capacity)) {
+                if (retry_or_record_failure(allocated_capacity)) {
                     continue;
                 }
-                record_failure(allocated_capacity);
                 return fail_segment("allocated capacity check");
             }
             copy_data_to_backend_tensor(segment_graph);
