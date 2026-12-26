@@ -1,8 +1,8 @@
+#include "audio_activation1d_f16.h"
+#include "audio_activation1d_f32.h"
 #include "core/ggml_extensions.h"
 #include "core/vae_tile.h"
 #include "ggml-ext-vulkan.h"
-#include "audio_activation1d_f16.h"
-#include "audio_activation1d_f32.h"
 #include "swiglu_bias.h"
 #include "vae_finish.h"
 #include "vae_frame_norm.h"
@@ -111,7 +111,7 @@ namespace sd_vulkan_vae {
         float eps;
         uint32_t offsets[6];
     };
-    static constexpr uint32_t audio_tile = 128;
+    static constexpr uint32_t audio_tile        = 128;
     static constexpr uint32_t audio_constants[] = {audio_tile, SDAudioActivation1D::taps, SDAudioActivation1D::ratio};
     static_assert(SDAudioActivation1D::ratio == 2 && SDAudioActivation1D::taps % SDAudioActivation1D::ratio == 0 &&
                   SDAudioActivation1D::taps <= audio_tile);

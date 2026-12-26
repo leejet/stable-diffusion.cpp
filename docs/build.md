@@ -69,8 +69,8 @@ DGL, the CLI and the server. CMake builds the bundled codecs as static
 libraries even when sd.cpp or ggml is built as a shared library.
 
 The built-in WebM reader handles independent VP8
-frames, including older files with PCM16 audio. The built-in writer produces
-silent VP8 WebM. WebM with audio uses FFmpeg with Opus. AVI supports PCM16 audio.
+frames with Opus audio, and older files with PCM16 audio. The built-in writer
+produces VP8 WebM with mono or stereo Opus audio. AVI supports PCM16 audio.
 See [DGL media input and output](dgl.md#media-input-and-output) for format and
 codec details.
 
@@ -89,6 +89,16 @@ mkdir build && cd build
 cmake .. -DSD_USE_SYSTEM_WEBP=ON -DSD_USE_SYSTEM_WEBM=ON
 cmake --build . --config Release
 ```
+
+### Opus audio
+
+`SD_OPUS` links `libopus` for WebM audio. It requires `SD_WEBM` and defaults to
+`ON` when the `thirdparty/opus` submodule is initialized. Set
+`-DSD_USE_SYSTEM_OPUS=ON` to link a system package instead. With
+`-DSD_OPUS=OFF`, WebM with audio requires [FFmpeg](dgl.md#ffmpeg-fallback).
+
+When distributing binaries that include `libopus`, also distribute its license
+notice from `thirdparty/opus/COPYING`.
 
 ## OpenSSL support
 
