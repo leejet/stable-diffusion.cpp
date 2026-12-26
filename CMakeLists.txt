@@ -388,7 +388,14 @@ endif()
 # deps
 include(cmake/ggml.cmake)
 
-add_subdirectory(thirdparty)
+function(sd_add_thirdparty)
+    if(MSVC AND SD_WEBM AND NOT SD_USE_SYSTEM_WEBM)
+        # libwebm's inline Colour constructor references static data missing from its DLL import library.
+        set(BUILD_SHARED_LIBS OFF)
+    endif()
+    add_subdirectory(thirdparty)
+endfunction()
+sd_add_thirdparty()
 
 target_sources(${SD_LIB} PRIVATE $<TARGET_OBJECTS:zip>)
 target_link_libraries(${SD_LIB} PUBLIC ggml)
