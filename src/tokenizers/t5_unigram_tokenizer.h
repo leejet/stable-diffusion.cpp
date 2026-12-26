@@ -31,7 +31,7 @@ public:
         NO_ENTRY_FOUND,
         BUILD_DOUBLE_ARRAY_FAILED,
         PIECE_ALREADY_DEFINED,
-        INVLIAD_JSON
+        INVALID_JSON
     };
 
 protected:

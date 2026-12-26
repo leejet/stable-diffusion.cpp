@@ -50,16 +50,16 @@ void T5UniGramTokenizer::InitializePieces(const std::string& json_str) {
     try {
         data = nlohmann::json::parse(json_str);
     } catch (const nlohmann::json::parse_error&) {
-        status_ = INVLIAD_JSON;
+        status_ = INVALID_JSON;
         return;
     }
     if (!data.contains("model")) {
-        status_ = INVLIAD_JSON;
+        status_ = INVALID_JSON;
         return;
     }
     nlohmann::json model = data["model"];
     if (!model.contains("vocab")) {
-        status_ = INVLIAD_JSON;
+        status_ = INVALID_JSON;
         return;
     }
     if (model.contains("unk_id")) {
@@ -73,7 +73,7 @@ void T5UniGramTokenizer::InitializePieces(const std::string& json_str) {
 
     for (const auto& item : model["vocab"]) {
         if (item.size() != 2 || !item[0].is_string() || !item[1].is_number_float()) {
-            status_ = INVLIAD_JSON;
+            status_ = INVALID_JSON;
             return;
         }
         std::string piece = item[0];
