@@ -221,7 +221,7 @@ static void check_keys(const json& object, const std::set<std::string>& keys) {
     }
 }
 
-static void apply_recipe_defaults(const json& defaults, SDGenerationParams& params) {
+static void apply_recipe_defaults(const json& defaults, SDGenerationParams& params, const json& recipe = json()) {
     check_keys(defaults, {"width", "height", "steps", "cfg_scale", "strength", "distilled_guidance", "sampling_method", "scheduler", "custom_sigmas",
                           "video_frames", "fps", "flow_shift", "moe_boundary", "high_noise_steps", "high_noise_cfg_scale",
                           "high_noise_flow_shift", "high_noise_sampling_method", "high_noise_scheduler", "img_cfg_scale", "shifted_timestep"});
@@ -239,10 +239,15 @@ static void apply_recipe_defaults(const json& defaults, SDGenerationParams& para
                                   : field == "video_frames" ? 4096
                                   : field == "fps"          ? 240
                                                             : 1000;
-        // Recipe defaults may sit below the server's minimum dimension floor:
-        // pixel-space models such as LiliPixel ship 16/32/64 canvases.
-        const int64_t minimum = dimension ? 8 : field == "shifted_timestep" ? 0
-                                                                            : 1;
+        // A recipe may declare its own dimension floor (pixel-space models such
+        // as LiliPixel ship 16/32/64 canvases); every other recipe keeps the
+        // server's minimum dimension.
+        const int64_t width_min  = recipe.is_object() && recipe.contains("min_width") ? recipe.at("min_width").get<int64_t>() : k_min_generation_dimension;
+        const int64_t height_min = recipe.is_object() && recipe.contains("min_height") ? recipe.at("min_height").get<int64_t>() : k_min_generation_dimension;
+        const int64_t minimum    = field == "width"              ? width_min
+                                   : field == "height"           ? height_min
+                                   : field == "shifted_timestep" ? 0
+                                                                 : 1;
         if ((value < minimum || value > maximum) && !(field == "high_noise_steps" && value == -1)) {
             throw std::runtime_error(std::string(key) + " is out of range");
         }
@@ -568,7 +573,7 @@ static void validate_recipe(const json& recipe) {
     SDContextParams context;
     apply_recipe_context(recipe.value("context", json::object()), context);
     SDGenerationParams defaults;
-    apply_recipe_defaults(recipe.value("defaults", json::object()), defaults);
+    apply_recipe_defaults(recipe.value("defaults", json::object()), defaults, recipe);
 }
 
 static json normalize_recipe(json recipe) {
@@ -792,7 +797,7 @@ ServerModelSelection resolve_model_selection(ServerRuntime& runtime, const json&
     auto context  = models.base_context;
     auto defaults = models.base_defaults;
     apply_recipe_context(recipe.value("context", json::object()), context);
-    apply_recipe_defaults(recipe_defaults, defaults);
+    apply_recipe_defaults(recipe_defaults, defaults, recipe);
     // Recipe-provided default models fill any slot the request did not select.
     // An explicit selection blocks the default for that slot, including an
     // empty string (a deliberate opt-out of the default). The tae/taesd pair
