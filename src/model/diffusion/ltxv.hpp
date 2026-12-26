@@ -980,7 +980,7 @@ namespace LTXV {
                 std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["av_ca_v2a_gate_adaln_single"])->forward(ctx, av_ca_v2a_gate_input).first;
 
             const std::string prelude = "ltxav.prelude";
-            auto mark_prelude = [&](ggml_tensor* tensor, const char* name) {
+            auto mark_prelude         = [&](ggml_tensor* tensor, const char* name) {
                 sd::ggml_graph_cut::mark_graph_cut(tensor, prelude, name);
             };
             mark_prelude(vx, "vx");
@@ -1011,11 +1011,6 @@ namespace LTXV {
             retain_timestep(av_ca_a2v_gate_noise_timestep, "v_cross_gate");
             retain_timestep(av_ca_audio_scale_shift_timestep, "a_cross_scale_shift");
             retain_timestep(av_ca_v2a_gate_noise_timestep, "a_cross_gate");
-
-            v_pe       = sd::ggml_graph_cut::retain_input(ctx->ggml_ctx, v_pe, prelude, "v_pe");
-            a_pe       = sd::ggml_graph_cut::retain_input(ctx->ggml_ctx, a_pe, prelude, "a_pe");
-            v_cross_pe = sd::ggml_graph_cut::retain_input(ctx->ggml_ctx, v_cross_pe, prelude, "v_cross_pe");
-            a_cross_pe = sd::ggml_graph_cut::retain_input(ctx->ggml_ctx, a_cross_pe, prelude, "a_cross_pe");
 
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<BasicAVTransformerBlock>(blocks["transformer_blocks." + std::to_string(i)]);

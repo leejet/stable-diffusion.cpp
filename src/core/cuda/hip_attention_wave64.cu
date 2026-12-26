@@ -27,9 +27,13 @@ namespace sd_hip::wave64 {
     using Half4  = _Float16 __attribute__((ext_vector_type(outputs)));
     using Float4 = float __attribute__((ext_vector_type(outputs)));
 
-    constexpr int waves       = 2;
-    constexpr int query_tiles = 2;
-    constexpr int threads     = waves * lanes;
+    constexpr int waves   = 2;
+    constexpr int threads = waves * lanes;
+
+    static __host__ __device__ constexpr int tiles_per_wave(Wave64Mode mode) {
+        // gfx12's smaller packed fragments leave room for a third query tile without spilling.
+        return mode == Wave64Mode::PackedKV ? 3 : 2;
+    }
 
 #if __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w64_gfx12)
 #define SD_HIP_ATTN_W64
@@ -96,6 +100,7 @@ namespace sd_hip::wave64 {
 
     static __global__ __launch_bounds__(max_threads) void wmma_attention(AttentionInput query, AttentionInput key, const _Float16* value, float* dst, int queries, int keys, int kv_heads, int ratio, float scale, float output_scale) {
 #ifdef SD_HIP_ATTN_W64
+        constexpr int query_tiles = tiles_per_wave(replicate ? Wave64Mode::DirectK : Wave64Mode::PackedKV);
         const int lane = threadIdx.x % lanes, head = blockIdx.y, batch = blockIdx.z;
         const int part    = lane / tile;
         const int offset  = part % 2 * half_tile + part / 2 * outputs;
@@ -271,8 +276,8 @@ namespace sd_hip::wave64 {
         return hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(wmma_attention)) == hipSuccess && attr.maxThreadsPerBlock >= threads;
     }
 
-    ggml_status launch(CUDAStream stream, AttentionInput query, AttentionInput key, const _Float16* value, float* dst, int queries, int keys, int heads, int kv_heads, int batches, float scale, float output_scale) {
-        constexpr int query_tile = query_tiles * waves * tile;
+    ggml_status launch(CUDAStream stream, Wave64Mode mode, AttentionInput query, AttentionInput key, const _Float16* value, float* dst, int queries, int keys, int heads, int kv_heads, int batches, float scale, float output_scale) {
+        const int query_tile = tiles_per_wave(mode) * waves * tile;
         dim3 grid((queries + query_tile - 1) / query_tile, heads, batches);
         wmma_attention<<<grid, threads, 0, stream>>>(query, key, value, dst, queries, keys, kv_heads, heads / kv_heads, scale, output_scale);
         return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;

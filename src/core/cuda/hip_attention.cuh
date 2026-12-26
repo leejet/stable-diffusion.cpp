@@ -14,6 +14,10 @@ namespace sd_hip {
         }
     };
 
+    enum class Wave64Mode { Disabled,
+                            DirectK,
+                            PackedKV };
+
     namespace wave64 {
         constexpr int lanes         = 64;
         constexpr int tile          = 16;
@@ -22,6 +26,6 @@ namespace sd_hip {
         constexpr int channels      = fragments * tile;
         constexpr int keys_per_tile = key_tiles * tile;
         bool supported();
-        ggml_status launch(CUDAStream stream, AttentionInput query, AttentionInput key, const _Float16* value, float* dst, int queries, int keys, int heads, int kv_heads, int batches, float scale, float output_scale);
+        ggml_status launch(CUDAStream stream, Wave64Mode mode, AttentionInput query, AttentionInput key, const _Float16* value, float* dst, int queries, int keys, int heads, int kv_heads, int batches, float scale, float output_scale);
     }
 }

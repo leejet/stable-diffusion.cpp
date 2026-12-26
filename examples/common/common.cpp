@@ -284,8 +284,15 @@ bool parse_options(int argc, const char** argv, const std::vector<ArgOptions>& o
                         return;
                     }
                     try {
-                        option.target.set(std::stoi(argv[i]));
-                    } catch (const std::invalid_argument&) {
+                        const std::string value = argv[i];
+                        size_t end              = 0;
+                        int parsed              = std::stoi(value, &end);
+                        if (end != value.size()) {
+                            invalid_arg = true;
+                        } else {
+                            option.target.set(parsed);
+                        }
+                    } catch (const std::exception&) {
                         invalid_arg = true;
                     }
                     found_arg = true;
@@ -298,8 +305,15 @@ bool parse_options(int argc, const char** argv, const std::vector<ArgOptions>& o
                         return;
                     }
                     try {
-                        option.target.set(std::stof(argv[i]));
-                    } catch (const std::invalid_argument&) {
+                        const std::string value = argv[i];
+                        size_t end              = 0;
+                        float parsed            = std::stof(value, &end);
+                        if (end != value.size() || !std::isfinite(parsed)) {
+                            invalid_arg = true;
+                        } else {
+                            option.target.set(parsed);
+                        }
+                    } catch (const std::exception&) {
                         invalid_arg = true;
                     }
                     found_arg = true;

@@ -8,9 +8,6 @@ void sd_ggml_register_cuda_window_attention(ggml_backend_dev_t device);
 #endif
 
 namespace SD_CUDA_NAMESPACE {
-#if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
-    void register_audio_activation1d(ggml_backend_dev_t device);
-#endif
     void register_rope(ggml_backend_dev_t device);
     void register_i8(ggml_backend_dev_t device);
     void register_requantize(ggml_backend_dev_t device);
@@ -23,6 +20,7 @@ namespace SD_CUDA_NAMESPACE {
     void register_rms_affine(ggml_backend_dev_t device);
     void register_vae_pad(ggml_backend_dev_t device);
     void register_vae_frame_norm(ggml_backend_dev_t device);
+    void register_audio_activation1d(ggml_backend_dev_t device);
 #if !defined(SD_CUDA_VENDOR_MUSA)
     void register_swiglu_f16(ggml_backend_dev_t device);
 #endif
@@ -53,9 +51,7 @@ namespace SD_CUDA_NAMESPACE {
         register_rms_affine(device);
         register_vae_pad(device);
         register_vae_frame_norm(device);
-#if !defined(SD_CUDA_VENDOR_HIP) && !defined(SD_CUDA_VENDOR_MUSA)
         register_audio_activation1d(device);
-#endif
 #if !defined(SD_CUDA_VENDOR_MUSA)
         register_swiglu_f16(device);
 #endif

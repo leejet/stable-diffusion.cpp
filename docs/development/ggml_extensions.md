@@ -170,6 +170,15 @@ CPU kernels and fusion rules live in `src/core/cpu/`, with registration collecte
 in `cpu/registration.cpp`. CUDA-style and Vulkan implementations live in their
 respective backend directories.
 
+`sd.audio_activation1d.v1` fuses BigVGAN's 2x upsampling, SnakeBeta, and
+2x downsampling on CUDA, HIP, and MUSA. The kernel processes contiguous
+F32 audio in ggml `[time, channels]` order with one alpha and beta per channel.
+Both filters have 12 taps. The upsampling filter uses F32 and the downsampling
+filter accepts F16 or F32. The fused path keeps intermediate samples in F32,
+so results can differ from the separate convolutions that use F16 im2col.
+Unsupported inputs, other backends, and upstream ggml builds use the
+original graph.
+
 `sd.i8_lora_merge.v1` takes an INT8 weight, its F32 scale tensor, and an F32 LoRA
 delta. It rotates the delta when the checkpoint uses convrot, adds it in the
 stored weight's basis, and packs a status word, the new scales, and the INT8
@@ -236,6 +245,14 @@ requires contiguous position encoding and, when present, weights. The non-affine
 fusion uses 64-channel F32 inputs and split-half RoPE. Copy fusion uses workspace
 when the destination overlaps an input. These registrations do not require
 CUTLASS. The old CUDA/HIP/MUSA RoPE dispatch is removed.
+
+The CUDA `sd.qkv_rms_rope.v1` kernel reads contiguous F32 projections shaped
+`[3*D, heads, tokens]` and writes three contiguous `[D*heads, tokens]` planes.
+Each half warp loads 16 four-channel groups for Q or K, so this layout requires
+`D = 64` and a 16-byte aligned projection. The two halves reduce independently
+using the native vectorized RMSNorm order. A single warp applies split-half
+RoPE to both and copies V. Unsupported layouts and `GGML_CUDA_DISABLE_FUSION=1`
+use the regular graph with the same projection.
 
 Shared CUDA-style kernels live in `src/core/cuda/` and are compiled separately
 for each enabled runtime. `SD_CUDA_NAMESPACE` expands to `sd_cuda`, `sd_hip`, or
@@ -322,6 +339,11 @@ small-row policy, Stream-K scheduling, Ada column bands, and separate scaling
 order. The same extension matches `GEMM -> SwiGLU [-> ConvRot]` and row
 concatenation for custom GEMM nodes. Weight scales remain explicit
 inputs, including the gate/up scale permutation recorded on every SwiGLU launch.
+For biased packed SwiGLU, the scale permutation kernel also pairs bias values
+in a second array. The epilogue adds each bias after rescaling and before
+activation. This fusion honors `GGML_CUDA_DISABLE_FUSION`.
+Bias-free plans keep the original epilogue and scale-only packing.
+
 Two independent INT8 GEMMs sharing a quantized input can also fuse with split
 SwiGLU. A paired-column iterator reads the separate gate/up weight allocations,
 and the GEMM epilogue writes only the activated output. Both intermediate
@@ -501,7 +523,9 @@ memory on gfx11, or half of Q on gfx12. The first K barrier also makes
 these Q rows visible. Each output still sees the original reduction order.
 
 On gfx11 and gfx12, `hip_attention_wave64.cu` processes longer sequences.
-Two 16-row query tiles share each K and V load within a wave.
+Each wave shares K and V loads across 16-row query tiles. DirectK uses
+two tiles on gfx11. Packed K/V uses three on gfx12, where each operand
+fragment occupies fewer registers.
 The two halves exchange the running softmax subtotal to keep the wave32
 addition order. Only the upper half has the final sum, so it must broadcast
 that sum before any tail queries exit.

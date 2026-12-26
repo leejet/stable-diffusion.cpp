@@ -231,18 +231,6 @@ namespace sd::ggml_graph_cut {
         ggml_set_name(tensor, name.c_str());
     }
 
-    ggml_tensor* retain_input(ggml_context* ctx, ggml_tensor* tensor, const std::string& group, const std::string& output) {
-        if (tensor == nullptr || tensor->buffer != nullptr) {
-            return tensor;
-        }
-        // Only computed nodes can be cut outputs. Materialize a leaf once in the producer segment.
-        if (tensor->op == GGML_OP_NONE) {
-            tensor = ggml_dup(ctx, tensor);
-        }
-        mark_graph_cut(tensor, group, output);
-        return tensor;
-    }
-
     int leaf_count(ggml_cgraph* gf) {
         GGML_ASSERT(gf != nullptr);
         return ggml_graph_n_leafs(gf);
@@ -574,10 +562,16 @@ namespace sd::ggml_graph_cut {
         }
 
         std::unordered_map<const ggml_tensor*, int> producer_index;
+        std::unordered_set<const ggml_tensor*> written;
         producer_index.reserve(static_cast<size_t>(n_nodes));
         for (int i = 0; i < n_nodes; ++i) {
             ggml_tensor* node    = ggml_graph_node(gf, i);
             producer_index[node] = i;
+            // ggml flattens view chains. Writes through any alias exclude the input root.
+            if (node->view_src && node->op != GGML_OP_VIEW && node->op != GGML_OP_RESHAPE &&
+                node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) {
+                written.insert(node->view_src);
+            }
             if (is_graph_cut_tensor(node)) {
                 plan.cut_markers.push_back({i, node->name});
             }
@@ -656,16 +650,33 @@ namespace sd::ggml_graph_cut {
                           params_tensor_set);
         }
 
+        std::unordered_set<int> seen;
+        for (const auto& segment : plan.segments) {
+            for (const auto& input : segment.input_refs) {
+                const int index = input.leaf_index;
+                if (input.type != Segment::INPUT_EXTERNAL || index < 0 || seen.insert(index).second || plan.shared_inputs.count(index)) {
+                    continue;
+                }
+                auto* leaf = leaf_tensor(gf, index);
+                if ((leaf->flags & GGML_TENSOR_FLAG_INPUT) && !leaf->view_src && !written.count(leaf)) {
+                    // Input names need not be unique.
+                    plan.shared_inputs.emplace(index, "input." + std::to_string(index));
+                }
+            }
+        }
+
         std::unordered_set<std::string> future_cut_names;
         for (auto segment = plan.segments.rbegin(); segment != plan.segments.rend(); ++segment) {
             segment->future_cut_names = future_cut_names;
             segment->live_cut_names   = future_cut_names;
             for (const auto& input : segment->input_refs) {
-                if (input.type != Segment::INPUT_PREVIOUS_CUT) {
-                    continue;
+                if (input.type == Segment::INPUT_PREVIOUS_CUT) {
+                    segment->live_cut_names.insert(input.display_name);
+                    future_cut_names.insert(input.display_name);
+                } else if (auto it = plan.shared_inputs.find(input.leaf_index); it != plan.shared_inputs.end()) {
+                    segment->live_cut_names.insert(it->second);
+                    future_cut_names.insert(it->second);
                 }
-                segment->live_cut_names.insert(input.display_name);
-                future_cut_names.insert(input.display_name);
             }
         }
 

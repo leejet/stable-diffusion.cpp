@@ -1,3 +1,5 @@
+#include "audio_activation1d_f16.h"
+#include "audio_activation1d_f32.h"
 #include "core/ggml_extensions.h"
 #include "core/vae_tile.h"
 #include "ggml-ext-vulkan.h"
@@ -7,6 +9,8 @@
 #include "vae_merge.h"
 #include "vae_pad_3d.h"
 #include "vae_split.h"
+
+#include <iterator>
 
 namespace sd_vulkan_vae {
 
@@ -94,9 +98,56 @@ namespace sd_vulkan_vae {
 
     const sd::VAETileOps vae_tile_ops{split, merge, finish};
 
+    static bool fits_buffer(const ggml_tensor* node, const ggml_ext_vulkan_device_info& info) {
+        return ggml_nbytes(node) <= UINT32_MAX && ggml_nbytes(node) <= info.max_buffer_range - (info.buffer_alignment - 1);
+    }
+
     static bool bounded(const ggml_tensor* node, const ggml_ext_vulkan_device_info& info) {
-        return node && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && ggml_nelements(node) > 0 &&
-               ggml_nbytes(node) <= UINT32_MAX && ggml_nbytes(node) <= info.max_buffer_range - (info.buffer_alignment - 1);
+        return node && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && ggml_nelements(node) > 0 && fits_buffer(node, info);
+    }
+
+    struct AudioParameters {
+        int32_t samples;
+        float eps;
+        uint32_t offsets[6];
+    };
+    static constexpr uint32_t audio_tile        = 128;
+    static constexpr uint32_t audio_constants[] = {audio_tile, SDAudioActivation1D::taps, SDAudioActivation1D::ratio};
+    static_assert(SDAudioActivation1D::ratio == 2 && SDAudioActivation1D::taps % SDAudioActivation1D::ratio == 0 &&
+                  SDAudioActivation1D::taps <= audio_tile);
+
+    static bool audio_supports(ggml_backend_dev_t device, const ggml_tensor* dst, void*) {
+        const auto* service = api(device);
+        ggml_ext_vulkan_device_info info;
+        return service && service->device_info(device, &info) && !info.fusion_disabled && sd_ggml_audio_activation1d_describe(dst) &&
+               fits_buffer(dst, info) && fits_buffer(dst->src[0], info) && fits_buffer(dst->src[1], info) &&
+               fits_buffer(dst->src[2], info) && fits_buffer(dst->src[3], info) && fits_buffer(dst->src[4], info) &&
+               info.max_group_size[0] >= audio_tile && info.max_group_invocations >= audio_tile &&
+               info.max_push_constants >= sizeof(AudioParameters) &&
+               (dst->ne[0] + audio_tile - 1) / audio_tile <= info.max_group_count[0] && dst->ne[1] <= info.max_group_count[1];
+    }
+
+    static ggml_status audio_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+        const auto* service = api(ggml_backend_get_device(e->backend));
+        const auto* dst     = nodes[0];
+        if (!service)
+            return GGML_STATUS_FAILED;
+        const ggml_ext_vulkan_binding bindings[] = {{dst->src[0]}, {dst->src[1]}, {dst->src[2]}, {dst->src[3]}, {dst->src[4]}, {dst}};
+        AudioParameters p{int32_t(dst->ne[0]), SDAudioActivation1D::eps};
+        for (size_t i = 0; i < std::size(bindings); ++i) {
+            ggml_ext_vulkan_buffer_info buffer;
+            if (!service->buffer_info(e->backend, &bindings[i], &buffer))
+                return GGML_STATUS_FAILED;
+            p.offsets[i] = uint32_t(buffer.shader_offset / ggml_element_size(bindings[i].tensor));
+        }
+        const bool half         = dst->src[2]->type == GGML_TYPE_F16;
+        const uint32_t groups[] = {(uint32_t(p.samples) + audio_tile - 1) / audio_tile, uint32_t(dst->ne[1]), 1};
+        const ggml_ext_vulkan_pipeline pipeline{
+            "sd.audio_activation1d.vulkan",
+            half ? sd_vulkan_shaders::audio_activation1d_f16 : sd_vulkan_shaders::audio_activation1d_f32,
+            half ? sizeof(sd_vulkan_shaders::audio_activation1d_f16) : sizeof(sd_vulkan_shaders::audio_activation1d_f32),
+            uint32_t(std::size(bindings)), sizeof(p), audio_constants, uint32_t(std::size(audio_constants))};
+        return service->dispatch(e->backend, &pipeline, bindings, &p, groups);
     }
 
     static bool pad_supports(ggml_backend_dev_t device, const ggml_tensor* dst, void*) {
@@ -226,5 +277,10 @@ void sd_ggml_register_vulkan_vae(ggml_backend_dev_t device) {
     desc.custom_op = sd_ggml_vae_frame_norm_op();
     desc.supports  = sd_vulkan_vae::frame_norm_supports;
     desc.execute   = sd_vulkan_vae::frame_norm_execute;
+    GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+    desc.name      = "sd.audio_activation1d.vulkan.v1";
+    desc.custom_op = sd_ggml_audio_activation1d_op();
+    desc.supports  = sd_vulkan_vae::audio_supports;
+    desc.execute   = sd_vulkan_vae::audio_execute;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
 }

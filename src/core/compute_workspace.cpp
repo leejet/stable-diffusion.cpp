@@ -253,6 +253,7 @@ namespace sd {
             *copy          = *tensor;
             copies[tensor] = copy;
         }
+        uintptr_t next_address = 1;
         for (const auto& entry : copies) {
             auto source    = entry.first;
             auto copy      = entry.second;
@@ -271,20 +272,39 @@ namespace sd {
                     ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
                 }
                 copy->buffer = buffer;
-                // Capability checks inspect alignment even before weights are resident.
-                copy->data  = source->data ? source->data : reinterpret_cast<void*>(ggml_backend_get_alignment(external));
+                // Some kernels compare address ranges even for distinct buffers when sizing scratch.
+                if (source->data == nullptr) {
+                    const auto alignment = ggml_backend_get_alignment(external);
+                    const auto address   = GGML_PAD(next_address, alignment);
+                    const auto size      = ggml_nbytes(source);
+                    if (address == 0 || size > UINTPTR_MAX - address) {
+                        return {};
+                    }
+                    copy->data   = reinterpret_cast<void*>(address);
+                    next_address = address + size;
+                }
                 copy->extra = nullptr;
             }
         }
+        // Views of weights not loaded yet, as in a dry run, have no storage of their own.
+        std::function<void*(const ggml_tensor*)> view_data = [&](const ggml_tensor* source) -> void* {
+            if (source->view_src == nullptr || source->buffer != nullptr) {
+                return copies.at(source)->data;
+            }
+            return static_cast<char*>(view_data(source->view_src)) + source->view_offs;
+        };
         for (const auto& entry : copies) {
             const auto* source = entry.first;
-            if (source->view_src && source->buffer) {
+            if (source->view_src) {
                 const auto* owner = source->view_src;
                 while (owner->view_src) {
                     owner = owner->view_src;
                 }
-                if (external_backend(owner) != nullptr) {
+                if (external_backend(owner) != nullptr && (source->buffer || owner->buffer == nullptr)) {
                     entry.second->buffer = copies.at(owner)->buffer;
+                    if (source->buffer == nullptr) {
+                        entry.second->data = view_data(source);
+                    }
                 }
             }
         }
