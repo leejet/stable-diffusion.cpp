@@ -17,7 +17,7 @@ namespace sd::api {
         const auto audios           = bound_audios(request.options, "ref_audios");
         const bool references       = !images.empty() || !videos.empty() || !audios.empty();
         const bool audio_references = !audios.empty() || std::any_of(videos.begin(), videos.end(), [](const sd_video_t& video) { return video.audio.data != nullptr; });
-        if (audio_references && !request.flags.at("decode_audio").get<bool>())
+        if (audio_references && !request.flags.at("has_audio_vae").get<bool>())
             throw dgl::Error(SD_STATUS_LOAD_FAILED, "MiniMax-H3 audio references require audio VAE weights");
         if (references && (!first.empty() || !last.empty()))
             throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "MiniMax-H3 references and start/end keyframes cannot be combined");

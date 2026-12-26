@@ -1,9 +1,16 @@
 #include "api/generation_program.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 #include "model/vae/audio_geometry.hpp"
+
+static std::atomic<bool> g_sd_h3_skip_audio_decode{false};
+
+extern "C" SD_API void sd_h3_set_skip_audio_decode(bool skip) {
+    g_sd_h3_skip_audio_decode.store(skip, std::memory_order_relaxed);
+}
 
 namespace sd::api {
     static void predictor_option(GenerationTemplate& request, const std::string& option) {
@@ -43,8 +50,16 @@ namespace sd::api {
         auto path            = text(settings.audio_vae_path);
         if (path.empty())
             path = request.context.model.embedded_audio_vae;
-        request.flags["decode_audio"] = !path.empty();
-        if (!path.empty())
+        const bool has_audio_vae = !path.empty();
+        const bool skip_decode   = g_sd_h3_skip_audio_decode.load(std::memory_order_relaxed);
+        const auto ref_audios    = bound_audios(request.options, "ref_audios");
+        const auto ref_videos    = bound_videos(request.options, "ref_videos");
+        const bool audio_refs    = !ref_audios.empty() || std::any_of(ref_videos.begin(), ref_videos.end(), [](const sd_video_t& video) { return video.audio.data != nullptr; });
+        const bool load_audio    = has_audio_vae && (!skip_decode || audio_refs);
+        request.flags["has_audio_vae"]  = has_audio_vae;
+        request.flags["load_audio_vae"] = load_audio;
+        request.flags["decode_audio"]   = has_audio_vae && !skip_decode;
+        if (load_audio)
             request.values["audio_vae_path"] = path;
         else
             request.values["empty_audio_shape"] = sd::vae::audio_latent_shape(request.definition.version, request.values.at("frames").get<int>(), request.values.at("fps").get<int>());
