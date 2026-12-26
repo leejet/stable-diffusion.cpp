@@ -101,7 +101,10 @@ takes the reference defaults: `interval_lo` / `interval_hi` (guidance window),
 `shift`, `palette_at`, `pointer_from`, `commit_from`, `commit_thresh`,
 `max_colours`, `merge`, `background` (`transparent` or `opaque`) and `source`.
 `palette` locks every pixel to a comma-separated list of `#rrggbb` colours
-instead of letting the model choose one.
+instead of letting the model choose one. A script may also point `palette` at a
+palette file (`.hex`, `.txt`, `.gpl`, `.pal`); that file access belongs to DGL
+scripts under the server's file-access rules, and the CLI and the native image
+interface deliberately take inline colours only.
 
 Write the noise as `[4, width, height, 1]`:
 
@@ -177,8 +180,9 @@ as above, 8 slots instead of 64 (append these to the command):
 
 #### A palette you supply
 
-`--rd-flow-palette` locks every pixel to a fixed set of colours, from a list or
-from a `.hex`/`.txt`/`.gpl`/`.pal` file (the reference's `--palette`). Describe
+`--rd-flow-palette` locks every pixel to a fixed set of colours given as an
+inline list (the reference's `--palette`, which also reads `.hex`/`.txt`/`.gpl`/`.pal`
+files; DGL scripts can still pass those paths to `rd_flow::sample`). Describe
 colours that exist in the palette you pass:
 
 ```sh
@@ -193,7 +197,9 @@ colours that exist in the palette you pass:
 The green it was offered went unused: the caption asked for red, tan and
 blue-white.
 
-A locked palette can also come from a file:
+The CLI takes the lock as inline colours only. Palette files (`.hex`, `.txt`,
+`.gpl`, `.pal`) are read by DGL scripts, not by this interface; a path is
+rejected with an error rather than opened:
 
 **Windows (PowerShell)**
 
@@ -203,7 +209,7 @@ A locked palette can also come from a file:
   --llm ..\models\rd-flow-64\text_encoder_model.safetensors `
   --tokenizer ..\models\rd-flow-64\text_encoder\tokenizer.json `
   --prompt "a mossy stone bridge over a stream" `
-  --rd-flow-palette ..\models\rd-flow-64\palette.gpl `
+  --rd-flow-palette "#e8d8c3,#c0392b,#7e1d14,#f0f4f8,#3f6f9c,#b07a3b" `
   --rd-flow-background opaque `
   --seed 1 --rng cpu -o bridge.png
 ```
@@ -216,7 +222,7 @@ A locked palette can also come from a file:
   --llm ../models/rd-flow-64/text_encoder_model.safetensors \
   --tokenizer ../models/rd-flow-64/text_encoder/tokenizer.json \
   --prompt "a mossy stone bridge over a stream" \
-  --rd-flow-palette ../models/rd-flow-64/palette.gpl \
+  --rd-flow-palette "#e8d8c3,#c0392b,#7e1d14,#f0f4f8,#3f6f9c,#b07a3b" \
   --rd-flow-background opaque \
   --seed 1 --rng cpu -o bridge.png
 ```
@@ -287,7 +293,7 @@ sampler knobs the reference draws with are model-specific CLI options:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--rd-flow-palette` | empty | Lock every pixel to these colours: a comma-separated list of `#rrggbb`, or a palette file (`.hex`, `.txt`, `.gpl`, `.pal`). Empty lets the model choose its own. |
+| `--rd-flow-palette` | empty | Lock every pixel to these colours: a comma-separated list of `#rrggbb`. Empty lets the model choose its own. Palette files are not read here (a path is an error); DGL scripts can pass a file to `rd_flow::sample` instead. |
 | `--rd-flow-background` | `transparent` | `opaque` asks for a full-frame picture instead of a sprite. It is a conditioning token, not a guarantee: the model can still leave pixels on the transparent slot. |
 | `--rd-flow-shift` | `3` | Schedule shift; higher spends more steps at the noisy end. |
 | `--rd-flow-palette-at` | `0.6` | The `t` at which the drawing's palette is extracted. |
