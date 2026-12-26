@@ -1,7 +1,10 @@
 #include "api/generation_program.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <regex>
+#include <sstream>
 
 #include "core/file_access.h"
 #include "core/image_geometry.h"
@@ -48,7 +51,7 @@ namespace sd::api {
             width              = std::max(factor, int(std::round(width * scale / factor)) * factor);
             height             = std::max(factor, int(std::round(height * scale / factor)) * factor);
         } else if (version != VERSION_ANIMA && !sd_version_is_pid(version)) {
-            if (sd_version_is_llada_image(version) || sd_version_is_mage_flow(version) || (version == VERSION_FIBO2 && request.image.ref_images_count == 1)) {
+            if (sd_version_is_llada_image(version) || sd_version_is_mage_flow(version) || version == VERSION_MING_IMAGE || (version == VERSION_FIBO2 && request.image.ref_images_count == 1)) {
                 width  = target_width;
                 height = target_height;
             } else {
@@ -106,8 +109,38 @@ namespace sd::api {
             throw dgl::Error(SD_STATUS_LOAD_FAILED, "cannot inspect text encoder metadata: " + path);
         const auto names = metadata.get_tensor_names();
         return std::any_of(names.begin(), names.end(), [](const auto& name) {
-            return name.find("visual.") != std::string::npos;
+            return name.find("visual.") != std::string::npos || name.find("vision.") != std::string::npos;
         });
+    }
+
+    static int parse_ming_layers(const std::string& prompt) {
+        std::string lowered = prompt;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        static const std::regex decompose("decompose this image into\\s+(\\d+)\\s+layers?");
+        std::smatch match;
+        if (std::regex_search(lowered, match, decompose)) {
+            try {
+                return std::stoi(match[1].str());
+            } catch (...) {
+            }
+        }
+        std::istringstream stream(lowered);
+        std::string line;
+        const std::string key = "number of layers:";
+        while (std::getline(stream, line)) {
+            const auto first = line.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos)
+                continue;
+            const auto last = line.find_last_not_of(" \t\r\n");
+            const auto trimmed = line.substr(first, last - first + 1);
+            if (starts_with(trimmed, key)) {
+                try {
+                    return std::stoi(trimmed.substr(key.size()));
+                } catch (...) {
+                }
+            }
+        }
+        return 5;
     }
 
     static void image_references(GenerationTemplate& request) {
@@ -116,8 +149,9 @@ namespace sd::api {
         if (refs.empty() && !sd_version_is_unet_edit(version))
             return;
         const bool moss_edit  = version == VERSION_MOSS_IMAGE;
+        const bool ming_edit  = version == VERSION_MING_IMAGE;
         const bool qwen_edit  = sd_version_is_qwen_image(version) && version != VERSION_QWEN_IMAGE_LAYERED;
-        const bool has_vision = (moss_edit || qwen_edit) && prompt_has_vision(request);
+        const bool has_vision = (moss_edit || qwen_edit || ming_edit) && prompt_has_vision(request);
         if (moss_edit && !has_vision)
             LOG_INFO("MOSS-Image HQ edit is using text-only prompt conditioning; set llm_vision_path (--llm_vision) to add reference images to Qwen3.5");
         std::string pixels, latents;
@@ -141,7 +175,7 @@ namespace sd::api {
             version == VERSION_FIBO2 || sd_version_is_llada_image(version) || sd_version_is_krea2(version) ||
             sd_version_is_mage_flow(version) || sd_version_is_longcat(version) || sd_version_is_boogu_image(version)) {
             request.fields["prompt_options"] += ", media = [" + pixels + "]";
-            if (!sd_version_is_llada_image(version) && version != VERSION_FIBO2)
+            if (!sd_version_is_llada_image(version) && version != VERSION_FIBO2 && !ming_edit)
                 request.fields["negative_prompt_options"] += ", media = [" + pixels + "]";
         }
         if (encode && !sd_version_is_unet_edit(version)) {
@@ -262,12 +296,12 @@ namespace sd::api {
         if (std::isfinite(image_scale) && image_scale != 1.f &&
             !sd_version_is_inpaint_or_unet_edit(version) && !reference_guidance)
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "sample.guidance.img_cfg is not supported by this model with these inputs");
-        if (version != VERSION_QWEN_IMAGE_LAYERED && request.options && scalar_values(request.options).contains("qwen_image_layers"))
-            throw dgl::Error(SD_STATUS_UNSUPPORTED, "qwen_image_layers requires Qwen Image Layered");
+        if (version != VERSION_QWEN_IMAGE_LAYERED && version != VERSION_MING_IMAGE && request.options && scalar_values(request.options).contains("qwen_image_layers"))
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "qwen_image_layers requires Qwen Image Layered or Ming-Image");
         const bool image_guidance  = (inpaint || sd_version_is_control(version) || (sd_version_is_unet_edit(version) && refs) || reference_guidance) && std::isfinite(image_scale) && image_scale != 1.f;
         const bool ideogram_uncond = version == VERSION_IDEOGRAM4;
         request.flags              = {
-            {"has_init", bool(request.image.init_image.data)}, {"has_mask", mask}, {"mask_stage", mask || inpaint}, {"references", refs}, {"unet_edit", sd_version_is_unet_edit(version)}, {"inpaint_model", inpaint}, {"flux_fill", version == VERSION_FLUX_FILL}, {"flex", version == VERSION_FLEX_2}, {"control_image", control}, {"native_control", native_control}, {"controlnet", control && !native_control}, {"z_control", control && sd_version_is_z_image(version)}, {"image_guidance", image_guidance}, {"minit2i", sd_version_is_minit2i(version)}, {"ming", version == VERSION_MING_IMAGE}, {"ideogram_uncond", ideogram_uncond}, {"separate_negative_model", false}, {"sdxl_zero", sd_version_is_sdxl(version) && text(request.image.negative_prompt).empty() && prediction != EDM_V_PRED}, {"layered", version == VERSION_QWEN_IMAGE_LAYERED}, {"ph3", version == VERSION_P_H3_IMAGE}, {"h3_reference_noise", version == VERSION_MINIMAX_H3_IMAGE && refs}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
+            {"has_init", bool(request.image.init_image.data)}, {"has_mask", mask}, {"mask_stage", mask || inpaint}, {"references", refs}, {"unet_edit", sd_version_is_unet_edit(version)}, {"inpaint_model", inpaint}, {"flux_fill", version == VERSION_FLUX_FILL}, {"flex", version == VERSION_FLEX_2}, {"control_image", control}, {"native_control", native_control}, {"controlnet", control && !native_control}, {"z_control", control && sd_version_is_z_image(version)}, {"image_guidance", image_guidance}, {"minit2i", sd_version_is_minit2i(version)}, {"ming", version == VERSION_MING_IMAGE}, {"ideogram_uncond", ideogram_uncond}, {"separate_negative_model", false}, {"sdxl_zero", sd_version_is_sdxl(version) && text(request.image.negative_prompt).empty() && prediction != EDM_V_PRED}, {"layered", version == VERSION_QWEN_IMAGE_LAYERED || (version == VERSION_MING_IMAGE && refs)}, {"ph3", version == VERSION_P_H3_IMAGE}, {"h3_reference_noise", version == VERSION_MINIMAX_H3_IMAGE && refs}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
         request.fields["predictor_core"]  = request.fields["predictor_options"];
         const bool ideogram4_6_edit       = version == VERSION_IDEOGRAM4_6 && refs;
         request.flags["ideogram4_6_edit"] = ideogram4_6_edit;
@@ -293,6 +327,14 @@ namespace sd::api {
                 throw dgl::Error(SD_STATUS_UNSUPPORTED, "Qwen layered uses ref_images rather than init_image");
             request.fields["entry"]  = "image_layered";
             request.values["layers"] = request.image.qwen_image_layers + 1;
+        }
+        if (version == VERSION_MING_IMAGE && refs) {
+            const bool explicit_layers = request.options && scalar_values(request.options).contains("qwen_image_layers");
+            const int layers           = explicit_layers ? request.image.qwen_image_layers : parse_ming_layers(text(request.image.prompt));
+            if (layers < 1 || layers > 16)
+                throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "Ming-Image layer count must be between 1 and 16");
+            request.fields["entry"]  = "image_layered";
+            request.values["layers"] = layers + 1;
         }
         if (sd_version_is_minimax_h3_image(version)) {
             request.fields["entry"] = "image_h3";

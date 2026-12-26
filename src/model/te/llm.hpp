@@ -332,10 +332,18 @@ namespace LLM {
                 if (!starts_with(name, prefix)) {
                     continue;
                 }
-                size_t pos = name.find("visual.");
-                if (pos != std::string::npos) {
+                std::string rel = name.substr(prefix.size());
+                if (!rel.empty() && rel[0] == '.') {
+                    rel.erase(0, 1);
+                }
+                size_t pos = rel.find("visual.");
+                const bool is_vision = pos != std::string::npos || starts_with(rel, "vision.");
+                if (is_vision) {
+                    if (pos == std::string::npos) {
+                        pos = 0;
+                    }
                     config.have_vision_weight = true;
-                    if (contains(name, "attn.q_proj")) {
+                    if (contains(rel, "attn.q_proj")) {
                         config.llama_cpp_style = true;
                     }
                     if (ends_with(name, "visual.patch_embed.proj.1.weight")) {
@@ -346,19 +354,29 @@ namespace LLM {
                         config.vision.in_channels = tensor_storage.ne[2];
                         config.vision.hidden_size = tensor_storage.ne[3];
                     }
-                    // HF-format checkpoints keep the patch embed unsplit under a single name.
                     if (ends_with(name, "visual.patch_embed.proj.weight")) {
                         config.vision.patch_size = static_cast<int>(tensor_storage.ne[0]);
                     }
-                    if (contains(name, "visual.patch_embed.bias") || contains(name, "visual.patch_embed.proj.bias")) {
+                    if (ends_with(name, "vision.patch_embed.proj.weight")) {
+                        // GGUF stores the Qwen2.5-ViT Conv3d as [patch, patch, temporal, in * out].
+                        config.vision.patch_size          = static_cast<int>(tensor_storage.ne[0]);
+                        config.vision.temporal_patch_size = tensor_storage.n_dims >= 3 ? static_cast<int>(tensor_storage.ne[2]) : 2;
+                        if (tensor_storage.n_dims >= 5) {
+                            config.vision.in_channels = tensor_storage.ne[3];
+                            config.vision.hidden_size = tensor_storage.ne[4];
+                        } else if (tensor_storage.n_dims >= 4) {
+                            config.vision.hidden_size = tensor_storage.ne[3] / 3;
+                        }
+                    }
+                    if (contains(rel, "visual.patch_embed.bias") || contains(rel, "visual.patch_embed.proj.bias")) {
                         config.vision.hidden_size = tensor_storage.ne[0];
                     }
                     if (ends_with(name, "visual.pos_embed.weight") && tensor_storage.n_dims == 2) {
                         config.vision.hidden_size             = tensor_storage.ne[0];
                         config.vision.num_position_embeddings = static_cast<int>(tensor_storage.ne[1]);
                     }
-                    if (contains(name, "visual.blocks.")) {
-                        auto items = split_string(name.substr(pos), '.');
+                    if (contains(rel, "visual.blocks.") || contains(rel, "vision.blocks.")) {
+                        auto items = split_string(rel.substr(pos), '.');
                         if (items.size() > 2) {
                             int block_index = atoi(items[2].c_str());
                             if (block_index + 1 > detected_vision_layers) {
@@ -367,11 +385,13 @@ namespace LLM {
                         }
                     }
                     if (ends_with(name, "visual.blocks.0.mlp.linear_fc1.weight") ||
-                        ends_with(name, "visual.blocks.0.mlp.gate_proj.weight")) {
+                        ends_with(name, "visual.blocks.0.mlp.gate_proj.weight") ||
+                        ends_with(name, "vision.blocks.0.mlp.gate_proj.weight")) {
                         config.vision.intermediate_size = tensor_storage.ne[1];
                     }
                     if (ends_with(name, "visual.merger.linear_fc2.weight") ||
-                        ends_with(name, "visual.merger.mlp.2.weight")) {
+                        ends_with(name, "visual.merger.mlp.2.weight") ||
+                        ends_with(name, "vision.merger.mlp.2.weight")) {
                         config.vision.out_hidden_size = tensor_storage.ne[1];
                         out_hidden_size_detected      = true;
                     }
@@ -468,7 +488,8 @@ namespace LLM {
             }
             // The default would reject valid models, so only compare a detected dim.
             if (enable_vision && out_hidden_size_detected &&
-                config.vision.out_hidden_size != config.hidden_size) {
+                config.vision.out_hidden_size != config.hidden_size &&
+                arch != LLMArch::BAILING_MOE) {
                 LOG_ERROR("vision projector output size (%" PRId64 ") does not match LLM hidden size (%" PRId64
                           "), "
                           "the vision weights (mmproj) likely belong to a different LLM variant, vision disabled",
@@ -1191,7 +1212,7 @@ namespace LLM {
             x = ln_q->forward(ctx, x);
             x = ggml_reshape_2d(ctx->ggml_ctx, x, hidden_size, ggml_nelements(x) / hidden_size);
             x = mlp_0->forward(ctx, x);
-            x = ggml_ext_gelu(ctx, x);
+            x = ggml_gelu_erf(ctx->ggml_ctx, x);
             x = mlp_2->forward(ctx, x);
             return x;
         }

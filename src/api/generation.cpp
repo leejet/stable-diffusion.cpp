@@ -105,6 +105,22 @@ namespace sd::api {
                         if (ends_with(name, "decoder.proj_out.weight") && tensor.ne[1] == 768)
                             detected = VERSION_P_H3_IMAGE;
                 }
+                if (detected == VERSION_Z_IMAGE && settings.vae_path && *settings.vae_path && std::string(settings.vae_path) != path) {
+                    require_file_access(settings.vae_path, SD_DGL_FILE_READ_MODEL);
+                    if (!vae_metadata.init_from_file(settings.vae_path))
+                        throw dgl::Error(SD_STATUS_LOAD_FAILED, "cannot inspect VAE metadata");
+                    inspected_vae      = true;
+                    const auto sources = vae_metadata.dependencies();
+                    dependencies.insert(dependencies.end(), sources.begin(), sources.end());
+                    // The Design-Layer DiT is tensor-identical to Z-Image; only its 4-channel
+                    // RGBA WAN-style VAE (decoder.conv_out.bias with 4 elements) tells them apart.
+                    for (const auto& [name, tensor] : vae_metadata.get_tensor_storage_map()) {
+                        if (ends_with(name, "decoder.conv_out.bias") && tensor.n_dims == 1 && tensor.ne[0] == 4) {
+                            detected = VERSION_MING_IMAGE;
+                            break;
+                        }
+                    }
+                }
                 const auto* definition = find_model_definition(detected);
                 if (!definition)
                     throw dgl::Error(SD_STATUS_UNSUPPORTED, "unsupported model family");
