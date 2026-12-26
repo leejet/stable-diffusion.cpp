@@ -1175,10 +1175,15 @@ namespace sd {
             if (had_cached_scratch) {
                 return_scratch();
             }
-            if (!std::all_of(shared.begin(), shared.end(), [&](ggml_tensor* leaf) {
-                    return session_.cut_cache_.bind_input(shared_inputs_.at(leaf), leaf, task_.inputs.at(leaf));
-                })) {
-                if (retry_or_record_failure(AllocStatus::DeviceAllocFailed)) {
+            auto input_status = AllocStatus::Success;
+            for (auto* leaf : shared) {
+                input_status = session_.cut_cache_.bind_input(shared_inputs_.at(leaf), leaf, task_.inputs.at(leaf));
+                if (input_status != AllocStatus::Success) {
+                    break;
+                }
+            }
+            if (input_status != AllocStatus::Success) {
+                if (retry_or_record_failure(input_status)) {
                     continue;
                 }
                 return fail_segment("shared input allocation");

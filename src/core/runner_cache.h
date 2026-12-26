@@ -66,7 +66,7 @@ namespace sd {
         explicit GraphCutTensorCache(ggml_backend_t backend)
             : backend_(backend) {}
         ggml_tensor* get(const std::string& name) const;
-        bool bind_input(const std::string& key, ggml_tensor* input, const void* data);
+        AllocStatus bind_input(const std::string& key, ggml_tensor* input, const void* data);
         void erase(const std::string& key) { tensors_.erase(key); }
         size_t resident_bytes(ggml_backend_dev_t device) const;
         size_t estimate_output_bytes(ggml_cgraph* graph,
