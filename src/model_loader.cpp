@@ -882,7 +882,7 @@ std::map<ggml_type, uint32_t> ModelLoader::get_vae_wtype_stat() const {
     return wtype_stat;
 }
 
-TensorTypeRules parse_tensor_type_rules(const std::string& tensor_type_rules) {
+TensorTypeRules parse_tensor_type_rules(const std::string& tensor_type_rules, bool allow_int8) {
     TensorTypeRules result;
     for (const auto& item : split_string(tensor_type_rules, ',')) {
         if (item.size() == 0)
@@ -899,6 +899,9 @@ TensorTypeRules parse_tensor_type_rules(const std::string& tensor_type_rules) {
 
         if (type_name == "f32") {
             tensor_type = GGML_TYPE_F32;
+        } else if (allow_int8 && (type_name == "i8" || type_name == "int8_convrot")) {
+            // I8 has no to_float trait, so the loop below would not find it.
+            tensor_type = GGML_TYPE_I8;
         } else {
             for (size_t i = 0; i < GGML_TYPE_COUNT; i++) {
                 auto trait = ggml_get_type_traits((ggml_type)i);

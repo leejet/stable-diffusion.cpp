@@ -520,6 +520,9 @@ static bool ggml_type_to_safetensors_dtype(ggml_type type, std::string* dtype) {
         case GGML_TYPE_I32:
             *dtype = "I32";
             return true;
+        case GGML_TYPE_I8:
+            *dtype = "I8";
+            return true;
         default:
             return false;
     }
@@ -611,7 +614,8 @@ bool SafetensorsStreamingWriter::write_metadata(const std::string& file_path,
     // types that safetensors can store.
     std::vector<std::string> dtypes(tensors.size());
     for (size_t i = 0; i < tensors.size(); i++) {
-        if (!ggml_type_to_safetensors_dtype(tensors[i].type, &dtypes[i])) {
+        dtypes[i] = tensors[i].safetensors_dtype;
+        if (dtypes[i].empty() && !ggml_type_to_safetensors_dtype(tensors[i].type, &dtypes[i])) {
             set_error(error,
                       "unsupported safetensors dtype '" + std::string(ggml_type_name(tensors[i].type)) +
                           "' for tensor '" + tensors[i].name + "'");
