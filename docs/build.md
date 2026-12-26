@@ -93,12 +93,19 @@ cmake --build . --config Release
 ### Opus audio
 
 `SD_OPUS` links `libopus` for WebM audio. It requires `SD_WEBM` and defaults to
-`ON` when the `thirdparty/opus` submodule is initialized. Set
-`-DSD_USE_SYSTEM_OPUS=ON` to link a system package instead. With
-`-DSD_OPUS=OFF`, WebM with audio requires [FFmpeg](dgl.md#ffmpeg-fallback).
+`ON` when the `thirdparty/opus` submodule is initialized. To use a system
+package, add `-DSD_OPUS=ON -DSD_USE_SYSTEM_OPUS=ON` to the CMake command
+above. Setting both options also enables Opus in a build directory that
+previously cached `SD_OPUS=OFF`.
 
-When distributing binaries that include `libopus`, also distribute its license
-notice from `thirdparty/opus/COPYING`.
+With `SD_OPUS=OFF`, reading Opus tracks or writing WebM with audio requires
+[FFmpeg](dgl.md#ffmpeg-fallback). The built-in reader can still read WebM
+files with PCM16 audio and no codec delay.
+
+When distributing binaries that include `libopus`, include its license notice.
+For bundled builds, use `thirdparty/opus/COPYING`. For system builds, use the
+notice shipped with the package or the `COPYING` file from the matching
+`libopus` source release.
 
 ## OpenSSL support
 

@@ -116,8 +116,14 @@ namespace sd::dgl::ops {
                         throw UnsupportedMedia(visual ? "WebM input requires one independent VP8 keyframe per block" : "laced WebM audio is unsupported; use video::load(audio=false)");
                     const auto& frame    = block->GetFrame(0);
                     const auto timestamp = block->GetTime(cluster);
-                    if (frame.pos < 0 || frame.len <= 0 || timestamp < 0)
+                    if (frame.pos < 0 || frame.len <= 0)
                         throw std::runtime_error("invalid WebM packet");
+                    if (timestamp < 0) {
+                        // GetTime also returns -1 on overflow. Check the raw block offset before falling back.
+                        if (!visual && block->GetTimeCode(nullptr) < -cluster->GetTimeCode())
+                            throw UnsupportedMedia("built-in WebM decoding does not support negative audio timestamps");
+                        throw std::runtime_error("invalid WebM packet");
+                    }
                     if (visual) {
                         frames.push_back({frame.pos, frame.len, timestamp, 0});
                         timestamps.push_back(timestamp);
