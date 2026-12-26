@@ -686,7 +686,10 @@ namespace sd::dgl {
         registry["rd_flow::sample"] = make_operation(
             {required("start", Kind::Tensor), required("predict", Kind::Predictor), integer("steps", 1, 200, 16),
              number("guidance", 0, 100, 4.0), number("interval_lo", 0, 1, 0.0), number("interval_hi", 0, 1, 0.9),
-             number("shift", 0.01, 100, 3.0), number("palette_at", 0, 1, 0.6), number("pointer_from", 0, 1, 0.35),
+             // The decimal 0.01 rounds to 0.009999999776482582 in the float the
+             // native API stores shift as; bound the argument with that
+             // representable value so the exact minimum survives the round trip.
+             number("shift", static_cast<double>(0.01f), 100, 3.0), number("palette_at", 0, 1, 0.6), number("pointer_from", 0, 1, 0.35),
              number("commit_from", 0, 1, 0.55), number("commit_thresh", 0, 1, 0.9), integer("max_colours", 1, 256, 64),
              number("merge", 0, 1, 0.05), choice("background", {"transparent", "opaque"}, "transparent"),
              integer("source", 0, 15, 6), optional("palette", Kind::String, "")},

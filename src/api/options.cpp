@@ -229,8 +229,11 @@ public:
     template <typename Object>
     void number(const char* key, float Object::* field, double min = -std::numeric_limits<float>::max(), double max = std::numeric_limits<float>::max()) {
         auto spec      = binding<double>(key, ParamType::Float, field, [](double value) { return static_cast<float>(value); });
-        spec.float_min = min;
-        spec.float_max = max;
+        // The field stores a float, so bound the check with the same representable
+        // values: the decimal minimum 0.01 rounds to 0.00999999977648 in float, and
+        // a double-promoted float argument must not fall below the registered bound.
+        spec.float_min = static_cast<float>(min);
+        spec.float_max = static_cast<float>(max);
         specs.push_back(std::move(spec));
     }
 
