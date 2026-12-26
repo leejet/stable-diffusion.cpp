@@ -15,10 +15,9 @@
 
 using json = nlohmann::json;
 
-constexpr int k_default_max_generation_pixels    = 32 * 1024 * 1024;
-constexpr int k_min_allowed_generation_pixels    = 64 * 64;
-constexpr int k_max_allowed_generation_pixels    = 16384 * 16384;
-constexpr int k_max_allowed_generation_dimension = 16384;
+constexpr int k_min_generation_dimension      = 64;
+constexpr int k_max_generation_dimension      = 16384;
+constexpr int k_default_max_generation_pixels = 32 * 1024 * 1024;
 
 struct ArgOptions;
 struct SDContextParams;
@@ -50,6 +49,7 @@ struct SDSvrParams {
     ArgOptions get_options();
     void add_access_options(ArgOptions& options, const std::vector<ArgOptions>& groups);
     bool validate();
+    bool validate_generation_dimensions(const SDGenerationParams& params, std::string& error_message) const;
     bool resolve_and_validate();
     std::string to_string() const;
 
@@ -141,10 +141,6 @@ struct VidGenJobRequest {
 
     SDOptPtr to_video_opt() { return gen_params.to_video_opt(); }
 };
-
-bool validate_server_vid_gen_request(const ServerRuntime& runtime,
-                                     const VidGenJobRequest& request,
-                                     std::string& error_message);
 
 std::string base64_encode(const std::vector<uint8_t>& bytes);
 std::string base64_encode(const void* bytes, size_t size);

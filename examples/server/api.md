@@ -926,17 +926,16 @@ Built-in entries include `None`, `Lanczos`, `Nearest`, `Latent`, `Latent (neares
 
 `limits`
 
-`limits.max_generation_pixels` reflects the server's
-`--max-generation-pixels` startup option (default: 33554432). It caps the
-requested width × height per image or video frame, including hires targets;
-batch size and video frame count are not multiplied in. Model alignment may
-round the generated dimensions by less than one alignment step, so the limit
-applies to requested rather than aligned sizes. `limits.max_width` and
-`limits.max_height` are the fixed hard per-axis limit (16384), exposed
-separately from the pixel budget: a dimension up to that limit is accepted
-when the other axis is correspondingly smaller so that the requested
-width × height fits `limits.max_generation_pixels`. Each requested dimension,
-including hires targets, must not exceed the per-axis limit.
+`limits.max_generation_pixels` reports the server's `--max-generation-pixels`
+setting (4096–67108864, default 33554432). The server checks width × height
+per image or video frame, independently of batch size and frame count.
+Each side must also fit `limits.max_width` and `limits.max_height` (both 16384).
+For example, 8192 × 4096 fits the default budget exactly.
+
+The server checks the base request and the hires target separately. For
+scale-based hires, it rounds each scaled dimension to the nearest pixel
+before multiplying. These checks use requested dimensions. Model alignment
+and learned upscalers can change the final output size.
 
 | Field | Type |
 | --- | --- |

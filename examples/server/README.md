@@ -658,7 +658,7 @@ configured defaults.
 | `--output-dir <path>` | `output` | Directory for DGL writes and output previews |
 | `--no-media-view` | Off | Disable the media view endpoint |
 | `--max-pending-jobs <count>` | `64` | Maximum async jobs queued or generating |
-| `--max-generation-pixels <pixels>` | `33554432` | Maximum requested width × height per image or video frame, including hires targets (4096–268435456; batch and frame counts are not multiplied in); advertised as `limits.max_generation_pixels`, with `limits.max_width`/`limits.max_height` fixed at the hard 16384 per-axis limit |
+| `--max-generation-pixels <pixels>` | `33554432` | Maximum requested width × height per image or video frame, including hires targets. Accepts 4096–67108864 pixels, with each side limited to 16384 pixels. |
 | `--completed-ttl-seconds <seconds>` | `600` | Retention time for completed async jobs |
 
 The default port `8368` comes from concatenating the decimal ASCII codes for

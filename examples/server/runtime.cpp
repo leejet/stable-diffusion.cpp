@@ -45,61 +45,46 @@ PromptImageCallbackGuard::~PromptImageCallbackGuard() {
     sd_set_prompt_image_callback(ctx_, nullptr, nullptr);
 }
 
-static bool validate_generation_dimensions(const ServerRuntime& runtime,
-                                           const SDGenerationParams& params,
-                                           std::string& error_message) {
-    const int64_t max_pixels    = runtime.svr_params->max_generation_pixels;
-    const int64_t max_dimension = k_max_allowed_generation_dimension;
-    auto within_limits          = [&](double width, double height) {
-        if (!std::isfinite(width) || !std::isfinite(height) || width * height > static_cast<double>(max_pixels)) {
-            error_message = "generation pixel count must not exceed " + std::to_string(max_pixels);
+bool SDSvrParams::validate_generation_dimensions(const SDGenerationParams& params, std::string& error_message) const {
+    auto within_limits = [&](int64_t width, int64_t height) {
+        if (width < 1 || height < 1 || width > k_max_generation_dimension || height > k_max_generation_dimension) {
+            error_message = "generation dimensions must be in the range [1, " + std::to_string(k_max_generation_dimension) + "]";
             return false;
         }
-        if (width > static_cast<double>(max_dimension) || height > static_cast<double>(max_dimension)) {
-            error_message = "generation dimension must not exceed " + std::to_string(max_dimension);
+        if (width * height > max_generation_pixels) {
+            error_message = "generation pixel count must not exceed " + std::to_string(max_generation_pixels);
             return false;
         }
         return true;
     };
-    // Unset dimensions are omitted from the generation options and fall back to
-    // the 512x512 image/video configuration defaults, so validate those
-    // effective sizes. The limit applies to requested sizes; model alignment
-    // rounding in the core can exceed it by less than one alignment step.
-    const double width  = params.width.value_or(512);
-    const double height = params.height.value_or(512);
+
+    // Explicit null clears recipe defaults and leaves the core's 512x512 defaults in effect.
+    const int width  = params.width.value_or(512);
+    const int height = params.height.value_or(512);
     if (!within_limits(width, height))
         return false;
-    if (params.hires_enabled.value_or(false)) {
-        const double scale      = params.hires_scale.value_or(2.f);
-        const auto target_width = params.hires_width.value_or(0), target_height = params.hires_height.value_or(0);
-        const double hires_width =
-            target_width > 0 ? target_width : target_height > 0 ? target_height
-                                                                : width * scale;
-        const double hires_height =
-            target_height > 0 ? target_height : target_width > 0 ? target_width
-                                                                 : height * scale;
-        if (!within_limits(hires_width, hires_height))
-            return false;
-    }
-    return true;
+    if (!params.hires_enabled.value_or(false))
+        return true;
+
+    const int target_width  = params.hires_width.value_or(0);
+    const int target_height = params.hires_height.value_or(0);
+    if (target_width || target_height)
+        return within_limits(target_width ? target_width : target_height, target_height ? target_height : target_width);
+
+    const double scale = params.hires_scale.value_or(2.f);
+    return within_limits(std::llround(width * scale), std::llround(height * scale));
 }
 
 bool validate_server_img_gen_request(const ServerRuntime& runtime,
                                      const ImgGenJobRequest& request,
                                      std::string& error_message) {
-    if (!validate_generation_dimensions(runtime, request.gen_params, error_message))
+    if (!runtime.svr_params->validate_generation_dimensions(request.gen_params, error_message))
         return false;
     if ((!runtime.default_gen_params->ad_model_path.empty() && request.adetailer_enabled) || !request.adetailer_passes.empty()) {
         error_message = "ADetailer requires a DGL script";
         return false;
     }
     return true;
-}
-
-bool validate_server_vid_gen_request(const ServerRuntime& runtime,
-                                     const VidGenJobRequest& request,
-                                     std::string& error_message) {
-    return validate_generation_dimensions(runtime, request.gen_params, error_message);
 }
 
 static std::string lower_ascii(std::string value) {
@@ -305,7 +290,7 @@ ArgOptions SDSvrParams::get_options() {
          "maximum number of pending async jobs (default: 64)",
          &max_pending_jobs},
         {"", "--max-generation-pixels",
-         "maximum generation width*height in pixels per image or video frame (default: 33554432)",
+         "maximum requested pixels per image or video frame, including hires (default: " + std::to_string(k_default_max_generation_pixels) + ")",
          &max_generation_pixels},
         {"", "--completed-ttl-seconds",
          "retention time for completed async jobs in seconds (default: 600)",
@@ -365,10 +350,10 @@ bool SDSvrParams::validate() {
         return false;
     }
 
-    if (max_generation_pixels < k_min_allowed_generation_pixels ||
-        max_generation_pixels > k_max_allowed_generation_pixels) {
-        LOG_ERROR("error: max_generation_pixels should be in the range [%d, %d]",
-                  k_min_allowed_generation_pixels, k_max_allowed_generation_pixels);
+    constexpr int min_pixels = k_min_generation_dimension * k_min_generation_dimension;
+    constexpr int max_pixels = 64 * 1024 * 1024;  // DGL image::encode pixel limit.
+    if (max_generation_pixels < min_pixels || max_generation_pixels > max_pixels) {
+        LOG_ERROR("error: --max-generation-pixels must be in the range [%d, %d]", min_pixels, max_pixels);
         return false;
     }
 
