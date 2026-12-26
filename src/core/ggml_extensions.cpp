@@ -39,13 +39,35 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group) {
 #endif
 
 #ifdef SD_USE_VULKAN
-bool sd_ggml_vulkan_bf16_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
+bool sd_ggml_vulkan_cm1_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
 bool sd_ggml_vulkan_i8_swiglu_supported(ggml_backend_dev_t device, const ggml_tensor* projected);
+bool sd_ggml_vulkan_attention_v_cast_supported(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
 #endif
+
+#ifdef SD_USE_HIP
+namespace sd_hip {
+    bool attention_v_cast_supported(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
+}
+#endif
+
+bool sd_ggml_supports_attention_v_cast(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values) {
+#ifdef SD_USE_HIP
+    if (sd_hip::attention_v_cast_supported(device, attention, values))
+        return true;
+#endif
+#ifdef SD_USE_VULKAN
+    return sd_ggml_vulkan_attention_v_cast_supported(device, attention, values);
+#else
+    (void)device;
+    (void)attention;
+    (void)values;
+    return false;
+#endif
+}
 
 bool sd_ggml_supports_fused_swiglu(ggml_backend_dev_t device, const ggml_tensor* projected) {
 #ifdef SD_USE_VULKAN
-    return projected && (sd_ggml_vulkan_bf16_swiglu_supported(device, projected) ||
+    return projected && (sd_ggml_vulkan_cm1_swiglu_supported(device, projected) ||
                          sd_ggml_vulkan_i8_swiglu_supported(device, projected));
 #else
     (void)device;
@@ -235,6 +257,54 @@ bool sd_ggml_vae_pad_3d_describe(const ggml_tensor* node, SDVAEPad3DParams* para
         return false;
     std::memcpy(params, attributes, sizeof(*params));
     return true;
+}
+
+static bool audio_activation1d_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 5)
+        return false;
+    const auto* x      = inputs[0];
+    const auto* up_f   = inputs[1];
+    const auto* down_f = inputs[2];
+    const auto* alpha  = inputs[3];
+    const auto* beta   = inputs[4];
+    for (int i = 0; i < count; ++i) {
+        if (!inputs[i] || !ggml_is_contiguous(inputs[i]))
+            return false;
+    }
+    if (x->type != GGML_TYPE_F32 || up_f->type != GGML_TYPE_F32 ||
+        (down_f->type != GGML_TYPE_F32 && down_f->type != GGML_TYPE_F16) ||
+        alpha->type != GGML_TYPE_F32 || beta->type != GGML_TYPE_F32)
+        return false;
+    if (!ggml_is_matrix(x) || x->ne[0] <= 0 || x->ne[1] <= 0)
+        return false;
+    for (const auto* filter : {up_f, down_f}) {
+        if (!ggml_is_vector(filter) || filter->ne[0] != SDAudioActivation1D::taps)
+            return false;
+    }
+    for (const auto* param : {alpha, beta}) {
+        if (!ggml_is_vector(param) || param->ne[0] != x->ne[1])
+            return false;
+    }
+    *out = {GGML_TYPE_F32, {x->ne[0], x->ne[1], 1, 1}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_audio_activation1d_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.audio_activation1d.v1", 0, audio_activation1d_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_audio_activation1d_describe(const ggml_tensor* node) {
+    if (ggml_ext_op_get(node) != sd_ggml_audio_activation1d_op() || !ggml_is_contiguous(node) || node->src[5])
+        return false;
+    ggml_ext_tensor_desc out;
+    return audio_activation1d_infer(node->src, 5, nullptr, &out) &&
+           node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
 }
 
 static bool vae_frame_norm_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {

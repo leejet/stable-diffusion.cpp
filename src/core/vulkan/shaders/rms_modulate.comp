@@ -5,9 +5,24 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
 #include "rms_limits.h"
+#ifdef PACK
+#extension GL_EXT_shader_16bit_storage : require
+#ifdef BF16
+#include "bf16_rne.glsl"
+#define D_TYPE uint16_t
+#define CONVERT(x) uint16_t(bf16_rne(floatBitsToUint(x)))
+#else
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "f16_rne.glsl"
+#define D_TYPE float16_t
+#define CONVERT(v) unpackFloat2x16(f16_rne(v)).x
+#endif
+#else
+#define D_TYPE float
+#define CONVERT(x) (x)
+#endif
 #define BLOCK_SIZE SD_RMS_THREADS
 #define FLOAT_TYPE float
-#define D_TYPE float
 layout(local_size_x = BLOCK_SIZE) in;
 layout(binding = 0) readonly buffer X {
     float data_a[];
@@ -16,7 +31,7 @@ layout(binding = 1) readonly buffer W {
     float data_b[];
 };
 layout(binding = 2) writeonly buffer D {
-    float data_d[];
+    D_TYPE data_d[];
 };
 layout(binding = 3) readonly buffer S {
     float data_c[];
@@ -29,6 +44,9 @@ layout(binding = 5) readonly buffer I {
 };
 layout(constant_id = 0) const bool has_shift   = true;
 layout(constant_id = 1) const bool do_multiply = true;
+#ifdef PACK
+layout(constant_id = 2) const bool residual = false;
+#endif
 layout(push_constant) uniform Parameters {
     uint ne[4], stride[4], offsets[6];
     float eps;
@@ -60,7 +78,13 @@ float modulate(float value, uint col) {
     memoryBarrierShared();
     float weighted        = modulation_input[gl_LocalInvocationIndex];
     precise float product = weighted * data_c[p.offsets[3] + col];
-    precise float result  = weighted + product;
+#ifdef PACK
+    if (residual) {
+        precise float sum = product + data_e[p.offsets[4] + gl_WorkGroupID.x * p.ne[0] + col];
+        return sum;
+    }
+#endif
+    precise float result = weighted + product;
     if (has_shift)
         result += data_e[p.offsets[4] + col];
     return result;
@@ -127,7 +151,7 @@ void rms_norm(uint num_iters) {
                             continue;
                         }
                         FLOAT_TYPE value       = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + fastmod(col, p.ne10)]);
-                        data_d[d_offset + col] = modulate(value, col);
+                        data_d[d_offset + col] = CONVERT(modulate(value, col));
                     }
                 } else {
                     [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
@@ -135,7 +159,7 @@ void rms_norm(uint num_iters) {
                             continue;
                         }
                         FLOAT_TYPE value       = scale * FLOAT_TYPE(data_a[a_offset + col]) * FLOAT_TYPE(data_b[b_offset + col]);
-                        data_d[d_offset + col] = modulate(value, col);
+                        data_d[d_offset + col] = CONVERT(modulate(value, col));
                     }
                 }
             } else {
@@ -143,7 +167,7 @@ void rms_norm(uint num_iters) {
                     if (col >= ncols) {
                         continue;
                     }
-                    data_d[d_offset + col] = D_TYPE(scale * FLOAT_TYPE(data_a[a_offset + col]));
+                    data_d[d_offset + col] = CONVERT(scale * FLOAT_TYPE(data_a[a_offset + col]));
                 }
             }
         }
@@ -151,5 +175,13 @@ void rms_norm(uint num_iters) {
 }
 
 void main() {
-    rms_norm(SD_RMS_ITERATIONS);
+    const uint blocks = (p.ne[0] + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    if (blocks <= SD_RMS_ITERATIONS)
+        rms_norm(SD_RMS_ITERATIONS);
+    else if (blocks <= SD_RMS_WIDE_ITERATIONS)
+        rms_norm(SD_RMS_WIDE_ITERATIONS);
+    else if (blocks <= SD_RMS_MAX_UNROLLED_ITERATIONS)
+        rms_norm(SD_RMS_MAX_UNROLLED_ITERATIONS);
+    else
+        rms_norm(blocks);
 }

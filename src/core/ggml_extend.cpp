@@ -855,10 +855,10 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         if (kv_scale != 1.0f) {
             v_in = ggml_ext_scale(runner_ctx, v_in, kv_scale);
         }
-        v_in       = ggml_permute(ctx, v_in, 0, 2, 1, 3);
-        auto v_f16 = ggml_cast(ctx, v_in, GGML_TYPE_F16);
+        auto values = ggml_permute(ctx, v_in, 0, 2, 1, 3);
+        auto v_f16  = ggml_cast(ctx, values, GGML_TYPE_F16);
         if (!ggml_backend_supports_op(backend, v_f16)) {
-            v_f16 = ggml_cast(ctx, ggml_ext_cont(runner_ctx, v_in), GGML_TYPE_F16);
+            v_f16 = ggml_cast(ctx, ggml_ext_cont(runner_ctx, values), GGML_TYPE_F16);
         }
         v_in = v_f16;
         v_in = ggml_reshape_3d(ctx, v_in, v_in->ne[0], L_k, n_kv_head * N);
@@ -884,6 +884,11 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
             return nullptr;
         }
         ggml_prec_set_acc(out, GGML_PREC_F32);
+#ifndef SD_USE_UPSTREAM_GGML
+        if (values->type == GGML_TYPE_F32 && values->ne[3] == 1 &&
+            sd_ggml_supports_attention_v_cast(ggml_backend_get_device(backend), out, values))
+            out->src[2] = values;
+#endif
         if (kv_scale != 1.0f) {
             out = ggml_ext_scale(runner_ctx, out, 1.0f / kv_scale);
         }

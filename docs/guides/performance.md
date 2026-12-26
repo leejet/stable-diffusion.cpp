@@ -200,10 +200,6 @@ upstream ggml builds.
 decodes the whole clip by default and supports opt-in spatial and block-aligned
 temporal tiling. Tiling may affect output quality.
 
-## Offload weights to the CPU to save VRAM without reducing generation speed.
-
-Using `--offload-to-cpu` allows you to offload weights to the CPU, saving VRAM without reducing generation speed.
-
 ## Use params backend to reduce VRAM or RAM usage.
 
 `--params-backend` controls where model parameters are kept. If it is not set, parameters are kept on the `--backend` device, and weights that do not fit move to RAM, then disk. See [weight residency](backend.md#weight-residency).
@@ -238,7 +234,9 @@ See [backend selection](./backend.md) for full syntax.
 
 ## Run models that don't fit in VRAM (automatic segmented execution).
 
-`--offload-to-cpu` keeps the source parameters in system RAM and creates compute-side GPU replicas on demand. Unpinned replicas remain resident for reuse, but automatic graph-cut execution evicts them from the last segment backward when the next weight or compute allocation needs space. Disk-backed parameters follow the same policy without retaining a RAM source copy.
+No flag is required. By default, auto-fit keeps the weights that fit on the GPU and stores the rest in RAM, and automatic graph-cut execution loads each segment's weights as needed. See [weight residency](backend.md#weight-residency).
+
+`--offload-to-cpu` (or `--params-backend cpu`) instead keeps all source parameters in system RAM and creates compute-side GPU replicas on demand. Unpinned replicas remain resident for reuse, but automatic graph-cut execution evicts them from the last segment backward when the next weight or compute allocation needs space. Disk-backed parameters follow the same policy without retaining a RAM source copy.
 
 On CUDA and HIP, the runner registers CPU weight buffers for asynchronous
 transfer when it needs them. If registration runs out of memory, the runner
@@ -326,16 +324,16 @@ selects 4 GiB, subject to device limits. This is a soft chunk limit, not a reser
 or a change to `--max-vram`: a single oversized tensor or exhausting the allocator's
 chunk count can require a larger allocation, which may fail.
 
-The recommended shape for "biggest model my card can host" is:
+A model larger than VRAM runs with the default settings:
 
 ```shell
-sd-cli --diffusion-model flux1-dev.safetensors ... \
-       --offload-to-cpu --max-vram -1
+sd-cli --diffusion-model flux1-dev.safetensors ...
 ```
 
+Optional overrides:
 
-- `--offload-to-cpu`: params in RAM, staged as needed.
-- `--max-vram -1`: reserve about 1 GiB from the startup free-memory snapshot; live free memory can still lower the effective limit for every graph.
+- `--max-vram -1`: reserve about 1 GiB from the startup free-memory snapshot, for example to leave room for other applications; live free memory can still lower the effective limit for every graph.
+- `--offload-to-cpu`: keep all parameters in RAM from the start and stage them to the GPU as needed.
 
 Use `--params-backend diffusion=disk` instead when reducing system RAM residency is more important than avoiding repeated model-file reads.
 
