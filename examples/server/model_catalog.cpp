@@ -470,7 +470,7 @@ static void validate_video_constraints(const json& constraints) {
 }
 
 static void validate_recipe(const json& recipe) {
-    check_keys(recipe, {"schema_version", "id", "name", "description", "model_url", "slots", "required_any", "models", "defaults", "context", "features", "disabled_features", "size_multiple", "video_constraints"});
+    check_keys(recipe, {"schema_version", "id", "name", "description", "model_url", "slots", "required_any", "models", "defaults", "context", "features", "disabled_features", "size_multiple", "min_width", "min_height", "video_constraints"});
     if (!recipe.at("schema_version").is_number_integer() || recipe.at("schema_version") != 1 ||
         !valid_identifier(recipe.at("id").get<std::string>()) || recipe.at("name").get<std::string>().empty()) {
         throw std::runtime_error("invalid schema_version, id or name");
@@ -481,6 +481,12 @@ static void validate_recipe(const json& recipe) {
     if (recipe.contains("size_multiple") &&
         (!recipe["size_multiple"].is_number_integer() || recipe["size_multiple"] < 1 || recipe["size_multiple"] > 4096)) {
         throw std::runtime_error("size_multiple must be an integer from 1 to 4096");
+    }
+    for (const char* key : {"min_width", "min_height"}) {
+        if (recipe.contains(key) &&
+            (!recipe[key].is_number_integer() || recipe[key] < 1 || recipe[key] > k_max_generation_dimension)) {
+            throw std::runtime_error(std::string(key) + " must be an integer from 1 to " + std::to_string(k_max_generation_dimension));
+        }
     }
     if (recipe.contains("video_constraints")) {
         validate_video_constraints(recipe["video_constraints"]);

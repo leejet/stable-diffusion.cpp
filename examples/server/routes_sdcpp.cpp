@@ -368,10 +368,13 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     result["supported_modes"]  = supported_modes;
     result["defaults"]         = top_level_defaults;
     result["defaults_by_mode"] = defaults_by_mode;
-    result["limits"]           = {
-        {"min_width", 64},
+    // Pixel-space models such as LiliPixel draw canvases below the stock 64 px
+    // floor; the recipe declares them so the Web UI accepts the supported sizes.
+    const auto& recipe_limits = runtime.models->current_recipe;
+    result["limits"]          = {
+        {"min_width", recipe_limits.is_null() ? 64 : recipe_limits.value("min_width", 64)},
         {"max_width", k_max_generation_dimension},
-        {"min_height", 64},
+        {"min_height", recipe_limits.is_null() ? 64 : recipe_limits.value("min_height", 64)},
         {"max_height", k_max_generation_dimension},
         {"max_batch_count", 8},
         {"max_queue_size", manager.max_pending_jobs},
