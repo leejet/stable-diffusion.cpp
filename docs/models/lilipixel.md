@@ -27,6 +27,13 @@ indistinguishable; `q4_K` (0.1 GiB) still draws correct sprites with slightly
 softer detail; and loading the safetensors with `--type f16` shifts only a few
 pixel values.
 
+```powershell
+.\bin\Release\sd-cli.exe -M convert `
+  -m ..\models\lilipixel\diffusion_pytorch_model.safetensors `
+  -o ..\models\lilipixel\lilipixel-q8_0.gguf `
+  --type q8_0
+```
+
 ```sh
 ./bin/sd-cli -M convert \
   -m ../models/lilipixel/diffusion_pytorch_model.safetensors \
@@ -184,6 +191,17 @@ enables the model's realism mode.
 The model card notes the 190M model is not the strongest pixel-art DiT and
 recommends generating a few candidates per prompt. A batch of four takes seconds
 on a GPU and about a minute on CPU.
+
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-cli.exe `
+  --model ..\models\lilipixel\diffusion_pytorch_model.safetensors `
+  --llm ..\models\lilipixel\voyage-4-nano-model.safetensors `
+  --tokenizer ..\models\lilipixel\tokenizer.json `
+  --prompt "a knight with a sword, transparent background" `
+  --steps 30 --cfg-scale 3 --width 32 --height 32 --seed 2024 --batch-count 4 -o knight.png
+```
 
 **Linux/macOS**
 
