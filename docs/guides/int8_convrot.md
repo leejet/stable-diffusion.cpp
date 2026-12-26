@@ -244,6 +244,8 @@ floating-point checkpoint, for example the bf16 safetensors on Hugging Face:
   expects one scale for the whole fused weight. For example, Diffusers stores
   `attn.to_q`, `to_k` and `to_v` separately, and they become `qkv.weight`,
   `qkv.weight.1` and `qkv.weight.2`. This also holds for an explicit `=i8` rule.
+- The INT8 export needs a model family the runtime recognizes, because the names of
+  fused weights depend on it. A checkpoint of an unknown family is rejected.
 - Weights whose input width is a multiple of 256 get the H256 rotation. Others are
   written as plain `int8_tensorwise` without the `convrot` keys.
 - Quantization runs in F32: the rotation is sd.cpp's runtime rotation, the row scale
