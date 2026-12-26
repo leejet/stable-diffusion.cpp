@@ -31,11 +31,13 @@ use the same compiler and executor. The C API keeps the rendered source in
    device buffers or launching tile kernels. It retries on the host if needed.
    A layout that does not fit reports an allocation failure when the caller
    supports a smaller retry or enters an `sd::DryRun::Fallback` scope.
-   Elsewhere the graph is recorded and the dry run goes on, since
-   such callers may not handle a failure. Measurement checks host memory without
-   reclaiming it, and any other failure stops the dry run. The executor runs an
-   operation's `dry_run` hook when present. Saves skip file writes. Media
-   encoders still produce bytes for downstream decoders. Events stay quiet
+   Without a fallback, an over-budget graph still contributes its estimate.
+   If neither the whole graph nor its segments can be measured, the dry run
+   fails. Measurement checks host memory without reclaiming it. Layer splits
+   charge weights to their planned backends without moving resident copies.
+   The executor runs an operation's `dry_run` hook when present. Saves skip
+   file writes. Media encoders still produce bytes for downstream decoders.
+   Events stay quiet
    and logs drop to debug level. An incomplete automatic dry run keeps the
    full weight size and at least the default compute reserve for each model.
    An explicit `--dry-run` always measures the graph, including when auto-fit

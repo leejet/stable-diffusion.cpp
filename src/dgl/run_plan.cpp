@@ -315,15 +315,12 @@ namespace sd::dgl {
             return device.first != device_of(entry) && device.second.bytes > 0 &&
                    ggml_backend_dev_type(device.second.device) != GGML_BACKEND_DEVICE_TYPE_IGPU;
         };
-        std::vector<size_t> order;
-        for (size_t i = 0; i < models_.size(); ++i) {
-            auto cached = state_.context.resources.find({models_[i].key, {}});
-            if (cached != state_.context.resources.end() && cached->second.value.lock())
-                order.push_back(i);
-        }
-        const bool movable = std::any_of(order.begin(), order.end(), [&](size_t index) {
-            const auto& entry = models_[index];
-            if (!can_move(entry))
+        auto cached = [&](const ModelEntry& entry) {
+            auto resource = state_.context.resources.find({entry.key, {}});
+            return resource != state_.context.resources.end() && resource->second.value.lock();
+        };
+        const bool movable = std::any_of(models_.begin(), models_.end(), [&](const ModelEntry& entry) {
+            if (!can_move(entry) || !cached(entry))
                 return false;
             return std::any_of(budgets_.begin(), budgets_.end(), [&](const auto& device) {
                 return can_target(entry, device);
@@ -333,6 +330,12 @@ namespace sd::dgl {
             return;
         if (inputs)
             measure(*inputs);
+        // Iteration callbacks can load additional models during measurement.
+        std::vector<size_t> order;
+        for (size_t i = 0; i < models_.size(); ++i) {
+            if (cached(models_[i]))
+                order.push_back(i);
+        }
         std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             const auto& left  = models_[a];
             const auto& right = models_[b];

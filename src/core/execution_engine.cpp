@@ -49,6 +49,10 @@ namespace sd {
         void copy_data_to_backend_tensor(ggml_cgraph* graph);
         const GraphCutPlan& resolve_graph_cut_plan(ggml_cgraph* graph);
         bool assign_graph_cut_layer_split_backends(ggml_cgraph* graph, bool dry_run = false);
+        ggml_backend_t assigned_backend(const ggml_tensor* param) const {
+            const auto placement = session_.weight_assignments_.find(param);
+            return placement == session_.weight_assignments_.end() ? session_.backend_ : placement->second;
+        }
         ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr, bool dry_run = false);
         std::vector<ExecutionSession::DryRunSegment> measure_segments(ggml_cgraph* graph, const GraphCutPlan& plan);
         std::vector<DeviceMemoryRequest> memory_requests(const std::vector<BackendBufferSize>& sizes, size_t pending_cache_bytes) const;
@@ -416,8 +420,7 @@ namespace sd {
             if (!params_tensor_set_.count(tensor)) {
                 return nullptr;
             }
-            auto placement = session_.weight_assignments_.find(tensor);
-            return placement == session_.weight_assignments_.end() ? session_.backend_ : placement->second;
+            return assigned_backend(tensor);
         };
         auto assign_nodes = [&](ggml_backend_sched_t scheduler, ggml_cgraph* copy) {
             pin_multi_device_nodes(scheduler, copy, graph);
@@ -617,9 +620,10 @@ namespace sd {
             record_failure(AllocStatus::DeviceAllocFailed);
             return {last_compute_status_, {}, {}, failure_};
         }
-        if (!record.buffers.empty()) {
-            recorder.record(std::move(record));
+        if (record.buffers.empty()) {
+            return {GGML_STATUS_ALLOC_FAILED, {}, {}, AllocStatus::AllocFailed};
         }
+        recorder.record(std::move(record));
         return {GGML_STATUS_SUCCESS, {}, {}, AllocStatus::Success};
     }
 
@@ -657,6 +661,19 @@ namespace sd {
         auto manager = manager_;
         if (manager == nullptr) {
             return params.empty();
+        }
+        if (session_.layer_split_enabled_ && DryRun::active()) {
+            // Residency still reflects the last real run, or the primary device on first use.
+            std::map<ggml_backend_t, std::vector<ggml_tensor*>> assigned;
+            for (auto* param : params) {
+                assigned[assigned_backend(param)].push_back(param);
+            }
+            for (auto request : requests) {
+                request.planned_placement = true;
+                if (!manager->residency().fits_compute_backend_capacity(request, assigned[request.compute_backend], check))
+                    return false;
+            }
+            return true;
         }
         for (const auto& request : requests) {
             if (!manager->residency().fits_compute_backend_capacity(request, params, check)) {

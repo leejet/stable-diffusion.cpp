@@ -211,9 +211,12 @@ fit, calls with a fallback, such as VAE tiling, take it as execution would; othe
 calls keep their full measurement. LoRA variants count toward their base component.
 Components the dry run does not reach keep their whole weight size and a
 reserve of 2 GiB for `diffusion` and `te` and 1 GiB for other components.
-If automatic measurement stops early, these defaults also serve as minimum
-reserves for partially measured components. With
-`-v`, the plan prints the measured sizes and how long the dry run took. Components keep
+The placement plan includes cached models first loaded inside an iteration
+during measurement. If automatic measurement stops early, the defaults also
+serve as minimum reserves for partially measured components. An explicit
+`--dry-run` reports an error if it cannot obtain a graph estimate after
+trying available fallbacks. With `-v`, the plan prints the measured sizes
+and how long the dry run took. Components keep
 their runtime backend as their params backend; weights that do not fit move to
 RAM, then disk, as described in [weight residency](#weight-residency). When the
 main GPU and the RAM available for weights cannot hold all weights, components

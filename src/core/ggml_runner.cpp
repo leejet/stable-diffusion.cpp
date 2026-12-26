@@ -442,6 +442,9 @@ std::optional<sd::Tensor<float>> GGMLRunner::dry_run_compute(sd::DryRun& dry_run
         if (result.failure == sd::AllocStatus::DeviceAllocFailed) {
             return std::nullopt;
         }
+        if (result.failure == sd::AllocStatus::AllocFailed) {
+            stop("could not measure graph memory");
+        }
         stop("failed");
     }
     if (read_outputs && !read_outputs()) {

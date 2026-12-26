@@ -298,7 +298,8 @@ namespace sd::weights {
         AllocStatus stage_tensors_to_compute_backend(const std::vector<TensorState*>& states);
 
         size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,
-                                          bool missing_only) const;
+                                          bool missing_only,
+                                          ggml_backend_t planned_backend = nullptr) const;
         size_t compute_backend_resident_bytes(ggml_backend_t compute_backend) const;
         // Net device bytes revoking prefetch frees for a request: what the prefetcher releases, less the
         // request's weights that lose their credit and must be allocated again.
