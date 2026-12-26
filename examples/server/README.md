@@ -126,9 +126,11 @@ recipe and components, prompt, sampler, dimensions and LoRAs — as a standalone
 DGL script without generating. The dialog shows the source with any warnings
 (for example, a random seed resolved to a concrete value), and offers **Copy**,
 **Download .dgl**, and **Open in DGL** to continue editing it in the DGL
-editor. Run a downloaded script from the directory the server was started in,
-for example `sd-cli -M dgl --script exported.dgl`; it writes a numbered file
-under `output/`. Export currently covers text-to-image and text-to-video
+editor. Run a downloaded script from the directory the server was started in
+(`.\build\bin\Release\sd-cli.exe -M dgl --script exported.dgl` in PowerShell,
+`./build/bin/sd-cli -M dgl --script exported.dgl` on Linux/macOS); it writes a
+numbered file under the server's output directory (`output/` unless
+`--output-dir` was given). Export currently covers text-to-image and text-to-video
 requests; requests that need input media (initial/reference images or video,
 masks, keyframes, control frames, audio) report that media export is not
 supported yet. A completed generation's **Script** dialog offers the same

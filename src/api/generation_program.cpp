@@ -141,70 +141,62 @@ namespace sd::api {
 
     // Standalone scripts are meant to run from the server's working directory,
     // so absolute paths under it become relative; other paths stay absolute.
-    static void relativize_export_paths(std::string& source, const ContextConfig& settings, const ImageConfig& image) {
-        std::vector<std::string> paths;
-        const auto add = [&paths](const char* path) {
-            if (path && *path)
-                paths.emplace_back(path);
-        };
-        for (const char* path : {settings.model_path, settings.diffusion_model_path, settings.high_noise_diffusion_model_path, settings.uncond_diffusion_model_path, settings.clip_l_path, settings.clip_g_path, settings.clip_vision_path, settings.t5xxl_path, settings.llm_path, settings.llm_vision_path, settings.embeddings_connectors_path, settings.vae_path, settings.audio_vae_path, settings.audio_encoder_path, settings.taesd_path, settings.control_net_path})
-            add(path);
-        if (settings.tokenizer && *settings.tokenizer) {
-            const std::string tokenizer = settings.tokenizer;
-            if (tokenizer.find('=') == std::string::npos) {
-                add(settings.tokenizer);
-            } else {
-                // Assignment form: each entry is key=path, mirroring TokenizerConfig.
-                for (size_t begin = 0; begin < tokenizer.size();) {
-                    const auto comma  = tokenizer.find(',', begin);
-                    const auto entry  = tokenizer.substr(begin, comma == std::string::npos ? comma : comma - begin);
-                    const auto equals = entry.find('=');
-                    if (equals != std::string::npos) {
-                        const auto path = entry.substr(equals + 1);
-                        add(path.c_str());
-                    }
-                    if (comma == std::string::npos)
-                        break;
-                    begin = comma + 1;
-                }
-            }
-        }
-        for (uint32_t i = 0; settings.embeddings && i < settings.embedding_count; ++i)
-            add(settings.embeddings[i].path);
-        for (uint32_t i = 0; i < image.lora_count; ++i)
-            add(image.loras[i].path);
-        if (image.hires.enabled)
-            add(image.hires.model_path);
-        std::sort(paths.begin(), paths.end(), [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
-        paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
-
-        namespace fs = std::filesystem;
+    // Applied to structured path values before rendering, never to the
+    // rendered source, so prompt text and unrelated paths are untouched.
+    std::string relativize_export_path(const std::string& path) {
+        namespace fs             = std::filesystem;
+        const auto absolute_path = fs::u8path(path);
+        if (!absolute_path.is_absolute())
+            return path;
         std::error_code error;
+        const auto resolved = fs::weakly_canonical(absolute_path, error);
+        if (error)
+            return path;
         const auto cwd = fs::weakly_canonical(fs::current_path(error), error);
         if (error)
-            return;
-        for (const auto& path : paths) {
-            const auto absolute_path = fs::u8path(path);
-            if (!absolute_path.is_absolute())
+            return path;
+        const auto relative = resolved.lexically_relative(cwd);
+        if (relative.empty() || relative == "." || *relative.begin() == "..")
+            return path;
+        return relative.generic_u8string();
+    }
+
+    static std::string relativize_tokenizer_export_path(const std::string& tokenizer) {
+        if (tokenizer.find('=') == std::string::npos)
+            return relativize_export_path(tokenizer);
+        // Assignment form: each entry is key=path, mirroring TokenizerConfig.
+        std::string result;
+        for (size_t begin = 0; begin < tokenizer.size();) {
+            const auto comma  = tokenizer.find(',', begin);
+            const auto entry  = tokenizer.substr(begin, comma == std::string::npos ? comma : comma - begin);
+            const auto equals = entry.find('=');
+            if (!result.empty())
+                result += ',';
+            result += equals == std::string::npos ? entry : entry.substr(0, equals + 1) + relativize_export_path(entry.substr(equals + 1));
+            if (comma == std::string::npos)
+                break;
+            begin = comma + 1;
+        }
+        return result;
+    }
+
+    static void relativize_prompt_embedding_paths(std::string& prompt) {
+        static constexpr char marker[] = "<embedding:";
+        for (size_t begin = prompt.find(marker); begin != std::string::npos;) {
+            size_t slashes = 0;
+            while (slashes < begin && prompt[begin - slashes - 1] == '\\')
+                ++slashes;
+            if (slashes % 2) {
+                begin = prompt.find(marker, begin + 1);
                 continue;
-            const auto resolved = fs::weakly_canonical(absolute_path, error);
-            if (error)
-                continue;
-            const auto relative = resolved.lexically_relative(cwd);
-            if (relative.empty() || *relative.begin() == "..")
-                continue;
-            const auto quoted      = nlohmann::json(path).dump();
-            const auto replacement = nlohmann::json(relative.generic_u8string()).dump();
-            if (quoted == replacement)
-                continue;
-            const auto replace_all = [](std::string& text, const std::string& from, const std::string& to) {
-                for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size()))
-                    text.replace(at, from.size(), to);
-            };
-            replace_all(source, quoted, replacement);
-            // Paths embedded in a larger string (tokenizer assignments) appear
-            // without surrounding quotes in the rendered source.
-            replace_all(source, quoted.substr(1, quoted.size() - 2), replacement.substr(1, replacement.size() - 2));
+            }
+            const auto path_begin = begin + sizeof(marker) - 1;
+            const auto end        = prompt.find('>', path_begin);
+            if (end == std::string::npos)
+                break;
+            const auto replacement = relativize_export_path(prompt.substr(path_begin, end - path_begin));
+            prompt.replace(path_begin, end - path_begin, replacement);
+            begin = prompt.find(marker, path_begin + replacement.size());
         }
     }
 
@@ -221,7 +213,7 @@ namespace sd::api {
         std::string text  = "base_text";
     };
 
-    static LoraBindings lora_bindings(const ContextConfig& settings, SDVersion family, const sd_lora_t* loras, uint32_t count) {
+    static LoraBindings lora_bindings(const ContextConfig& settings, SDVersion family, const sd_lora_t* loras, uint32_t count, bool standalone = false) {
         LoraBindings result;
         for (uint32_t i = 0; i < count; ++i) {
             if (loras[i].is_high_noise)
@@ -238,7 +230,7 @@ namespace sd::api {
                 throw dgl::Error(SD_STATUS_UNSUPPORTED, "LoRA has no diffusion or text-encoder targets");
             const auto number = std::to_string(i);
             const auto model = "model_" + number, encoder = "text_" + number;
-            result.source += render_template("lora", {{"name", "lora_" + number}, {"path", text(loras[i].path)}, {"diffusion", diffusion}, {"conditioning", conditioning}, {"model_result", model}, {"text_result", encoder}, {"model_source", result.model}, {"text_source", result.text}, {"weight", loras[i].multiplier}, {"mode", sd_lora_apply_mode_name(settings.lora_apply_mode)}});
+            result.source += render_template("lora", {{"name", "lora_" + number}, {"path", standalone ? relativize_export_path(text(loras[i].path)) : text(loras[i].path)}, {"diffusion", diffusion}, {"conditioning", conditioning}, {"model_result", model}, {"text_result", encoder}, {"model_source", result.model}, {"text_source", result.text}, {"weight", loras[i].multiplier}, {"mode", sd_lora_apply_mode_name(settings.lora_apply_mode)}});
             if (diffusion)
                 result.model = model;
             if (conditioning)
@@ -253,9 +245,9 @@ namespace sd::api {
         std::map<std::string, std::string> fields;
     };
 
-    static ComponentBindings component_bindings(const ContextConfig& settings, const ModelDefinition& definition) {
-        const auto primary = text(settings.diffusion_model_path).empty() ? text(settings.model_path) : text(settings.diffusion_model_path);
-        auto text_path     = text(settings.llm_path);
+    static ComponentBindings component_bindings(const ContextConfig& settings, const ModelDefinition& definition, bool standalone = false) {
+        auto primary   = text(settings.diffusion_model_path).empty() ? text(settings.model_path) : text(settings.diffusion_model_path);
+        auto text_path = text(settings.llm_path);
         if (text_path.empty())
             text_path = text(settings.model_path);
         if (text_path.empty())
@@ -271,10 +263,15 @@ namespace sd::api {
         auto vae_path            = tae ? text(settings.taesd_path) : text(settings.vae_path);
         if (vae_path.empty())
             vae_path = text(settings.model_path).empty() ? primary : text(settings.model_path);
+        if (standalone) {
+            primary   = relativize_export_path(primary);
+            text_path = relativize_export_path(text_path);
+            vae_path  = relativize_export_path(vae_path);
+        }
         auto text_options = loader_options(settings, SDBackendModule::TE, definition);
         for (const auto& [key, path] : std::map<std::string, const char*>{{"tokenizer", settings.tokenizer}, {"vision_path", settings.llm_vision_path}, {"connectors_path", settings.embeddings_connectors_path}, {"t5_path", settings.t5xxl_path}, {"clip_l_path", settings.clip_l_path}, {"clip_g_path", settings.clip_g_path}})
             if (path && *path)
-                text_options[key] = path;
+                text_options[key] = standalone ? (key == "tokenizer" ? relativize_tokenizer_export_path(path) : relativize_export_path(path)) : std::string(path);
         if (sd_version_is_ltxav(definition.version) || definition.version == VERSION_P_H3_IMAGE)
             text_options["projection_path"] = primary;
         auto vae_options = loader_options(settings, SDBackendModule::VAE, definition);
@@ -328,7 +325,7 @@ namespace sd::api {
         const auto& settings   = model.config.context;
         if (!supports_generation(definition, video != nullptr))
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "this model requires a video or dedicated DGL workflow");
-        const auto components = component_bindings(settings, definition);
+        const auto components = component_bindings(settings, definition, standalone);
         const auto method     = image.sample_params.sample_method == SAMPLE_METHOD_COUNT ? definition.sampling.default_sample_method : image.sample_params.sample_method;
         auto scheduler        = image.sample_params.scheduler;
         if (scheduler == SCHEDULER_COUNT) {
@@ -388,7 +385,7 @@ namespace sd::api {
         if (image.sample_params.extra_sample_args && *image.sample_params.extra_sample_args)
             sample_options += ", extra_args = " + literal(image.sample_params.extra_sample_args);
         const auto to_vae            = sd_version_is_unet(definition.version) ? "unet_to_vae_latents" : "dit_to_vae_latents";
-        const auto patches           = lora_bindings(settings, definition.version, image.loras, image.lora_count);
+        const auto patches           = lora_bindings(settings, definition.version, image.loras, image.lora_count, standalone);
         const auto apg               = sd::guidance::parse_adaptive_projected_guidance_args(image.sample_params.extra_sample_args);
         const bool use_apg           = sd::guidance::is_adaptive_projected_guidance_enabled(apg);
         const auto guidance_schedule = sd::guidance::parse_guidance_schedule(image.sample_params.extra_sample_args);
@@ -451,11 +448,21 @@ namespace sd::api {
         if (standalone && fields.at("entry") == "image_layered")
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "standalone DGL export does not support layered image output yet");
         request.flags["standalone"] = standalone;
-        fields["variables"]         = variables(values);
-        fields["inputs"]            = input_names(program);
-        program.source              = request.render(fields.at("entry"));
-        if (standalone)
-            relativize_export_paths(program.source, settings, image);
+        if (standalone) {
+            // Path-valued variables are still structured here, before rendering.
+            // Component paths were already relativized in component_bindings;
+            // applying the helper again is a no-op for relative results.
+            for (const auto* key : {"audio_encoder_path", "audio_vae_path", "control_path", "high_model_path", "hires_model_path", "model_path", "negative_model_path", "text_path", "vae_path", "vision_path"}) {
+                const auto found = values.find(key);
+                if (found != values.end() && found->is_string())
+                    *found = relativize_export_path(found->get<std::string>());
+            }
+            for (const auto* key : {"prompt", "negative_prompt"})
+                relativize_prompt_embedding_paths(values[key].get_ref<std::string&>());
+        }
+        fields["variables"] = variables(values);
+        fields["inputs"]    = input_names(program);
+        program.source      = request.render(fields.at("entry"));
         return program;
     }
 

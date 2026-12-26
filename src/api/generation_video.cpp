@@ -86,7 +86,7 @@ namespace sd::api {
             const auto& lora = request.video->loras[i];
             if (!lora.is_high_noise)
                 continue;
-            patches += request.render("lora", {{"name", "high_lora_" + std::to_string(i)}, {"path", text(lora.path)}, {"diffusion", true}, {"conditioning", false}, {"model_result", "high_model_" + std::to_string(i)}, {"model_source", high}, {"weight", lora.multiplier}, {"mode", sd_lora_apply_mode_name(settings.lora_apply_mode)}});
+            patches += request.render("lora", {{"name", "high_lora_" + std::to_string(i)}, {"path", request.program.standalone ? relativize_export_path(text(lora.path)) : text(lora.path)}, {"diffusion", true}, {"conditioning", false}, {"model_result", "high_model_" + std::to_string(i)}, {"model_source", high}, {"weight", lora.multiplier}, {"mode", sd_lora_apply_mode_name(settings.lora_apply_mode)}});
             high = "high_model_" + std::to_string(i);
         }
         request.fields["high_loras"] = patches;

@@ -545,6 +545,12 @@ namespace sd::dgl::ops {
 
     void save_video(const sd_tensor_t& frames, const std::filesystem::path& path, const VideoSaveOptions& options) {
         require_file_access(path.u8string(), SD_DGL_FILE_WRITE);
+        if (path.has_parent_path()) {
+            std::error_code error;
+            std::filesystem::create_directories(path.parent_path(), error);
+            if (error)
+                throw std::runtime_error("cannot create output directory '" + path.parent_path().u8string() + "': " + error.message());
+        }
         const auto format = media_path_format(path);
         if (format == "avi")
             write_avi(frames, &path, options);

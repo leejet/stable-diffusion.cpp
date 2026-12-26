@@ -72,7 +72,11 @@ fn main({{inputs}}) {
     audio = {}
 {% endif %}
 {% if flags.standalone %}
+{% if flags.decode_audio %}
     saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio)
+{% else %}
+    saved_path = video::save(output_path, {frames = output_frames, fps_num = fps, fps_den = 1})
+{% endif %}
     return {output_path = saved_path}
 {% else %}
     return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = {{result_latent}}, audio = audio}

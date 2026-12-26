@@ -123,7 +123,10 @@ compile-time types.
 
 Each operation has its own constructor and uses the shared setters and
 `sd_opt_free()`. Creation and execution return `sd_status_t`; output pointers
-are required and set to `NULL` on failure. All outputs use `sd_result_t`.
+are required and set to `NULL` on failure. All outputs use `sd_result_t`,
+except `sd_ctx_render_image_program()` and `sd_ctx_render_video_program()`:
+they return borrowed DGL source through `const char**`, which remains valid
+until the next render call on the same thread.
 
 | Option constructor | Operation |
 | --- | --- |

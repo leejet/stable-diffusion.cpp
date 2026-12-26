@@ -21,6 +21,9 @@ namespace sd::api {
     };
 
     std::string text(const char* value);
+    // Returns path relative to the working directory when it lies under it,
+    // otherwise the path unchanged. Used only for standalone exports.
+    std::string relativize_export_path(const std::string& path);
     nlohmann::json loader_options(const ContextConfig& settings, SDBackendModule module, const ModelDefinition& definition);
     void bind_tensor(GenerationProgram& program, const std::string& name, const sd_tensor_t* tensor);
     void prepare_image_program(GenerationTemplate& request);

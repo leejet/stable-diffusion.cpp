@@ -65,6 +65,12 @@ namespace sd::dgl::ops {
     void write_media_file(const std::filesystem::path& path, const std::vector<uint8_t>& data) {
         if (data.empty() || data.size() > size_t(std::numeric_limits<std::streamsize>::max()))
             throw std::runtime_error("encoded media must contain nonempty bytes that fit a file stream");
+        if (path.has_parent_path()) {
+            std::error_code error;
+            std::filesystem::create_directories(path.parent_path(), error);
+            if (error)
+                throw std::runtime_error("cannot create output directory '" + path.parent_path().u8string() + "': " + error.message());
+        }
         std::ofstream file(path, std::ios::binary | std::ios::trunc);
         file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
         file.close();

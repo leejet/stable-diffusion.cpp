@@ -639,6 +639,11 @@ static void export_generation_script(ServerRuntime& runtime, const httplib::Requ
         job.kind                      = mode == VID_GEN ? AsyncJobKind::VidGen : AsyncJobKind::ImgGen;
         ServerRuntime request_runtime = runtime;
         SDOptPtr current_options;
+        // to_context_opt() mutates its receiver (effective backends, embedding
+        // vector), so the current-model path converts a request-local copy
+        // made under the lock instead of the shared runtime parameters, which
+        // concurrent exports would otherwise race on.
+        SDContextParams current_context;
         std::shared_lock<std::shared_mutex> model_lock(runtime.models->model_mutex, std::defer_lock);
         if (auto model = request.find("model"); model != request.end()) {
             try {
@@ -658,7 +663,9 @@ static void export_generation_script(ServerRuntime& runtime, const httplib::Requ
                 res.set_content(R"({"error":"No current model is configured","code":"model_not_loaded"})", "application/json");
                 return;
             }
-            current_options = request_runtime.ctx_params->to_context_opt();
+            current_context            = *request_runtime.ctx_params;
+            current_options            = current_context.to_context_opt();
+            request_runtime.ctx_params = &current_context;
         }
 
         std::string error_message;
@@ -694,6 +701,32 @@ static void export_generation_script(ServerRuntime& runtime, const httplib::Requ
             return;
         }
         std::string exported = source;
+        {
+            // A server-run script may only write inside the configured output
+            // root, which is not necessarily <cwd>/output (the renderer
+            // default). Point output_path at that root, relative when it lies
+            // under the working directory, keeping the numbered-file pattern.
+            // The anchor is the rendered var-block assignment line; prompt
+            // text cannot contain it because newlines and quotes are escaped
+            // inside string literals.
+            std::error_code error;
+            const auto cwd = fs::weakly_canonical(fs::current_path(error), error);
+            if (!error && !runtime.models->file_access.output.empty()) {
+                auto directory = fs::weakly_canonical(runtime.models->file_access.output, error).lexically_relative(cwd);
+                if (error || directory.empty() || directory == "." || *directory.begin() == "..")
+                    directory = fs::weakly_canonical(runtime.models->file_access.output, error);
+                if (!error && !directory.empty()) {
+                    auto prefix = directory.generic_u8string();
+                    while (prefix.size() > 1 && prefix.back() == '/')
+                        prefix.pop_back();
+                    const auto pattern = std::string("output/sdcpp-export_%05d.") + (mode == VID_GEN ? "avi" : "png");
+                    const auto quoted  = json(pattern).dump();
+                    const auto anchor  = "\n    output_path = " + quoted;
+                    if (const auto at = exported.find(anchor); at != std::string::npos)
+                        exported.replace(at + anchor.size() - quoted.size(), quoted.size(), json(prefix + "/sdcpp-export_%05d." + (mode == VID_GEN ? "avi" : "png")).dump());
+                }
+            }
+        }
         if (sd_dgl_check(exported.c_str(), false) != SD_STATUS_OK) {
             send_error(500, sd_dgl_error());
             return;

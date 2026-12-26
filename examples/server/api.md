@@ -1915,11 +1915,14 @@ opens files within `--dgl-dir` and skips symbolic links and junctions inside it.
 accepted by `/sdcpp/v1/img_gen` or `/sdcpp/v1/vid_gen`, including the optional
 `model` selection. It renders the standalone DGL program for that request —
 defaults resolved against the selected (or current) model, output saved to a
-numbered `output/sdcpp-export_%05d.*` file — without queueing a job or
+numbered `sdcpp-export_%05d.*` file under the configured output directory
+(`output/` unless `--output-dir` was given) — without queueing a job or
 changing the current model, and returns `{source, warnings}`. Use
-`sd-cli -M dgl --script FILE` to run the exported script from the directory
-the server was started in. Requests that need input media (`init_image`,
-reference images/videos/audio, keyframes, control frames, masks, inline
+`sd-cli -M dgl --script FILE` (for example `.\build\bin\Release\sd-cli.exe`
+in PowerShell or `./build/bin/sd-cli` on Linux/macOS) to run the exported
+script from the directory the server was started in. Requests that need
+input media (`init_image`, reference images/videos/audio, keyframes, control
+frames, masks, inline
 prompt images) are rejected with HTTP 400 until media export is supported.
 
 To queue a job, send an `application/json` body with the `source` string and an

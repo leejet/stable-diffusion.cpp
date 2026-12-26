@@ -279,6 +279,7 @@ namespace sd::api {
     }
 
     sd_status_t render_image_program(GenerationContext& context, const sd_img_gen_opt_t* options, bool standalone, std::string& source) {
+        FileAccessScope access(context.execution.file_access);
         auto snapshot = copy_options(options);
         OptConfig config;
         const auto status = resolve_image_request(context, snapshot.get(), config);
@@ -290,6 +291,7 @@ namespace sd::api {
     }
 
     sd_status_t render_video_program(GenerationContext& context, const sd_vid_gen_opt_t* options, bool standalone, std::string& source) {
+        FileAccessScope access(context.execution.file_access);
         auto snapshot = copy_options(options);
         OptConfig config;
         const auto status = resolve(snapshot.get(), Video, config);
