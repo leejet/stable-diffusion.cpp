@@ -48,10 +48,15 @@ PromptImageCallbackGuard::~PromptImageCallbackGuard() {
 static bool validate_generation_dimensions(const ServerRuntime& runtime,
                                            const SDGenerationParams& params,
                                            std::string& error_message) {
-    const int64_t max_pixels = runtime.svr_params->max_generation_pixels;
-    auto within_pixel_limit  = [&](double width, double height) {
+    const int64_t max_pixels    = runtime.svr_params->max_generation_pixels;
+    const int64_t max_dimension = k_max_allowed_generation_dimension;
+    auto within_limits          = [&](double width, double height) {
         if (!std::isfinite(width) || !std::isfinite(height) || width * height > static_cast<double>(max_pixels)) {
             error_message = "generation pixel count must not exceed " + std::to_string(max_pixels);
+            return false;
+        }
+        if (width > static_cast<double>(max_dimension) || height > static_cast<double>(max_dimension)) {
+            error_message = "generation dimension must not exceed " + std::to_string(max_dimension);
             return false;
         }
         return true;
@@ -62,7 +67,7 @@ static bool validate_generation_dimensions(const ServerRuntime& runtime,
     // rounding in the core can exceed it by less than one alignment step.
     const double width  = params.width.value_or(512);
     const double height = params.height.value_or(512);
-    if (!within_pixel_limit(width, height))
+    if (!within_limits(width, height))
         return false;
     if (params.hires_enabled.value_or(false)) {
         const double scale      = params.hires_scale.value_or(2.f);
@@ -73,7 +78,7 @@ static bool validate_generation_dimensions(const ServerRuntime& runtime,
         const double hires_height =
             target_height > 0 ? target_height : target_width > 0 ? target_width
                                                                  : height * scale;
-        if (!within_pixel_limit(hires_width, hires_height))
+        if (!within_limits(hires_width, hires_height))
             return false;
     }
     return true;

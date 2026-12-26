@@ -935,7 +935,8 @@ applies to requested rather than aligned sizes. `limits.max_width` and
 `limits.max_height` are the fixed hard per-axis limit (16384), exposed
 separately from the pixel budget: a dimension up to that limit is accepted
 when the other axis is correspondingly smaller so that the requested
-width × height fits `limits.max_generation_pixels`.
+width × height fits `limits.max_generation_pixels`. Each requested dimension,
+including hires targets, must not exceed the per-axis limit.
 
 | Field | Type |
 | --- | --- |
