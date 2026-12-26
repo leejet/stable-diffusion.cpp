@@ -57,21 +57,25 @@ namespace sd_hip {
         }
         const auto* q   = op->src[0];
         const auto* k   = op->src[1];
-        const int64_t d = q->ne[0] <= 64 ? 64 : 128;
-        return q->ne[0] <= 128 && q->ne[2] * q->ne[3] <= 65535 &&
+        const int64_t d = sage::head_width(q->ne[0]);
+        return q->ne[0] <= sage::large_dim && q->ne[2] * q->ne[3] <= max_grid_yz &&
                q->ne[1] <= INT_MAX && k->ne[1] <= INT_MAX &&
-               GGML_PAD(q->ne[1], 16) * d * q->ne[2] * q->ne[3] <= INT_MAX &&
-               GGML_PAD(k->ne[1], 64) * d * k->ne[2] * k->ne[3] <= INT_MAX;
+               sage::padded_queries(q->ne[1]) * d * q->ne[2] * q->ne[3] <= INT_MAX &&
+               sage::padded_keys(k->ne[1]) * d * k->ne[2] * k->ne[3] <= INT_MAX;
     }
 
-    static bool rotary_candidate(const ggml_tensor* dst, void* data) {
+    static bool rotary_candidate(const ggml_tensor* dst, void* data, bool key_only = false) {
         SDSageAttentionParams params;
-        if (dst->op != GGML_OP_CUSTOM || !sd_ggml_sage_attn_describe(dst, &params) || sage_kernel(params.mode, data) != sage::Kernel::FP8 ||
-            !sage_supports(nullptr, dst, data))
+        if (dst->op != GGML_OP_CUSTOM || !sd_ggml_sage_attn_describe(dst, &params) || !sage_supports(nullptr, dst, data))
             return false;
-        auto p = sage_problem(dst, params);
-        if (p.lq < 512 || p.lq > 16384 || p.lk > 16384 || !sage::use_fp8_packing<128>(p, (p.lk + 63) / 64 * 64))
+        const auto mode = sage_kernel(params.mode, data);
+        const auto p    = sage_problem(dst, params);
+        if (mode == sage::Kernel::FP8) {
+            if (key_only || p.lq < 512 || p.lq > 16384 || p.lk > 16384 || !sage::use_fp8_packing<128>(p, (p.lk + 63) / 64 * 64))
+                return false;
+        } else if (p.dim != sage::rotary_dim || sage::padded_queries(p.lq) / sage::rotary_rows > max_grid_yz || sage::padded_keys(p.lk) / sage::rotary_rows > max_grid_yz) {
             return false;
+        }
         for (int i = 0; i < 2; ++i) {
             const auto* view = dst->src[i];
             const auto* rope = view->src[0];
@@ -82,7 +86,7 @@ namespace sd_hip {
             int32_t interleaved;
             std::memcpy(&interleaved, ggml_ext_op_attributes(rope), sizeof(interleaved));
             if (interleaved || mul->op != GGML_OP_MUL || !mul->src[0] || !rope_fusion_supports(mul->src[0], mul, rope) ||
-                mul->ne[0] != 128 || mul->ne[1] != view->ne[2] || mul->ne[2] != view->ne[1] || mul->ne[3] != view->ne[3])
+                mul->ne[0] != sage::rotary_dim || mul->ne[1] != view->ne[2] || mul->ne[2] != view->ne[1] || mul->ne[3] != view->ne[3])
                 return false;
         }
         return true;
@@ -116,21 +120,27 @@ namespace sd_hip {
     }
 
     static int rotary_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void* data) {
-        auto* g = const_cast<ggml_cgraph*>(graph);
-        if (first + 8 >= ggml_graph_n_nodes(g))
-            return 0;
-        auto* dst = ggml_graph_node(g, first + 8);
-        if (!rotary_candidate(dst, data))
-            return 0;
-        for (int i = 0; i < 2; ++i) {
-            const auto* node = dst->src[i];
+        auto* g    = const_cast<ggml_cgraph*>(graph);
+        auto chain = [&](int start, const ggml_tensor* node) {
             for (int j = 3; j >= 0; --j) {
-                if (ggml_graph_node(g, first + 4 * i + j) != node)
-                    return 0;
+                if (ggml_graph_node(g, start + j) != node)
+                    return false;
                 node = node->src[0];
             }
+            return true;
+        };
+        if (first + 8 < ggml_graph_n_nodes(g)) {
+            const auto* dst = ggml_graph_node(g, first + 8);
+            if (rotary_candidate(dst, data) && chain(first, dst->src[0]) && chain(first + 4, dst->src[1]))
+                return 9;
         }
-        return 9;
+        // A position reshape can interrupt Q while K still has a complete chain.
+        if (first + 4 < ggml_graph_n_nodes(g)) {
+            const auto* dst = ggml_graph_node(g, first + 4);
+            if (rotary_candidate(dst, data, true) && chain(first, dst->src[1]))
+                return 5;
+        }
+        return 0;
     }
 
     static sage::RotaryInput rotary_input(ggml_tensor* const* nodes) {
@@ -160,12 +170,19 @@ namespace sd_hip {
         const auto p      = sage_problem(nodes[count - 1], params);
         const auto stream = static_cast<hipStream_t>(context.stream);
         sage::Workspace w(p, kernel, static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace)));
-        if (count == 9)
-            sage::launch_rotary(stream, p, w, rotary_input(nodes), rotary_input(nodes + 4));
-        else if (p.dim <= 64)
-            sage::launch<64>(stream, p, w, kernel);
+        if (count == 9 || count == 5) {
+            const auto q = count == 9 ? rotary_input(nodes) : sage::RotaryInput{};
+            const auto k = rotary_input(nodes + count - 5);
+            if (kernel == sage::Kernel::INT8)
+                sage::launch_rotary<sage::Kernel::INT8>(stream, p, w, q, k);
+            else if (kernel == sage::Kernel::FP16)
+                sage::launch_rotary<sage::Kernel::FP16>(stream, p, w, q, k);
+            else
+                sage::launch_rotary<sage::Kernel::FP8>(stream, p, w, q, k);
+        } else if (p.dim <= sage::small_dim)
+            sage::launch<sage::small_dim>(stream, p, w, kernel);
         else
-            sage::launch<128>(stream, p, w, kernel);
+            sage::launch<sage::large_dim>(stream, p, w, kernel);
         return hipGetLastError() == hipSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
@@ -173,7 +190,7 @@ namespace sd_hip {
         const auto info = cuda_device_info(device);
         int previous;
         hipDeviceProp_t properties{};
-        if (info.device < 0 || hipGetDeviceProperties(&properties, info.device) != hipSuccess || properties.warpSize != 32 ||
+        if (info.device < 0 || hipGetDeviceProperties(&properties, info.device) != hipSuccess || properties.warpSize != wave32::lanes ||
             hipGetDevice(&previous) != hipSuccess || hipSetDevice(info.device) != hipSuccess)
             return;
         int version       = 0;
@@ -194,8 +211,8 @@ namespace sd_hip {
         desc.user_data            = &versions[version - 1];
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
         const char* disabled = std::getenv("GGML_CUDA_DISABLE_FUSION");
-        if (version == 2 && (!disabled || std::atoi(disabled) == 0)) {
-            desc.name      = "sd.rms_rope_sage2.hip.v1";
+        if (!disabled || std::atoi(disabled) == 0) {
+            desc.name      = "sd.rms_rope_sage.hip.v2";
             desc.op        = GGML_OP_RMS_NORM;
             desc.custom_op = nullptr;
             desc.priority  = 300;

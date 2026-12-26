@@ -121,7 +121,6 @@ model and sampler. A Web UI recipe can supply its own defaults.
   scheduler.
 - AYS has reference schedules for SD 1.x, SDXL, and SVD. It is not designed for
   SD 2.x or other model families.
-- GITS requires at least two steps.
 - Model-specific schedules should follow the matching guide, such as
   [FLUX.2](../models/flux2.md), [LTX-2](../models/ltx2.md),
   [Ideogram4](../models/ideogram4.md), or [LLaDA-Image](../models/llada_image.md).

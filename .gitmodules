@@ -13,3 +13,6 @@
 [submodule "thirdparty/cutlass"]
 	path = thirdparty/cutlass
 	url = https://github.com/NVIDIA/cutlass.git
+[submodule "thirdparty/opus"]
+	path = thirdparty/opus
+	url = https://github.com/xiph/opus.git

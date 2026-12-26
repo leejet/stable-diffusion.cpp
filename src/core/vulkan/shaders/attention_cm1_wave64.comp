@@ -8,12 +8,14 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-layout(local_size_x = 256) in;
+#include "wmma_layout.h"
+
+layout(local_size_x = ATTN_THREADS) in;
 layout(constant_id = 0) const uint DIM  = 128;
 layout(constant_id = 1) const uint KEYS = 64;
 
-const uint CHANNEL_TILES = DIM / 16;
-const uint KEY_TILES     = KEYS / 16;
+const uint CHANNEL_TILES = DIM / WMMA_EDGE;
+const uint KEY_TILES     = KEYS / WMMA_EDGE;
 layout(binding = 0, std430) readonly buffer Q {
     vec4 q[];
 };
@@ -23,21 +25,36 @@ layout(binding = 1, std430) readonly buffer K {
 layout(binding = 2, std430) readonly buffer V {
     uvec2 v[];
 };
-layout(binding = 3, std430) writeonly buffer D {
-    vec4 dst[];
+layout(constant_id = 2) const uint OUTPUT_TYPE = 0;
+#include "attention_output.glsl"
+#include "attention_params.h"
+layout(push_constant) uniform PushConstants {
+    Parameters p;
 };
-layout(push_constant) uniform Parameters {
-    uint queries, keys, queries_per_kv;
-    float scale;
-    uint mask_stride, mask_heads;
-    float output_scale;
+
+#define A coopmat<float16_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseB>
+#define C coopmat<float, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator>
+
+#ifdef DIRECT_K
+shared uvec2 staged_q[ATTN_ROWS * (DIM / VECTOR_COMPONENTS)];
+
+// Map the four interleaved accumulator rows to the even/odd halves of Wave32.
+uint key_index(uint row) {
+    return row % 2 + row % PARTS64 / 2 * FRAGMENT32 + row / PARTS64 * 2;
 }
-p;
 
-#define A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
-#define B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
-#define C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
-
+void load_row(out A fragment, uint offset, bool key) {
+    [[unroll]] for (uint j = 0; j < PARTS64; ++j) {
+        const uvec2 data = key ? k[offset + j] : v[offset + j];
+        [[unroll]] for (uint i = 0; i < 2; ++i) {
+            const f16vec2 pair                          = unpackFloat2x16(data[i]);
+            fragment[j * VECTOR_COMPONENTS + 2 * i]     = pair.x;
+            fragment[j * VECTOR_COMPONENTS + 2 * i + 1] = pair.y;
+        }
+    }
+}
+#else
 void load_fragment(out A fragment, uvec2 data) {
     [[unroll]] for (int i = 0; i < 2; ++i) {
         const f16vec2 pair  = unpackFloat2x16(data[i]);
@@ -45,50 +62,82 @@ void load_fragment(out A fragment, uvec2 data) {
         fragment[2 * i + 1] = pair.y;
     }
 }
+#endif
 
 void main() {
-    // Wave64 stores four consecutive channels per lane in the order 0, 8, 4, 12.
-    const uint lane      = gl_SubgroupInvocationID;
-    const uint half_tile = (lane / 16 % 2) * 2;
-    const uint part      = half_tile + lane / 32;
-    const uint head      = gl_WorkGroupID.y;
-    const uint kv        = head / p.queries_per_kv;
-    const uint start     = gl_WorkGroupID.x * 128 + gl_SubgroupID * 32;
-    const uint row0      = start + lane % 16;
+    const uint lane = gl_SubgroupInvocationID;
+#ifdef DIRECT_K
+    const uint part      = lane / WMMA_EDGE;
+    const uint wave_base = gl_SubgroupID * ATTN_ROWS64 * (DIM / VECTOR_COMPONENTS);
+#else
+    // Packed Wave64 stores four consecutive channels per lane in the order 0, 8, 4, 12.
+    const uint half_tile = (lane / WMMA_EDGE % 2) * 2;
+    const uint part      = half_tile + lane / WAVE32;
+#endif
+    const uint head    = gl_WorkGroupID.y;
+    const uint kv_head = head / p.queries_per_kv;
+    const uint kv      = packed_plane(kv_head, gl_NumWorkGroups.y / p.queries_per_kv);
+    const uint start   = gl_WorkGroupID.x * ATTN_ROWS + gl_SubgroupID * ATTN_ROWS64;
+    const uint row0    = start + lane % WMMA_EDGE;
     if (start >= p.queries)
         return;
 
     // Both query tiles reuse each K and V fragment within the subgroup.
+#ifndef DIRECT_K
     B query[2][CHANNEL_TILES];
+#endif
     C result[2][CHANNEL_TILES];
     float maximum[2], sum[2];
     [[unroll]] for (uint r = 0; r < 2; ++r) {
         maximum[r]       = -1.0 / 0.0;
         sum[r]           = 0.0;
-        const uint qbase = (head * p.queries + min(row0 + r * 16, p.queries - 1)) * (DIM / 4);
+        const uint qbase = input_row(p.q, head, min(row0 + r * WMMA_EDGE, p.queries - 1)) / VECTOR_COMPONENTS;
         [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
             result[r][d]    = C(0);
-            const vec4 data = q[qbase + d * 4 + part];
-            [[unroll]] for (int i = 0; i < 4; ++i)
+            const vec4 data = q[qbase + d * PARTS64 + part];
+#ifdef DIRECT_K
+            staged_q[wave_base + (r * WMMA_EDGE + lane % WMMA_EDGE) * (DIM / VECTOR_COMPONENTS) + d * PARTS64 + part] =
+                uvec2(packFloat2x16(f16vec2(data.xy)), packFloat2x16(f16vec2(data.zw)));
+#else
+            [[unroll]] for (int i = 0; i < FRAGMENT64; ++i)
                 query[r][d][i] = float16_t(data[i]);
+#endif
         }
     }
 
+#ifdef DIRECT_K
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+#endif
     for (uint base = 0; base < p.keys; base += KEYS) {
         const uint tile = kv * ((p.keys + KEYS - 1) / KEYS) + base / KEYS;
+#ifndef DIRECT_K
         // Add the high lane bit last to keep the packed K/V address calculation cheap on RADV.
-        const uint offset = tile * (CHANNEL_TILES * KEY_TILES * 64) + lane % 16 * 4 + half_tile + lane / 32;
+        const uint offset = tile * (CHANNEL_TILES * KEY_TILES * (WMMA_ELEMENTS / VECTOR_COMPONENTS)) + lane % WMMA_EDGE * PARTS64 + half_tile + lane / WAVE32;
+#endif
         C scores[2][KEY_TILES];
         [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
             scores[0][t] = C(0);
             scores[1][t] = C(0);
         }
         [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
+#ifdef DIRECT_K
+            B query[2];
+            [[unroll]] for (uint r = 0; r < 2; ++r)
+                coopMatLoad(query[r], staged_q, wave_base + r * WMMA_EDGE * (DIM / VECTOR_COMPONENTS) + d * PARTS64, DIM / VECTOR_COMPONENTS, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
             [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
                 A keys;
-                load_fragment(keys, k[offset + (d * KEY_TILES + t) * 64]);
+#ifdef DIRECT_K
+                const uint token = min(base + t * WMMA_EDGE + key_index(lane % WMMA_EDGE), p.keys - 1);
+                load_row(keys, input_row(p.k, kv_head, token) / VECTOR_COMPONENTS + d * PARTS64, true);
+                [[unroll]] for (uint r = 0; r < 2; ++r)
+                    scores[r][t] = coopMatMulAdd(keys, query[r], scores[r][t]);
+#else
+                load_fragment(keys, k[offset + (d * KEY_TILES + t) * (WMMA_ELEMENTS / VECTOR_COMPONENTS)]);
                 [[unroll]] for (uint r = 0; r < 2; ++r)
                     scores[r][t] = coopMatMulAdd(keys, query[r][d], scores[r][t]);
+#endif
             }
         }
 
@@ -98,19 +147,24 @@ void main() {
                 scores[r][t] *= p.scale * 1.44269504089;
             if (base + KEYS > p.keys) {
                 [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
-                    [[unroll]] for (uint i = 0; i < 4; ++i) {
-                        if (base + t * 16 + part * 4 + i >= p.keys)
+                    [[unroll]] for (uint i = 0; i < FRAGMENT64; ++i) {
+#ifdef DIRECT_K
+                        const uint index = key_index(PARTS64 * i + part);
+#else
+                        const uint index = part * FRAGMENT64 + i;
+#endif
+                        if (base + t * WMMA_EDGE + index >= p.keys)
                             scores[r][t][i] = -1.0 / 0.0;
                     }
                 }
             }
             float high = maximum[r];
             [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
-                [[unroll]] for (uint i = 0; i < 4; ++i)
+                [[unroll]] for (uint i = 0; i < FRAGMENT64; ++i)
                     high = max(high, scores[r][t][i]);
             }
-            high       = max(high, subgroupShuffle(high, lane ^ 16));
-            high       = max(high, subgroupShuffle(high, lane ^ 32));
+            high       = max(high, subgroupShuffle(high, lane ^ WMMA_EDGE));
+            high       = max(high, subgroupShuffle(high, lane ^ WAVE32));
             rescale[r] = exp2(maximum[r] - high);
             maximum[r] = high;
         }
@@ -121,18 +175,28 @@ void main() {
             [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
                 // Relay the running sum between half-waves to preserve Wave32 addition order.
                 // Lanes 0-31 add the first four terms, then lanes 32-63 complete each group of eight.
-                subtotal = subgroupShuffle(subtotal, lane ^ 32);
-                float prob[4];
-                [[unroll]] for (uint i = 0; i < 4; ++i) {
+                subtotal = subgroupShuffle(subtotal, lane ^ WAVE32);
+                float prob[FRAGMENT64];
+                [[unroll]] for (uint i = 0; i < FRAGMENT64; ++i) {
                     prob[i] = exp2(scores[r][t][i] - maximum[r]);
                     subtotal += prob[i];
+#ifdef DIRECT_K
+                    const float peer    = subgroupShuffle(prob[i], lane ^ WMMA_EDGE);
+                    const f16vec2 pair  = part % 2 == 0 ? f16vec2(prob[i], peer) : f16vec2(peer, prob[i]);
+                    const f16vec2 other = unpackFloat2x16(subgroupShuffle(packFloat2x16(pair), lane ^ WAVE32));
+                    [[unroll]] for (uint j = 0; j < 2; ++j) {
+                        probabilities[r][t][2 * i + j]              = part < 2 ? pair[j] : other[j];
+                        probabilities[r][t][2 * i + j + FRAGMENT32] = part < 2 ? other[j] : pair[j];
+                    }
+#else
                     probabilities[r][t][i] = float16_t(prob[i]);
+#endif
                 }
-                subtotal = subgroupShuffle(subtotal, lane ^ 32);
-                [[unroll]] for (uint i = 0; i < 4; ++i)
+                subtotal = subgroupShuffle(subtotal, lane ^ WAVE32);
+                [[unroll]] for (uint i = 0; i < FRAGMENT64; ++i)
                     subtotal += prob[i];
             }
-            subtotal += subgroupShuffle(subtotal, lane ^ 16);
+            subtotal += subgroupShuffle(subtotal, lane ^ WMMA_EDGE);
             sum[r] = fma(sum[r], rescale[r], subtotal);
         }
         [[unroll]] for (uint r = 0; r < 2; ++r) {
@@ -144,7 +208,13 @@ void main() {
         [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
             [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
                 A values;
-                load_fragment(values, v[offset + (d * KEY_TILES + t) * 64]);
+#ifdef DIRECT_K
+                // Transpose the 4x4 channel indices for contiguous vec4 output stores.
+                const uint channel = d * WMMA_EDGE + lane % PARTS64 * FRAGMENT64 + lane % WMMA_EDGE / PARTS64;
+                load_row(values, (tile * DIM + channel) * (KEYS / VECTOR_COMPONENTS) + t * PARTS64, false);
+#else
+                load_fragment(values, v[offset + (d * KEY_TILES + t) * (WMMA_ELEMENTS / VECTOR_COMPONENTS)]);
+#endif
                 [[unroll]] for (uint r = 0; r < 2; ++r)
                     result[r][d] = coopMatMulAdd(values, probabilities[r][t], result[r][d]);
             }
@@ -152,15 +222,15 @@ void main() {
     }
     [[unroll]] for (uint r = 0; r < 2; ++r) {
         // Only the upper half has the ordered sum. Broadcast it before any tail lanes exit.
-        sum[r]         = subgroupShuffle(sum[r], lane | 32);
-        const uint row = row0 + r * 16;
+        sum[r]         = subgroupShuffle(sum[r], lane | WAVE32);
+        const uint row = row0 + r * WMMA_EDGE;
         if (row < p.queries) {
-            const uint out_base = (row * gl_NumWorkGroups.y + head) * (DIM / 4) + part;
+            const uint out_base = ((gl_WorkGroupID.z * p.queries + row) * gl_NumWorkGroups.y + head) * (DIM / VECTOR_COMPONENTS) + part;
             [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
                 vec4 value;
-                [[unroll]] for (uint i = 0; i < 4; ++i)
+                [[unroll]] for (uint i = 0; i < FRAGMENT64; ++i)
                     value[i] = result[r][d][i];
-                dst[out_base + d * 4] = (value / sum[r]) * p.output_scale;
+                store_output(out_base + d * PARTS64, (value / sum[r]) * p.output_scale);
             }
         }
     }

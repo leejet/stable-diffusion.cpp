@@ -20,6 +20,9 @@
 #endif
 
 namespace SD_CUDA_NAMESPACE {
+    // Portable launch bound for grid.y and grid.z.
+    constexpr int max_grid_yz = 65535;
+
     static __device__ __forceinline__ int32_t cuda_dot_i8x4(int32_t a, int32_t b, int32_t acc) {
 #if defined(SD_CUDA_VENDOR_HIP) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
         return __builtin_amdgcn_sudot4(true, a, true, b, acc, false);

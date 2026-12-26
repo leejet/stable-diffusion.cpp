@@ -10,3 +10,7 @@ uint f16_rne(float v) {
     h = mix(h, 0x7e00u, a > 0x7f800000u);
     return h | ((bits >> 16) & 0x8000u);
 }
+
+uvec2 pack_f16_rne(vec4 v) {
+    return uvec2(f16_rne(v.x) | (f16_rne(v.y) << 16), f16_rne(v.z) | (f16_rne(v.w) << 16));
+}

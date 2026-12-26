@@ -194,10 +194,15 @@ namespace sd_i8_cutlass {
         }
     };
 
-    static __global__ void pair_scales(const float* src, const float* up, float* dst, int n) {
+    template <bool Bias>
+    static __global__ void pair_scales(const float* src, const float* up, float* dst, int n, const float* bias) {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
-        if (i < n)
-            dst[i] = up ? (i % 2 ? up[i / 2] : src[i / 2]) : src[i / 2 + (i % 2) * (n / 2)];
+        if (i >= n)
+            return;
+        const int col = i / 2 + (i % 2) * (n / 2);
+        dst[i]        = up ? (i % 2 ? up[i / 2] : src[i / 2]) : src[col];
+        if constexpr (Bias)
+            dst[size_t(n) + i] = bias[col];
     }
 
     template <class Fragment>
@@ -256,10 +261,10 @@ namespace sd_i8_cutlass {
             std::conditional_t<PackedW4, cutlass::arch::OpMultiplyAddMixedInputUpcast, cutlass::arch::OpMultiplyAddSaturate>>::GemmKernel;
         using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
     };
-    template <class Config, bool StreamK, bool Split = false>
+    template <class Config, bool StreamK, bool Split = false, bool Bias = false>
     struct GatedTypes {
         static constexpr bool kSplit = Split;
-        static constexpr bool kBias  = false;
+        static constexpr bool kBias  = Bias;
         static constexpr bool kGated = true;
         using Weight                 = int8_t;
         using Tile                   = typename Config::Tile;
@@ -271,8 +276,10 @@ namespace sd_i8_cutlass {
         using Mul                    = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiplies, float, float, cutlass::FloatRoundStyle::round_to_nearest>;
         using ScaleX                 = cutlass::epilogue::threadblock::Sm80EVT<Mul, cutlass::epilogue::threadblock::VisitorAccFetch, Col>;
         using ScaleW                 = cutlass::epilogue::threadblock::Sm80EVT<Mul, ScaleX, Row>;
+        using Add                    = cutlass::epilogue::threadblock::VisitorCompute<AddBias, float, float, cutlass::FloatRoundStyle::round_to_nearest>;
+        using Biased                 = cutlass::epilogue::threadblock::Sm80EVT<Add, ScaleW, Row>;
         using Store                  = GatedStore<Map>;
-        using Epilogue               = cutlass::epilogue::threadblock::Sm80EVT<Store, ScaleW>;
+        using Epilogue               = cutlass::epilogue::threadblock::Sm80EVT<Store, std::conditional_t<kBias, Biased, ScaleW>>;
         using GemmBase               = typename cutlass::gemm::kernel::DefaultGemmUniversal<int8_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 16, int8_t, cutlass::layout::ColumnMajor, cutlass::ComplexTransform::kNone, 16, float, cutlass::layout::RowMajor, int, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80, Tile, Warp, cutlass::gemm::GemmShape<16, 8, 32>, cutlass::epilogue::thread::LinearCombination<float, 4, int, float>, Swizzle, Config::kStages, cutlass::arch::OpMultiplyAddSaturate, cutlass::gemm::SharedMemoryClearOption::kNone, false, false, false, cutlass::layout::NoPermute, cutlass::layout::NoPermute, WeightLayout>::GemmKernel;
         using VisitorEpilogue        = cutlass::epilogue::threadblock::EpilogueWithVisitorCallbacks<typename GemmBase::Epilogue, Epilogue, 1>;
         using BaseMma                = typename GemmBase::Mma;
@@ -321,7 +328,9 @@ namespace sd_i8_cutlass {
     static typename Types::Gemm::Arguments arguments(const Plan& p, const int8_t* x, const int8_t* w, const float* xs, const float* ws, float* out, const float* bias) {
         typename Types::ScaleW::Arguments scales = {{{}, {xs, 0.f, {}}, {}}, {ws, 0.f, {}}, {}};
         typename Types::Epilogue::Arguments epilogue;
-        if constexpr (Types::kBias) {
+        if constexpr (Types::kGated && Types::kBias) {
+            epilogue = {{scales, {bias, -0.f, {}}, {}}, {{out, {p.n, cute::_1{}, p.rows * p.n}}, p.activation == SDI8GemmActivation::Situ}};
+        } else if constexpr (Types::kBias) {
             // A negative zero default preserves signed-zero outputs.
             epilogue = {{scales, {bias, -0.f, {}}, {}}, {out, {p.output_stride, cute::_1{}, p.rows * p.output_stride}}};
         } else if constexpr (Types::kGated) {
@@ -339,7 +348,12 @@ namespace sd_i8_cutlass {
             16)
             return GGML_STATUS_FAILED;
         auto* paired = static_cast<float*>(scratch);
-        auto args    = arguments<Types>(p, x, w, xs, p.activation != SDI8GemmActivation::None ? paired : ws, out, bias);
+        if constexpr (Types::kGated) {
+            if (!paired || Types::kBias != (bias != nullptr))
+                return GGML_STATUS_FAILED;
+        }
+        auto args = arguments<Types>(p, x, w, xs, Types::kGated ? paired : ws, out,
+                                     Types::kGated && Types::kBias ? paired + p.n : bias);
         if (Kernel::can_implement(args) != cutlass::Status::kSuccess)
             return GGML_STATUS_FAILED;
         if (!p.occupancy) {
@@ -365,8 +379,9 @@ namespace sd_i8_cutlass {
         }
         if (params.get_workspace_size() > p.kernel_bytes)
             return GGML_STATUS_FAILED;
-        if (p.activation != SDI8GemmActivation::None) {
-            pair_scales<<<unsigned((p.n + 255) / 256), 256, 0, stream>>>(ws, up_scales, paired, int(p.n));
+        if constexpr (Types::kGated) {
+            constexpr unsigned threads = 256;
+            pair_scales<Types::kBias><<<unsigned((p.n + threads - 1) / threads), threads, 0, stream>>>(ws, up_scales, paired, int(p.n), bias);
             if (cudaGetLastError() != cudaSuccess)
                 return GGML_STATUS_FAILED;
         }
@@ -392,8 +407,9 @@ namespace sd_i8_cutlass {
                 return false;
             bytes = std::max(bytes, params.get_workspace_size());
         }
-        p.kernel_bytes   = bytes;
-        p.scratch_offset = p.activation != SDI8GemmActivation::None ? (size_t(p.n) * sizeof(float) + 255) / 256 * 256 : 0;
+        p.kernel_bytes = bytes;
+        // Gated N is a multiple of 256, so the paired arrays preserve workspace alignment.
+        p.scratch_offset = Types::kGated ? size_t(p.n) * sizeof(float) * (Types::kBias ? 2 : 1) : 0;
         p.launch         = launch<Types>;
         return true;
     }
@@ -403,6 +419,8 @@ namespace sd_i8_cutlass {
             return configure_kernel<DenseTypes<Config, false, true>>(p);
         if (p.split)
             return p.rows >= 8192 ? configure_kernel<GatedTypes<Config, true, true>>(p) : configure_kernel<GatedTypes<Config, false, true>>(p);
+        if (p.activation == SDI8GemmActivation::SwigluBias)
+            return p.rows >= 8192 ? configure_kernel<GatedTypes<Config, true, false, true>>(p) : configure_kernel<GatedTypes<Config, false, false, true>>(p);
         if (p.activation != SDI8GemmActivation::None)
             return p.rows >= 8192 ? configure_kernel<GatedTypes<Config, true>>(p) : configure_kernel<GatedTypes<Config, false>>(p);
         return p.rows >= 8192 ? configure_kernel<DenseTypes<Config, true>>(p) : configure_kernel<DenseTypes<Config, false>>(p);
@@ -436,6 +454,8 @@ namespace sd_i8_cutlass {
             p.k >= 16 * Wide::Tile::kK && p.n >= 2 * p.k && p.n >= 8 * Wide::kBand * Wide::Tile::kN &&
             full_waves(p, 1)) {
             if (p.activation == SDI8GemmActivation::None && configure_wide<DenseTypes<Wide, false>>(p))
+                return true;
+            if (p.activation == SDI8GemmActivation::SwigluBias && configure_wide<GatedTypes<Wide, false, false, true>>(p))
                 return true;
             if (p.activation == SDI8GemmActivation::Swiglu && configure_wide<GatedTypes<Wide, false>>(p))
                 return true;
@@ -506,7 +526,7 @@ SDI8CudaGemmPlan* sd_cuda_i8_gemm_prepare_split(ggml_backend_dev_t device, int64
     return prepare_gemm(device, rows, 2 * n, k, SDI8GemmActivation::Swiglu, workspace, false, true, 2 * n);
 }
 ggml_status sd_cuda_i8_gemm_execute(SDI8CudaGemmPlan* plan, const int8_t* x, const int8_t* w, const float* xs, const float* ws, float* out, void* scratch, cudaStream_t stream, const float* bias) {
-    if (bias && (plan->activation != SDI8GemmActivation::None || plan->packed_w4))
+    if (bias && (plan->packed_w4 || plan->split))
         return GGML_STATUS_FAILED;
     return plan->launch(*plan, x, w, xs, ws, out, scratch, stream, nullptr, nullptr, bias);
 }

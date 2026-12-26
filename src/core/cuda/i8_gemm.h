@@ -5,6 +5,7 @@
 struct SDI8CudaGemmPlan;
 enum class SDI8GemmActivation { None,
                                 Swiglu,
+                                SwigluBias,
                                 Situ };
 SDI8CudaGemmPlan* sd_cuda_i8_gemm_prepare(ggml_backend_dev_t device, int64_t rows, int64_t n, int64_t k, SDI8GemmActivation activation, size_t* workspace, bool packed_w4 = false);
 SDI8CudaGemmPlan* sd_cuda_i8_gemm_prepare_strided(ggml_backend_dev_t device, int64_t rows, int64_t n, int64_t k, int64_t output_stride, size_t* workspace);

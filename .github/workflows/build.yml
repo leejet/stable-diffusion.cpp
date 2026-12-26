@@ -129,6 +129,7 @@ jobs:
           cp LICENSE ./build/bin/stable-diffusion.cpp.txt
           cp thirdparty/libwebm/LICENSE.TXT ./build/bin/libwebm.txt
           cp thirdparty/libwebp/COPYING ./build/bin/libwebp.txt
+          cp thirdparty/opus/COPYING ./build/bin/opus.txt
           cp /usr/share/doc/libssl-dev/copyright ./build/bin/openssl.txt
           chmod +x start-server.sh
           zip -j sd-${{ env.BRANCH_NAME }}-${{ steps.commit.outputs.short }}-bin-${{ steps.system-info.outputs.OS_TYPE }}-${{ steps.system-info.outputs.OS_NAME }}-${{ steps.system-info.outputs.OS_VERSION }}-${{ steps.system-info.outputs.CPU_ARCH }}.zip ./build/bin/* ./start-server.sh ./start-server.bat
@@ -177,7 +178,7 @@ jobs:
             -DVulkan_GLSLC_EXECUTABLE="$RUNNER_TEMP/glslc" \
             -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE
           cmake --build . --config Release
-          bash ../scripts/ci-vulkan.sh check . bin/libggml-vulkan.so
+          bash ../scripts/ci-vulkan.sh check . bin/libstable-diffusion.so bin/libggml-vulkan.so
 
       - name: Get commit hash
         id: commit
@@ -201,6 +202,7 @@ jobs:
           cp LICENSE ./build/bin/stable-diffusion.cpp.txt
           cp thirdparty/libwebm/LICENSE.TXT ./build/bin/libwebm.txt
           cp thirdparty/libwebp/COPYING ./build/bin/libwebp.txt
+          cp thirdparty/opus/COPYING ./build/bin/opus.txt
           cp /usr/share/doc/libssl-dev/copyright ./build/bin/openssl.txt
           chmod +x start-server.sh
           zip -j sd-${{ env.BRANCH_NAME }}-${{ steps.commit.outputs.short }}-bin-${{ steps.system-info.outputs.OS_TYPE }}-${{ steps.system-info.outputs.OS_NAME }}-${{ steps.system-info.outputs.OS_VERSION }}-${{ steps.system-info.outputs.CPU_ARCH }}-vulkan.zip ./build/bin/* ./start-server.sh ./start-server.bat
@@ -250,7 +252,7 @@ jobs:
         with:
           cuda: "12.8.1"
           method: "network"
-          sub-packages: '["nvcc", "cudart-dev"]'
+          sub-packages: '["nvcc", "cudart-dev", "nvml-dev"]'
           non-cuda-sub-packages: '["libcublas-dev"]'
 
       - name: ccache
@@ -320,6 +322,7 @@ jobs:
           cp LICENSE ./build/bin/stable-diffusion.cpp.txt
           cp thirdparty/libwebm/LICENSE.TXT ./build/bin/libwebm.txt
           cp thirdparty/libwebp/COPYING ./build/bin/libwebp.txt
+          cp thirdparty/opus/COPYING ./build/bin/opus.txt
           cp /usr/share/doc/libssl-dev/copyright ./build/bin/openssl.txt
           cp thirdparty/cutlass/LICENSE.txt ./build/bin/cutlass.txt
           cuda_lib_dir=""
@@ -559,6 +562,7 @@ jobs:
           cp LICENSE ./build/bin/stable-diffusion.cpp.txt
           cp thirdparty/libwebm/LICENSE.TXT ./build/bin/libwebm.txt
           cp thirdparty/libwebp/COPYING ./build/bin/libwebp.txt
+          cp thirdparty/opus/COPYING ./build/bin/opus.txt
           cp ./build/boringssl.txt ./build/bin/
           chmod +x start-server.sh
           zip -j sd-${{ env.BRANCH_NAME }}-${{ steps.commit.outputs.short }}-bin-${{ steps.system-info.outputs.OS_TYPE }}-${{ steps.system-info.outputs.OS_NAME }}-${{ steps.system-info.outputs.OS_VERSION }}-${{ steps.system-info.outputs.CPU_ARCH }}.zip ./build/bin/* ./start-server.sh ./start-server.bat
@@ -610,7 +614,7 @@ jobs:
         with:
           cuda: "12.8.1"
           method: "network"
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvml_dev", "thrust", "visual_studio_integration"]'
 
       - name: Install Windows ccache
         if: matrix.build == 'cuda12'
@@ -671,7 +675,7 @@ jobs:
       - name: Verify Vulkan BF16 shaders
         if: ${{ matrix.build == 'vulkan' }}
         shell: bash
-        run: bash scripts/ci-vulkan.sh check build build/bin/ggml-vulkan.dll
+        run: bash scripts/ci-vulkan.sh check build build/bin/stable-diffusion.dll build/bin/ggml-vulkan.dll
 
       - name: Get commit hash
         id: commit
@@ -700,6 +704,7 @@ jobs:
           $binPath = Split-Path -Parent $filePath
           Copy-Item thirdparty/libwebm/LICENSE.TXT (Join-Path $binPath 'libwebm.txt')
           Copy-Item thirdparty/libwebp/COPYING (Join-Path $binPath 'libwebp.txt')
+          Copy-Item thirdparty/opus/COPYING (Join-Path $binPath 'opus.txt')
           Copy-Item .\build\boringssl.txt $binPath
           if ("${{ matrix.build }}" -eq "cuda12") {
             Copy-Item thirdparty/cutlass/LICENSE.txt (Join-Path $binPath 'cutlass.txt')
@@ -871,6 +876,7 @@ jobs:
           Copy-Item LICENSE .\build\bin\stable-diffusion.cpp.txt
           Copy-Item thirdparty/libwebm/LICENSE.TXT .\build\bin\libwebm.txt
           Copy-Item thirdparty/libwebp/COPYING .\build\bin\libwebp.txt
+          Copy-Item thirdparty/opus/COPYING .\build\bin\opus.txt
           Copy-Item .\build\boringssl.txt .\build\bin\
           7z a sd-${{ env.BRANCH_NAME }}-${{ steps.commit.outputs.short }}-bin-win-rocm-${{ env.ROCM_VERSION }}-x64.zip .\build\bin\* .\start-server.sh .\start-server.bat
 
@@ -1049,6 +1055,7 @@ jobs:
           cp LICENSE ./build/bin/stable-diffusion.cpp.txt
           cp thirdparty/libwebm/LICENSE.TXT ./build/bin/libwebm.txt
           cp thirdparty/libwebp/COPYING ./build/bin/libwebp.txt
+          cp thirdparty/opus/COPYING ./build/bin/opus.txt
           cp /usr/share/doc/libssl-dev/copyright ./build/bin/openssl.txt
           chmod +x start-server.sh
           zip -y -r sd-${{ env.BRANCH_NAME }}-${{ steps.commit.outputs.short }}-bin-${{ steps.system-info.outputs.OS_TYPE }}-Ubuntu-${{ env.UBUNTU_VERSION }}-${{ steps.system-info.outputs.CPU_ARCH }}-rocm-${{ matrix.ROCM_VERSION }}.zip ./build/bin ./start-server.sh ./start-server.bat

@@ -1,7 +1,9 @@
 #define SD_CUDA_VENDOR_HIP 1
 #include <algorithm>
 #include "core/ggml_compat.h"
+#include "hip_attention.cuh"
 #include "hip_wmma_layout.cuh"
+#include "hip_wmma_wave32.cuh"
 
 #include <climits>
 #include <cmath>
@@ -11,14 +13,25 @@
 #include <unordered_set>
 
 namespace sd_hip {
-    static constexpr int WAVE_SIZE = 32;
-    static constexpr int WMMA_TILE = 16;
+    static constexpr int WAVE_SIZE           = wave32::lanes;
+    static constexpr int WMMA_TILE           = wave32::tile;
+    static constexpr int vector_width        = wave32::outputs;
+    static constexpr int pack_side           = WAVE_SIZE;
+    static constexpr int pack_waves          = 2 * (pack_side / WMMA_TILE) * (pack_side / WMMA_TILE);
+    static constexpr int pack_threads        = pack_waves * WAVE_SIZE;
+    static constexpr int max_packed_channels = 128;
+    static_assert(pack_side == 2 * WMMA_TILE && pack_side % pack_waves == 0);
+
+    static constexpr bool packable(int64_t channels) {
+        return channels <= max_packed_channels && channels % pack_side == 0;
+    }
 
     template <int HeadDim>
     struct AttentionTile {
         static constexpr int channels    = (HeadDim + WMMA_TILE - 1) / WMMA_TILE * WMMA_TILE;
-        static constexpr int keys        = HeadDim > 128 ? 32 : 64;
-        static constexpr int query_waves = HeadDim > 128 ? 4 : 8;
+        static constexpr bool wide_head  = HeadDim > 128;
+        static constexpr int keys        = wide_head ? 32 : 64;
+        static constexpr int query_waves = wide_head ? 4 : 8;
         static constexpr int queries     = query_waves * WMMA_TILE;
     };
 
@@ -29,21 +42,21 @@ namespace sd_hip {
 #endif
 
 #if defined(SD_HIP_ATTN_WMMA_128B) || defined(SD_HIP_ATTN_WMMA_256B)
-    using Half8       = _Float16 __attribute__((ext_vector_type(8)));
-    using Accumulator = float __attribute__((ext_vector_type(8)));
+    using Half8       = _Float16 __attribute__((ext_vector_type(vector_width)));
+    using Accumulator = float __attribute__((ext_vector_type(vector_width)));
 #ifdef SD_HIP_ATTN_WMMA_256B
-    using HalfFragment                     = _Float16 __attribute__((ext_vector_type(16)));
+    using HalfFragment                     = _Float16 __attribute__((ext_vector_type(WMMA_TILE)));
     static constexpr bool replicate_inputs = true;
 #else
     using HalfFragment                     = Half8;
     static constexpr bool replicate_inputs = false;
 #endif
 
-    static __device__ __forceinline__ HalfFragment load_fragment(const _Float16* ptr) {
+    static __device__ __forceinline__ HalfFragment load_fragment(const _Float16* ptr, [[maybe_unused]] int stride = vector_width) {
         const auto low = *reinterpret_cast<const Half8*>(ptr);
 #ifdef SD_HIP_ATTN_WMMA_256B
         // LDS rows are only 16-byte aligned, including when the fragment spans 32 bytes.
-        const auto high = *reinterpret_cast<const Half8*>(ptr + 8);
+        const auto high = *reinterpret_cast<const Half8*>(ptr + stride);
         return __builtin_shufflevector(low, high, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
 #else
         return low;
@@ -59,90 +72,91 @@ namespace sd_hip {
     }
 #endif
 
-    struct AttentionInput {
-        const void* data;
-        size_t token_stride;
-        size_t head_stride;
-        size_t batch_stride;
-
-        template <typename T>
-        __device__ const T* head(int index, int batch) const {
-            return reinterpret_cast<const T*>(static_cast<const char*>(data) + index * head_stride + batch * batch_stride);
-        }
-    };
-
-    template <int HeadDim>
-    static __global__ void pack_attention_values(AttentionInput value, _Float16* packed, int keys) {
+    template <int HeadDim, typename Value = _Float16>
+    static __global__ void pack_attention_values(AttentionInput value, _Float16* packed, int keys, [[maybe_unused]] bool direct_k, float scale = 1.f) {
         constexpr int channels      = AttentionTile<HeadDim>::channels;
         constexpr int key_tile      = AttentionTile<HeadDim>::keys;
-        constexpr int channel_tiles = (HeadDim + 31) / 32;
+        constexpr int channel_tiles = (HeadDim + pack_side - 1) / pack_side;
         // Each block transposes a 32x32 tile. The extra column avoids LDS bank conflicts.
-        __shared__ _Float16 tile[32][33];
+        __shared__ _Float16 tile[pack_side][pack_side + 1];
         const int head         = blockIdx.y;
         const int batch        = blockIdx.z;
-        const int token        = (blockIdx.x / channel_tiles) * 32;
-        const int channel      = (blockIdx.x % channel_tiles) * 32;
+        const int token        = (blockIdx.x / channel_tiles) * pack_side;
+        const int channel      = (blockIdx.x % channel_tiles) * pack_side;
         const int x            = threadIdx.x;
         const int y            = threadIdx.y;
-        const auto* input      = value.head<_Float16>(head, batch);
-        const size_t stride    = value.token_stride / sizeof(_Float16);
+        const auto* input      = value.head<Value>(head, batch);
+        const size_t stride    = value.token_stride / sizeof(Value);
         const size_t head_size = ((size_t(keys) + key_tile - 1) / key_tile) * key_tile * channels;
         auto* output           = packed + (size_t(batch) * gridDim.y + head) * head_size +
                                  size_t(token / key_tile) * key_tile * channels + channel * key_tile + token % key_tile;
 #pragma unroll
-        for (int row = y; row < 32; row += 8) {
-            tile[row][x] = token + row < keys && channel + x < HeadDim ? input[(token + row) * stride + channel + x] : _Float16(0);
+        for (int row = y; row < pack_side; row += pack_waves) {
+            Value val = token + row < keys && channel + x < HeadDim ? input[(token + row) * stride + channel + x] : Value(0);
+            if constexpr (sizeof(Value) == sizeof(float))
+                val = __fmul_rn(val, scale);
+            tile[row][x] = _Float16(val);
         }
         __syncthreads();
 #pragma unroll
-        for (int row = y; row < 32; row += 8) {
+        for (int row = y; row < pack_side; row += pack_waves) {
+            int src = row;
+#ifdef SD_HIP_ATTN_WMMA_256B
+            // Wave64 DirectK selects its own V rows from the natural layout.
+            if (!direct_k)
+                src = wave32::half_wave_index(row);
+#endif
             if (channel + row < channels)
-                output[row * key_tile + x] = tile[x][row];
+                output[row * key_tile + x] = tile[x][src];
         }
     }
 
-    // Pack each WMMA operand in lane order. The two half waves read
-    // different halves of the same 16 rows on RDNA4.
+    // Store each 16x16 tile once. gfx12 splits it across half-waves, gfx11 reads both halves.
     template <int HeadDim, typename Value = _Float16>
     static __global__ void pack_attention_kv(AttentionInput key, AttentionInput value, _Float16* packed, int keys, float scale) {
-        using Vector       = _Float16 __attribute__((ext_vector_type(8)));
+        using Vector       = _Float16 __attribute__((ext_vector_type(vector_width)));
         constexpr int tile = AttentionTile<HeadDim>::keys;
-        __shared__ _Float16 transposed[32][33];
-        const int group = blockIdx.y * (gridDim.x / (HeadDim / 32)) + blockIdx.x / (HeadDim / 32);
-        const int head  = sizeof(Value) == 4 ? group % gridDim.y : blockIdx.y;
+        __shared__ _Float16 transposed[pack_side][pack_side + 1];
+        const int group = blockIdx.y * (gridDim.x / (HeadDim / pack_side)) + blockIdx.x / (HeadDim / pack_side);
+        const int head  = sizeof(Value) == sizeof(float) ? group % gridDim.y : blockIdx.y;
         const int batch = blockIdx.z;
-        const int row0  = (sizeof(Value) == 4 ? group / gridDim.y : blockIdx.x / (HeadDim / 32)) * 32;
-        const int col0  = blockIdx.x % (HeadDim / 32) * 32;
+        const int row0  = (sizeof(Value) == sizeof(float) ? group / gridDim.y : blockIdx.x / (HeadDim / pack_side)) * pack_side;
+        const int col0  = blockIdx.x % (HeadDim / pack_side) * pack_side;
         const int lane = threadIdx.x % WAVE_SIZE, wave = threadIdx.x / WAVE_SIZE;
-        const size_t head_size = ((size_t(keys) + tile - 1) / tile) * tile * HeadDim / 8;
-        const size_t offset    = (size_t(batch) * gridDim.y + head) * head_size + size_t(row0 / tile) * tile * HeadDim / 8;
+        const size_t head_size = ((size_t(keys) + tile - 1) / tile) * tile * HeadDim / vector_width;
+        const size_t offset    = (size_t(batch) * gridDim.y + head) * head_size + size_t(row0 / tile) * tile * HeadDim / vector_width;
         auto* out_k            = reinterpret_cast<Vector*>(packed) + offset;
         auto* out_v            = out_k + head_size * gridDim.y * gridDim.z;
         const auto* k          = key.head<_Float16>(head, batch);
         const auto* v          = value.head<Value>(head, batch);
-        const int row          = wave / 2 % 2 * 16 + lane % 16;
-        const int col          = wave % 2 * 16 + lane / 16 * 8;
+        const int row          = wave / 2 % 2 * WMMA_TILE + lane % WMMA_TILE;
+        const int col          = wave % 2 * WMMA_TILE + lane / WMMA_TILE * vector_width;
         const int row_index    = row0 + row;
         const int col_index    = col0 + col;
-        const int t            = (row0 % tile + row) / 16;
-        const int d            = col_index / 16;
-        const int index        = (d * (tile / 16) + t) * WAVE_SIZE + lane;
-        if (wave < 4) {
-            out_k[index] = row_index < keys ? *reinterpret_cast<const Vector*>(k + row_index * (key.token_stride / 2) + col_index) : Vector{};
+        const int t            = (row0 % tile + row) / WMMA_TILE;
+        const int d            = col_index / WMMA_TILE;
+        const int index        = (d * (tile / WMMA_TILE) + t) * WAVE_SIZE + lane;
+        if (wave < pack_waves / 2) {
+            out_k[index] = row_index < keys ? *reinterpret_cast<const Vector*>(k + row_index * (key.token_stride / sizeof(_Float16)) + col_index) : Vector{};
         }
 #pragma unroll
-        for (int i = wave; i < 32; i += 8) {
+        for (int i = wave; i < pack_side; i += pack_waves) {
             Value val = row0 + i < keys ? v[(row0 + i) * (value.token_stride / sizeof(Value)) + col0 + lane] : Value(0);
-            if constexpr (sizeof(Value) == 4)
+            if constexpr (sizeof(Value) == sizeof(float))
                 val = __fmul_rn(val, scale);
             transposed[i][lane] = _Float16(val);
         }
         __syncthreads();
-        if (wave >= 4) {
+        if (wave >= pack_waves / 2) {
             Vector fragment;
+            int channel = lane % WMMA_TILE;
+#ifdef SD_HIP_ATTN_WMMA_256B
+            // The even/odd accumulator rows then map to contiguous output channels.
+            channel = wave32::half_wave_index(channel);
+#endif
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                fragment[i] = transposed[(t % 2) * 16 + lane / 16 * 8 + i][(d % 2) * 16 + lane % 16];
+            for (int i = 0; i < vector_width; ++i)
+                fragment[i] = transposed[(t % 2) * WMMA_TILE + lane / WMMA_TILE * vector_width + i][(d % 2) * WMMA_TILE + channel];
             out_v[index] = fragment;
         }
     }
@@ -169,8 +183,8 @@ namespace sd_hip {
         const int half           = (threadIdx.x % WAVE_SIZE) / WMMA_TILE;
         // The 256-bit operand layout duplicates both fragments across the two half-waves
         // and distributes accumulator rows as even and odd indices.
-        const int input_offset       = replicate_inputs ? 0 : half * 8;
-        const int acc_offset         = replicate_inputs ? half : half * 8;
+        const int input_offset       = replicate_inputs ? 0 : half * vector_width;
+        const int acc_offset         = replicate_inputs ? half : half * vector_width;
         constexpr int acc_stride     = replicate_inputs ? 2 : 1;
         const int wave               = threadIdx.x / WAVE_SIZE;
         const int head               = blockIdx.y;
@@ -184,14 +198,42 @@ namespace sd_hip {
         const size_t value_head_size = ((size_t(keys) + key_tile - 1) / key_tile) * key_tile * channels;
         const _Float16* v            = packed_value + (size_t(batch) * kv_heads + kv_head) * value_head_size;
 
-        __shared__ __align__(16) _Float16 k_tile[key_tile][channels + 8];
-        HalfFragment q_fragments[channels / WMMA_TILE] = {};
-        Accumulator output[channels / WMMA_TILE]       = {};
+        __shared__ __align__(16) _Float16 k_tile[key_tile][channels + vector_width];
+        // Leave 64 VGPRs for scores, operands and addressing. With replicated
+        // operands, staging Q once also avoids keeping two copies per wave.
+        constexpr int fragments       = channels / WMMA_TILE;
+        constexpr int live            = fragments * (sizeof(HalfFragment) + sizeof(Accumulator)) / sizeof(float);
+        constexpr int register_budget = 256 - 64;
+        constexpr int keep            = live <= register_budget ? fragments : (replicate_inputs ? 0 : fragments / 2);
+        constexpr int staged          = (fragments - keep) * WMMA_TILE;
+        constexpr bool wide           = fragments * sizeof(Accumulator) >= 128 * sizeof(float);
+        static_assert(!Packed || staged == 0);
+        __shared__ __align__(16) _Float16 q_tile[staged ? query_tile : 1][staged + vector_width];
+        HalfFragment q_fragments[keep ? keep : 1] = {};
+        Accumulator output[fragments]             = {};
+        if constexpr (staged) {
+            // The first K barrier also publishes the staged part of Q.
+            for (int index = threadIdx.x; index < query_tile * staged / vector_width; index += blockDim.x) {
+                const int token   = index / (staged / vector_width);
+                const int channel = index % (staged / vector_width) * vector_width;
+                const int row     = blockIdx.x * query_tile + token;
+                Half8 fragment    = {};
+                if (row < queries) {
+#pragma unroll
+                    for (int i = 0; i < vector_width; ++i) {
+                        const int c = keep * WMMA_TILE + channel + i;
+                        if (c < HeadDim)
+                            fragment[i] = q[row * q_stride + c] * scale;
+                    }
+                }
+                *reinterpret_cast<Half8*>(&q_tile[token][channel]) = fragment;
+            }
+        }
         if (q_index < queries) {
 #pragma unroll
-            for (int d = 0; d < channels / WMMA_TILE; ++d) {
+            for (int d = 0; d < keep; ++d) {
 #pragma unroll
-                for (int i = 0; i < (replicate_inputs ? 16 : 8); ++i) {
+                for (int i = 0; i < (replicate_inputs ? WMMA_TILE : vector_width); ++i) {
                     const int channel = d * WMMA_TILE + input_offset + i;
                     if (channel < HeadDim)
                         q_fragments[d][i] = q[q_index * q_stride + channel] * scale;
@@ -199,11 +241,12 @@ namespace sd_hip {
             }
         }
 
-        const auto* packed_k = Packed ? reinterpret_cast<const Half8*>(k) + threadIdx.x : nullptr;
-        const auto* packed_v = Packed ? reinterpret_cast<const Half8*>(v) + threadIdx.x : nullptr;
-        constexpr int ahead  = 2 * (key_tile / WMMA_TILE);
+        const int operand_lane = replicate_inputs ? lane : threadIdx.x;
+        const auto* packed_k   = Packed ? reinterpret_cast<const Half8*>(k) + operand_lane : nullptr;
+        const auto* packed_v   = Packed ? reinterpret_cast<const Half8*>(v) + operand_lane : nullptr;
+        constexpr int ahead    = 2 * (key_tile / WMMA_TILE);
         Half8 pending[ahead];
-        if constexpr (Packed) {
+        if constexpr (Packed && !replicate_inputs) {
 #pragma unroll
             for (int i = 0; i < ahead; ++i)
                 pending[i] = packed_k[i * WAVE_SIZE];
@@ -213,17 +256,17 @@ namespace sd_hip {
         for (int base = 0; base < keys; base += key_tile) {
             const int tile_keys = min(keys - base, key_tile);
             if constexpr (!Packed) {
-                for (int index = threadIdx.x; index < key_tile * channels / 8; index += blockDim.x) {
-                    const int token   = index / (channels / 8);
-                    const int channel = (index % (channels / 8)) * 8;
+                for (int index = threadIdx.x; index < key_tile * channels / vector_width; index += blockDim.x) {
+                    const int token   = index / (channels / vector_width);
+                    const int channel = (index % (channels / vector_width)) * vector_width;
                     Half8 k_fragment  = {};
                     if (token < tile_keys && channel < HeadDim) {
                         const auto* row = k + (base + token) * k_stride;
-                        if constexpr (HeadDim % 8 == 0) {
+                        if constexpr (HeadDim % vector_width == 0) {
                             k_fragment = *reinterpret_cast<const Half8*>(row + channel);
                         } else {
 #pragma unroll
-                            for (int i = 0; i < 8; ++i)
+                            for (int i = 0; i < vector_width; ++i)
                                 if (channel + i < HeadDim)
                                     k_fragment[i] = row[channel + i];
                         }
@@ -237,11 +280,16 @@ namespace sd_hip {
             Accumulator scores[key_tile / WMMA_TILE] = {};
 #pragma unroll
             for (int d = 0; d < channels / WMMA_TILE; ++d) {
+                if constexpr (wide) {
+                    if (d % 2 == 0)
+                        __builtin_amdgcn_sched_barrier(0);
+                }
+                const auto q_fragment = d < keep ? q_fragments[d] : load_fragment(&q_tile[wave * WMMA_TILE + lane][(d - keep) * WMMA_TILE + input_offset]);
 #pragma unroll
                 for (int t = 0; t < key_tile / WMMA_TILE; ++t) {
                     HalfFragment k_fragment;
-#ifdef SD_HIP_ATTN_WMMA_128B
                     if constexpr (Packed) {
+#ifdef SD_HIP_ATTN_WMMA_128B
                         // Limit live fragments so prefetching leaves room for the accumulators.
                         if (t == 0 && d % 2 == 0)
                             __builtin_amdgcn_sched_barrier(0);
@@ -249,12 +297,14 @@ namespace sd_hip {
                         k_fragment         = pending[i % ahead];
                         pending[i % ahead] = d + 2 < channels / WMMA_TILE ? packed_k[(i + ahead) * WAVE_SIZE]
                                                                           : packed_v[(i % ahead) * WAVE_SIZE];
-                    } else
+#else
+                        const auto* p = packed_k + (d * (key_tile / WMMA_TILE) + t) * WAVE_SIZE;
+                        k_fragment    = load_fragment(reinterpret_cast<const _Float16*>(p), WMMA_TILE * vector_width);
 #endif
-                    {
+                    } else {
                         k_fragment = load_fragment(&k_tile[t * WMMA_TILE + lane][d * WMMA_TILE + input_offset]);
                     }
-                    scores[t] = attention_wmma(k_fragment, q_fragments[d], scores[t]);
+                    scores[t] = attention_wmma(k_fragment, q_fragment, scores[t]);
                 }
             }
 
@@ -262,7 +312,7 @@ namespace sd_hip {
 #pragma unroll
                 for (int t = 0; t < key_tile / WMMA_TILE; ++t) {
 #pragma unroll
-                    for (int i = 0; i < 8; ++i)
+                    for (int i = 0; i < vector_width; ++i)
                         if (t * WMMA_TILE + acc_offset + acc_stride * i >= tile_keys)
                             scores[t][i] = -INFINITY;
                 }
@@ -271,13 +321,13 @@ namespace sd_hip {
 #pragma unroll
             for (int t = 0; t < key_tile / WMMA_TILE; ++t) {
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
+                for (int i = 0; i < vector_width; ++i) {
                     if constexpr (!Packed)
                         scores[t][i] = t * WMMA_TILE + acc_offset + acc_stride * i < tile_keys ? scores[t][i] : -INFINITY;
                     tile_max = fmaxf(tile_max, scores[t][i]);
                 }
             }
-            const float next_max = fmaxf(tile_max, cuda_shuffle_xor(tile_max, 16));
+            const float next_max = fmaxf(tile_max, cuda_shuffle_xor(tile_max, WAVE_SIZE / 2));
             const float rescale  = __expf(maximum - next_max);
             maximum              = next_max;
 #ifdef SD_HIP_ATTN_WMMA_128B
@@ -288,22 +338,16 @@ namespace sd_hip {
             HalfFragment probabilities[key_tile / WMMA_TILE];
 #pragma unroll
             for (int t = 0; t < key_tile / WMMA_TILE; ++t) {
+                Accumulator values;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
+                for (int i = 0; i < vector_width; ++i) {
                     const float p = __expf(scores[t][i] - maximum);
-                    if constexpr (replicate_inputs) {
-                        // Reassemble the 16 probabilities in key order for both
-                        // half-waves before using them as the B operand of V^T * P.
-                        const float peer            = cuda_shuffle_xor(p, WMMA_TILE);
-                        probabilities[t][2 * i]     = half == 0 ? p : peer;
-                        probabilities[t][2 * i + 1] = half == 0 ? peer : p;
-                    } else {
-                        probabilities[t][i] = p;
-                    }
+                    values[i]     = p;
                     tile_sum += p;
                 }
+                probabilities[t] = wave32::pack_probabilities<_Float16, HalfFragment>(values);
             }
-            sum = fmaf(sum, rescale, tile_sum + cuda_shuffle_xor(tile_sum, 16));
+            sum = fmaf(sum, rescale, tile_sum + cuda_shuffle_xor(tile_sum, WAVE_SIZE / 2));
             if constexpr (Packed) {
                 if (__any(rescale != 1.f)) {
 #pragma unroll
@@ -313,32 +357,38 @@ namespace sd_hip {
             }
 #pragma unroll
             for (int d = 0; d < channels / WMMA_TILE; ++d) {
+                if constexpr (wide) {
+                    if (d % 2 == 0)
+                        __builtin_amdgcn_sched_barrier(0);
+                }
                 if constexpr (!Packed)
                     output[d] *= rescale;
 #pragma unroll
                 for (int t = 0; t < key_tile / WMMA_TILE; ++t) {
                     const size_t offset = size_t(base) * channels + (d * WMMA_TILE + lane) * key_tile + t * WMMA_TILE + input_offset;
                     HalfFragment v_fragment;
-#ifdef SD_HIP_ATTN_WMMA_128B
                     if constexpr (Packed) {
+#ifdef SD_HIP_ATTN_WMMA_128B
                         if (t == 0 && d % 2 == 0)
                             __builtin_amdgcn_sched_barrier(0);
                         const int i        = d * (key_tile / WMMA_TILE) + t;
                         v_fragment         = pending[i % ahead];
-                        const auto* next_k = packed_k + (base + key_tile < keys ? key_tile * channels / 8 : 0);
+                        const auto* next_k = packed_k + (base + key_tile < keys ? key_tile * channels / vector_width : 0);
                         pending[i % ahead] = d + 2 < channels / WMMA_TILE ? packed_v[(i + ahead) * WAVE_SIZE]
                                                                           : next_k[(i % ahead) * WAVE_SIZE];
-                    } else
+#else
+                        const auto* p = packed_v + (d * (key_tile / WMMA_TILE) + t) * WAVE_SIZE;
+                        v_fragment    = load_fragment(reinterpret_cast<const _Float16*>(p), WMMA_TILE * vector_width);
 #endif
-                    {
+                    } else {
                         v_fragment = load_fragment(v + offset);
                     }
                     output[d] = attention_wmma(v_fragment, probabilities[t], output[d]);
                 }
             }
             if constexpr (Packed) {
-                packed_k += key_tile * channels / 8;
-                packed_v += key_tile * channels / 8;
+                packed_k += key_tile * channels / vector_width;
+                packed_v += key_tile * channels / vector_width;
             } else {
                 __syncthreads();
             }
@@ -350,29 +400,26 @@ namespace sd_hip {
 #pragma unroll
             for (int d = 0; d < channels / WMMA_TILE; ++d) {
                 output[d] *= inverse;
-                if constexpr (Packed)
-                    output[d] *= output_scale;
-#ifdef SD_HIP_ATTN_WMMA_128B
                 if constexpr (Packed) {
+                    output[d] *= output_scale;
                     if (projected) {
                         wmma::Block b;
 #pragma unroll
-                        for (int i = 0; i < 8; ++i)
+                        for (int i = 0; i < vector_width; ++i)
                             b[i] = fp16 ? wmma::encode<true>(output[d][i]) : wmma::encode<false>(output[d][i]);
-                        projected[wmma::panel(q_index, head * HeadDim + d * WMMA_TILE + acc_offset, gridDim.y * HeadDim)] = b;
+                        projected[wmma::panel(q_index, head * HeadDim + d * WMMA_TILE + half * vector_width, gridDim.y * HeadDim)] = b;
                         continue;
                     }
                 }
-#endif
-                if constexpr (replicate_inputs || HeadDim % 8 != 0) {
+                if constexpr (HeadDim % vector_width != 0) {
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const int channel = d * WMMA_TILE + acc_offset + acc_stride * i;
+                    for (int i = 0; i < vector_width; ++i) {
+                        const int channel = d * WMMA_TILE + half * vector_width + i;
                         if (channel < HeadDim)
                             out[channel] = output[d][i];
                     }
                 } else {
-                    const int channel = d * WMMA_TILE + acc_offset;
+                    const int channel = d * WMMA_TILE + half * vector_width;
                     if (channel < HeadDim)
                         *reinterpret_cast<Accumulator*>(out + channel) = output[d];
                 }
@@ -400,14 +447,48 @@ namespace sd_hip {
 
     // A packed operand occupies one 32-lane wave per 16x16 tile.
     // Use it only when long sequences amortize the extra K buffer.
-    static bool use_packed_kv(const ggml_tensor* q, const ggml_tensor* k, bool rdna4) {
-        return rdna4 && q->ne[0] <= 128 && q->ne[0] % 32 == 0 && q->ne[1] >= 1536 && k->ne[1] >= 1536;
+    static bool packed_shape(const ggml_tensor* q, const ggml_tensor* k) {
+        // Packing crossover measured on gfx12. See ggml_extensions.md.
+        constexpr int min_pack_tokens = 1536;
+        return packable(q->ne[0]) && q->ne[1] >= min_pack_tokens && k->ne[1] >= min_pack_tokens;
     }
 
     static constexpr int value_prefix = 3;
 
+    struct AttentionNodes {
+        enum { Attention,
+               Scale,
+               View,
+               Reshape,
+               Projection,
+               Add,
+               Count };
+        static constexpr int scaled = Scale + 1;
+
+        static bool projected(int count) {
+            return count == Count;
+        }
+    };
+
+    struct AttentionConfig {
+        bool projections;
+        Wave64Mode wave64_mode;
+
+        Wave64Mode wave64_path(const ggml_tensor* q, const ggml_tensor* k, int count) const {
+            // Sequence-length crossover measured on gfx12.
+            constexpr int min_wave64_tokens = 8192;
+            if (AttentionNodes::projected(count) || q->ne[0] != wave64::channels || q->ne[1] < min_wave64_tokens || k->ne[1] < min_wave64_tokens)
+                return Wave64Mode::Disabled;
+            return wave64_mode;
+        }
+
+        bool pack_kv(const ggml_tensor* q, const ggml_tensor* k, int count) const {
+            return packed_shape(q, k) && wave64_path(q, k, count) != Wave64Mode::DirectK;
+        }
+    };
+
     template <int HeadDim>
-    static ggml_status launch_attention(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, CUDAStream stream, bool rdna4, int count) {
+    static ggml_status launch_attention(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, CUDAStream stream, const AttentionConfig& config, int count) {
         using Tile         = AttentionTile<HeadDim>;
         const auto* values = nodes[0]->op == GGML_OP_CONT ? nodes[0]->src[0] : nullptr;
         float value_scale  = 1.f;
@@ -424,49 +505,64 @@ namespace sd_hip {
         float scale;
         std::memcpy(&scale, dst->op_params, sizeof(scale));
         auto* packed = static_cast<_Float16*>(ggml_backend_buffer_get_base(execution->workspace));
-        if constexpr (HeadDim % 32 == 0 && HeadDim <= 128) {
-            if (use_packed_kv(q, k, rdna4)) {
-                float output_scale = 1.f;
-                if (count >= 2)
-                    std::memcpy(&output_scale, nodes[1]->op_params, sizeof(output_scale));
+        static_assert(HeadDim != wave64::channels || Tile::keys == wave64::keys_per_tile);
+        const auto mode    = config.wave64_path(q, k, count);
+        float output_scale = 1.f;
+        if (count >= AttentionNodes::scaled)
+            std::memcpy(&output_scale, nodes[AttentionNodes::Scale]->op_params, sizeof(output_scale));
+        AttentionInput source = input(values ? values : v);
+        if (values)
+            std::swap(source.token_stride, source.head_stride);
+        auto* output = static_cast<float*>(nodes[count - 1]->data);
+        if constexpr (packable(HeadDim)) {
+            if (config.pack_kv(q, k, count)) {
                 const size_t head_size = ((size_t(k->ne[1]) + Tile::keys - 1) / Tile::keys) * Tile::keys * HeadDim;
                 const size_t total     = head_size * k->ne[2] * k->ne[3];
                 // Pad the entire final tile. Even masked probabilities can propagate NaNs from V.
-                const dim3 pack_grid(head_size / (32 * 32), k->ne[2], k->ne[3]);
+                const dim3 pack_grid(head_size / (pack_side * pack_side), k->ne[2], k->ne[3]);
                 if (v->type == GGML_TYPE_F32) {
-                    AttentionInput source = input(values ? values : v);
-                    if (values)
-                        std::swap(source.token_stride, source.head_stride);
-                    pack_attention_kv<HeadDim, float><<<pack_grid, 256, 0, stream>>>(input(k), source, packed, k->ne[1], value_scale);
+                    pack_attention_kv<HeadDim, float><<<pack_grid, pack_threads, 0, stream>>>(input(k), source, packed, k->ne[1], value_scale);
                 } else {
-                    pack_attention_kv<HeadDim><<<pack_grid, 256, 0, stream>>>(input(k), input(v), packed, k->ne[1], 1.f);
+                    pack_attention_kv<HeadDim><<<pack_grid, pack_threads, 0, stream>>>(input(k), input(v), packed, k->ne[1], 1.f);
                 }
                 if (cuda_last_error() != cuda_success)
                     return GGML_STATUS_FAILED;
-                const AttentionInput packed_key = {packed, 0, head_size * 2, head_size * k->ne[2] * 2};
-                const dim3 grid((q->ne[1] + 15) / 16, q->ne[2], q->ne[3]);
+                const AttentionInput packed_key = {packed, 0, head_size * sizeof(*packed), head_size * k->ne[2] * sizeof(*packed)};
+                if (mode == Wave64Mode::PackedKV)
+                    return wave64::launch(stream, mode, input(q), packed_key, packed + total, output,
+                                          q->ne[1], k->ne[1], q->ne[2], k->ne[2], q->ne[3], scale, output_scale);
+                const dim3 grid((q->ne[1] + WMMA_TILE - 1) / WMMA_TILE, q->ne[2], q->ne[3]);
                 // The projected input stays live while the weights reuse the K/V buffer.
-                const size_t offset = count == 6 ? std::max(2 * total, ggml_nbytes(nodes[4]->src[0]) / sizeof(*packed)) : 0;
-                auto* projected     = count == 6 ? reinterpret_cast<wmma::Block*>(packed + offset) : nullptr;
+                const size_t offset = AttentionNodes::projected(count) ? std::max(2 * total, ggml_nbytes(nodes[AttentionNodes::Projection]->src[0]) / sizeof(*packed)) : 0;
+                auto* projected     = AttentionNodes::projected(count) ? reinterpret_cast<wmma::Block*>(packed + offset) : nullptr;
                 wmma_attention<HeadDim, true><<<grid, WAVE_SIZE, 0, stream>>>(
-                    input(q), packed_key, packed + total, static_cast<float*>(nodes[count - 1]->data),
+                    input(q), packed_key, packed + total, output,
                     q->ne[1], k->ne[1], k->ne[2], q->ne[2] / k->ne[2], scale, output_scale, projected,
-                    projected && nodes[4]->src[0]->type == GGML_TYPE_F16);
+                    projected && nodes[AttentionNodes::Projection]->src[0]->type == GGML_TYPE_F16);
                 if (cuda_last_error() != cuda_success)
                     return GGML_STATUS_FAILED;
-                return projected ? wmma::attention_projection(stream, nodes[4], nodes[5], packed, projected)
+                return projected ? wmma::attention_projection(stream, nodes[AttentionNodes::Projection], nodes[AttentionNodes::Add], packed, projected)
                                  : GGML_STATUS_SUCCESS;
             }
         }
-        const size_t value_tiles = ((v->ne[1] + Tile::keys - 1) / Tile::keys) * (Tile::keys / 32) * ((HeadDim + 31) / 32);
+        const size_t value_tiles = ((v->ne[1] + Tile::keys - 1) / Tile::keys) * (Tile::keys / pack_side) * ((HeadDim + pack_side - 1) / pack_side);
         const dim3 pack_grid(value_tiles, v->ne[2], v->ne[3]);
-        pack_attention_values<HeadDim><<<pack_grid, dim3(32, 8), 0, stream>>>(input(v), packed, v->ne[1]);
+        const bool direct_k = mode == Wave64Mode::DirectK;
+        if (HeadDim == wave64::channels && v->type == GGML_TYPE_F32)
+            pack_attention_values<HeadDim, float><<<pack_grid, dim3(pack_side, pack_waves), 0, stream>>>(source, packed, v->ne[1], direct_k, value_scale);
+        else
+            pack_attention_values<HeadDim><<<pack_grid, dim3(pack_side, pack_waves), 0, stream>>>(source, packed, v->ne[1], direct_k);
         if (cuda_last_error() != cuda_success)
             return GGML_STATUS_FAILED;
 
+        // gfx11 reads complete K rows directly and reuses the transposed V tiles.
+        if (direct_k)
+            return wave64::launch(stream, mode, input(q), input(k), packed, output,
+                                  q->ne[1], k->ne[1], q->ne[2], k->ne[2], q->ne[3], scale, output_scale);
+
         const dim3 grid((q->ne[1] + Tile::queries - 1) / Tile::queries, q->ne[2], q->ne[3]);
         wmma_attention<HeadDim><<<grid, Tile::query_waves * WAVE_SIZE, 0, stream>>>(
-            input(q), input(k), packed, static_cast<float*>(dst->data), q->ne[1], k->ne[1], k->ne[2], q->ne[2] / k->ne[2], scale, 1.f);
+            input(q), input(k), packed, output, q->ne[1], k->ne[1], k->ne[2], q->ne[2] / k->ne[2], scale, 1.f);
         return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
@@ -475,7 +571,7 @@ namespace sd_hip {
         int channels;
         int key_tile;
         int query_tile;
-        ggml_status (*launch)(const ggml_ext_execution_context*, ggml_tensor* const*, CUDAStream, bool, int);
+        ggml_status (*launch)(const ggml_ext_execution_context*, ggml_tensor* const*, CUDAStream, const AttentionConfig&, int);
     };
 
     template <int HeadDim>
@@ -503,27 +599,28 @@ namespace sd_hip {
         return nullptr;
     }
 
-    static bool supports_attention(const ggml_tensor* dst, bool rdna4) {
-        const auto* q      = dst->src[0];
-        const auto* k      = dst->src[1];
-        const auto* v      = dst->src[2];
-        const auto* kernel = select_attention_kernel(q->ne[0]);
+    static bool supports_attention(const ggml_tensor* dst) {
+        constexpr int min_tokens = 512;
+        const auto* q            = dst->src[0];
+        const auto* k            = dst->src[1];
+        const auto* v            = dst->src[2];
+        const auto* kernel       = select_attention_kernel(q->ne[0]);
         float params[3];
         std::memcpy(params, dst->op_params, sizeof(params));
         return kernel && !dst->src[3] && !dst->src[4] && std::isfinite(params[0]) && params[1] == 0.f && params[2] == 0.f &&
                q->ne[0] == k->ne[0] && ggml_are_same_shape(k, v) &&
-               k->ne[2] > 0 && q->ne[2] % k->ne[2] == 0 && q->ne[3] == k->ne[3] && q->ne[2] <= 65535 && q->ne[3] <= 65535 &&
-               q->ne[1] >= 512 && k->ne[1] >= 512 && q->ne[1] <= INT_MAX - kernel->query_tile &&
+               k->ne[2] > 0 && q->ne[2] % k->ne[2] == 0 && q->ne[3] == k->ne[3] && q->ne[2] <= max_grid_yz && q->ne[3] <= max_grid_yz &&
+               q->ne[1] >= min_tokens && k->ne[1] >= min_tokens && q->ne[1] <= INT_MAX - kernel->query_tile &&
                k->ne[1] <= INT_MAX - kernel->key_tile &&
                attention_layout(q, GGML_TYPE_F32, sizeof(float)) &&
-               attention_layout(k, GGML_TYPE_F16, q->ne[0] % 8 == 0 ? 16 : sizeof(_Float16)) &&
+               attention_layout(k, GGML_TYPE_F16, q->ne[0] % vector_width == 0 ? vector_width * sizeof(_Float16) : sizeof(_Float16)) &&
                (attention_layout(v, GGML_TYPE_F16, sizeof(_Float16)) ||
-                (use_packed_kv(q, k, rdna4) && v->op == GGML_OP_PERMUTE && attention_layout(v, GGML_TYPE_F32, sizeof(float)))) &&
-               dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) && !dst->view_src && attention_aligned(dst, 32);
+                (packed_shape(q, k) && v->op == GGML_OP_PERMUTE && attention_layout(v, GGML_TYPE_F32, sizeof(float)))) &&
+               dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) && !dst->view_src && attention_aligned(dst, sizeof(wave32::Float8));
     }
 
-    static bool wmma_attention_supports(ggml_backend_dev_t, const ggml_tensor* dst, void* data) {
-        return supports_attention(dst, data != nullptr);
+    static bool wmma_attention_supports(ggml_backend_dev_t, const ggml_tensor* dst, void*) {
+        return supports_attention(dst);
     }
 
     static std::mutex devices_mutex;
@@ -535,40 +632,40 @@ namespace sd_hip {
             return false;
         auto candidate   = *attention;
         candidate.src[2] = values;
-        return supports_attention(&candidate, true);
+        return supports_attention(&candidate);
     }
 
     static int wmma_attention_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* data) {
         auto* g          = const_cast<ggml_cgraph*>(graph);
         const auto* attn = ggml_graph_node(g, first);
-        if (!data || first + 1 >= ggml_graph_n_nodes(g) || !wmma_attention_supports(device, attn, data) ||
-            !use_packed_kv(attn->src[0], attn->src[1], true) || (attn->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        if (!data || first + AttentionNodes::Scale >= ggml_graph_n_nodes(g) || !wmma_attention_supports(device, attn, data) ||
+            !packed_shape(attn->src[0], attn->src[1]) || (attn->flags & GGML_TENSOR_FLAG_OUTPUT) ||
             ggml_graph_use_count(g, attn) != 1)
             return 0;
-        const auto* next = ggml_graph_node(g, first + 1);
+        const auto* next = ggml_graph_node(g, first + AttentionNodes::Scale);
         if (next->op != GGML_OP_SCALE || next->src[0] != attn || !ggml_is_contiguous(next) ||
-            !ggml_are_same_shape(next, attn) || !attention_aligned(next, 32))
+            !ggml_are_same_shape(next, attn) || !attention_aligned(next, sizeof(wave32::Float8)))
             return 0;
         float params[2];
         std::memcpy(params, next->op_params, sizeof(params));
         if (!std::isfinite(params[0]) || params[1] != 0.f)
             return 0;
-        if (!*static_cast<bool*>(data) || first + 5 >= ggml_graph_n_nodes(g) || next->ne[3] != 1 || !ggml_is_contiguous(attn))
-            return 2;
-        auto* view    = ggml_graph_node(g, first + 2);
-        auto* reshape = ggml_graph_node(g, first + 3);
-        auto* mat     = ggml_graph_node(g, first + 4);
-        auto* add     = ggml_graph_node(g, first + 5);
+        if (!static_cast<const AttentionConfig*>(data)->projections || first + AttentionNodes::Add >= ggml_graph_n_nodes(g) || next->ne[3] != 1 || !ggml_is_contiguous(attn))
+            return AttentionNodes::scaled;
+        auto* view    = ggml_graph_node(g, first + AttentionNodes::View);
+        auto* reshape = ggml_graph_node(g, first + AttentionNodes::Reshape);
+        auto* mat     = ggml_graph_node(g, first + AttentionNodes::Projection);
+        auto* add     = ggml_graph_node(g, first + AttentionNodes::Add);
         if (view->op != GGML_OP_VIEW || view->src[0] != next || view->view_offs || !ggml_are_same_shape(next, view) || !ggml_is_contiguous(view) ||
             reshape->op != GGML_OP_RESHAPE || reshape->src[0] != view || reshape->view_offs || reshape->ne[0] != next->ne[0] * next->ne[1] ||
             reshape->ne[1] != next->ne[2] || mat->src[1] != reshape || !wmma::attention_projection_match(mat, add))
-            return 2;
-        for (int i = 1; i < 5; ++i) {
+            return AttentionNodes::scaled;
+        for (int i = AttentionNodes::Scale; i < AttentionNodes::Add; ++i) {
             auto* node = ggml_graph_node(g, first + i);
             if (ggml_graph_use_count(g, node) != 1 || (node->flags & GGML_TENSOR_FLAG_OUTPUT))
-                return 2;
+                return AttentionNodes::scaled;
         }
-        return 6;
+        return AttentionNodes::Count;
     }
 
     static int match_scaled_values(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* data) {
@@ -602,13 +699,16 @@ namespace sd_hip {
         const auto* kernel = select_attention_kernel(v->ne[0]);
         if (!kernel)
             return GGML_STATUS_FAILED;
-        const size_t tile = kernel->key_tile;
-        *workspace        = ((size_t(v->ne[1]) + tile - 1) / tile) * tile * kernel->channels *
-                            v->ne[2] * v->ne[3] * sizeof(_Float16);
-        if (use_packed_kv(nodes[0]->src[0], nodes[0]->src[1], data != nullptr))
+        const size_t tile  = kernel->key_tile;
+        *workspace         = ((size_t(v->ne[1]) + tile - 1) / tile) * tile * kernel->channels *
+                             v->ne[2] * v->ne[3] * sizeof(_Float16);
+        const auto& config = *static_cast<const AttentionConfig*>(data);
+        const auto* q      = nodes[0]->src[0];
+        const auto* k      = nodes[0]->src[1];
+        if (config.pack_kv(q, k, count))
             *workspace *= 2;
-        if (count == 6) {
-            const auto* mat = nodes[4];
+        if (AttentionNodes::projected(count)) {
+            const auto* mat = nodes[AttentionNodes::Projection];
             *workspace      = std::max(*workspace, ggml_nbytes(mat->src[0])) + wmma::panel_size(mat->ne[1], mat->src[0]->ne[0]) * sizeof(wmma::Block);
         }
         return GGML_STATUS_SUCCESS;
@@ -627,7 +727,7 @@ namespace sd_hip {
             return GGML_STATUS_FAILED;
         const auto* attention = nodes[nodes[0]->op == GGML_OP_CONT ? value_prefix : 0];
         const auto* kernel    = select_attention_kernel(attention->src[0]->ne[0]);
-        return kernel ? kernel->launch(execution, nodes, static_cast<CUDAStream>(context.stream), data != nullptr, count) : GGML_STATUS_FAILED;
+        return kernel ? kernel->launch(execution, nodes, static_cast<CUDAStream>(context.stream), *static_cast<const AttentionConfig*>(data), count) : GGML_STATUS_FAILED;
     }
 
     void register_wmma_attention(ggml_backend_dev_t device, bool projections) {
@@ -640,22 +740,24 @@ namespace sd_hip {
         hipFuncAttributes attributes{};
         const auto status = hipFuncGetAttributes(&attributes, reinterpret_cast<const void*>(wmma_attention<128>));
         hipDeviceProp_t props{};
-        const bool rdna4    = hipGetDeviceProperties(&props, info.device) == hipSuccess &&
-                              props.warpSize == WAVE_SIZE && std::strncmp(props.gcnArchName, "gfx12", 5) == 0;
-        const auto restored = hipSetDevice(previous);
+        const bool wave32     = hipGetDeviceProperties(&props, info.device) == hipSuccess && props.warpSize == WAVE_SIZE;
+        const bool direct_k   = std::strncmp(props.gcnArchName, "gfx11", sizeof("gfx11") - 1) == 0;
+        const bool use_wave64 = wave32 && wave64::supported();
+        const auto restored   = hipSetDevice(previous);
         // The device image uses a trap stub with no LDS when it lacks compatible wave32 WMMA.
-        if (status != hipSuccess || restored != hipSuccess || attributes.sharedSizeBytes == 0) {
+        if (!wave32 || status != hipSuccess || restored != hipSuccess || attributes.sharedSizeBytes == 0) {
             return;
         }
-        ggml_ext_kernel_desc desc = {};
-        desc.abi_version          = GGML_EXT_ABI_VERSION;
-        static bool packed[]      = {false, true};
-        if (rdna4) {
-            desc.user_data             = &packed[projections];
-            const char* disable_fusion = std::getenv("GGML_CUDA_DISABLE_FUSION");
-            if (!disable_fusion || !std::atoi(disable_fusion))
-                desc.match = wmma_attention_match;
-        }
+        ggml_ext_kernel_desc desc            = {};
+        desc.abi_version                     = GGML_EXT_ABI_VERSION;
+        static AttentionConfig wave32_only[] = {{false, Wave64Mode::Disabled}, {true, Wave64Mode::Disabled}};
+        static AttentionConfig direct[]      = {{false, Wave64Mode::DirectK}, {true, Wave64Mode::DirectK}};
+        static AttentionConfig packed[]      = {{false, Wave64Mode::PackedKV}, {true, Wave64Mode::PackedKV}};
+        auto* configs                        = !use_wave64 ? wave32_only : (direct_k ? direct : packed);
+        desc.user_data                       = &configs[projections];
+        const char* disable_fusion           = std::getenv("GGML_CUDA_DISABLE_FUSION");
+        if (!disable_fusion || !std::atoi(disable_fusion))
+            desc.match = wmma_attention_match;
         desc.name      = "sd.wmma_attention.hip.v1";
         desc.op        = GGML_OP_FLASH_ATTN_EXT;
         desc.priority  = 200;
