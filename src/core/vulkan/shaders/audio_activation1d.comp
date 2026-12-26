@@ -5,29 +5,44 @@
 #endif
 
 layout(local_size_x_id = 0) in;
-layout(constant_id = 1) const int taps = 12;
+layout(constant_id = 1) const int taps  = 12;
 layout(constant_id = 2) const int ratio = 2;
-const int tile = int(gl_WorkGroupSize.x);
-const int phase_taps = taps / ratio;
-const int halo = phase_taps - 1;
-const int pad = (taps - ratio) / 2;
-const int up_size = (tile - 1) * ratio + taps;
+const int tile                          = int(gl_WorkGroupSize.x);
+const int phase_taps                    = taps / ratio;
+const int halo                          = phase_taps - 1;
+const int pad                           = (taps - ratio) / 2;
+const int up_size                       = (tile - 1) * ratio + taps;
 
-layout(binding = 0) readonly buffer Input { float src[]; };
-layout(binding = 1) readonly buffer UpFilter { float up_filter[]; };
+layout(binding = 0) readonly buffer Input {
+    float src[];
+};
+layout(binding = 1) readonly buffer UpFilter {
+    float up_filter[];
+};
 #ifdef DOWN_F16
-layout(binding = 2) readonly buffer DownFilter { float16_t down_filter[]; };
+layout(binding = 2) readonly buffer DownFilter {
+    float16_t down_filter[];
+};
 #else
-layout(binding = 2) readonly buffer DownFilter { float down_filter[]; };
+layout(binding = 2) readonly buffer DownFilter {
+    float down_filter[];
+};
 #endif
-layout(binding = 3) readonly buffer Alpha { float alpha[]; };
-layout(binding = 4) readonly buffer Beta { float beta[]; };
-layout(binding = 5) writeonly buffer Output { float dst[]; };
+layout(binding = 3) readonly buffer Alpha {
+    float alpha[];
+};
+layout(binding = 4) readonly buffer Beta {
+    float beta[];
+};
+layout(binding = 5) writeonly buffer Output {
+    float dst[];
+};
 layout(push_constant) uniform Parameters {
     int samples;
     float eps;
     uint input_offset, up_offset, down_offset, alpha_offset, beta_offset, output_offset;
-} p;
+}
+p;
 
 shared float up[taps], down[taps];
 shared float a, inv_b;
@@ -35,16 +50,16 @@ shared float x[tile + 2 * halo];
 shared float y[up_size];
 
 void main() {
-    const int tid = int(gl_LocalInvocationID.x);
-    const int start = int(gl_WorkGroupID.x) * tile;
+    const int tid      = int(gl_LocalInvocationID.x);
+    const int start    = int(gl_WorkGroupID.x) * tile;
     const uint channel = gl_WorkGroupID.y;
-    const uint offset = channel * p.samples;
+    const uint offset  = channel * p.samples;
     if (tid < taps) {
-        up[tid] = up_filter[p.up_offset + tid] * ratio;
+        up[tid]   = up_filter[p.up_offset + tid] * ratio;
         down[tid] = float(down_filter[p.down_offset + tid]);
     }
     if (tid == 0) {
-        a = exp(alpha[p.alpha_offset + channel]);
+        a     = exp(alpha[p.alpha_offset + channel]);
         inv_b = 1.0 / (exp(beta[p.beta_offset + channel]) + p.eps);
     }
     for (int i = tid; i < tile + 2 * halo; i += tile) {
@@ -56,13 +71,13 @@ void main() {
     for (int i = tid; i < up_size; i += tile) {
         const int local = clamp(i - pad, -start * ratio, (p.samples - start) * ratio - 1) + pad;
         const int phase = local % ratio;
-        const int base = local / ratio + halo;
-        float value = 0.0;
+        const int base  = local / ratio + halo;
+        float value     = 0.0;
         [[unroll]] for (int k = 0; k < phase_taps; ++k) {
             value = fma(up[ratio * k + phase], x[base - k], value);
         }
         const float sn = sin(value * a);
-        y[i] = value + sn * sn * inv_b;
+        y[i]           = value + sn * sn * inv_b;
     }
     barrier();
 

@@ -714,9 +714,12 @@ namespace SD_CUDA_NAMESPACE {
                 return 0;
             const auto* mat = ggml_graph_node(g, first);
             SDI8Operation op;
-            if (!supports(device, mat, nullptr) || !sd_ggml_i8_describe(mat, &op) || !op.weight_scale || op.bias)
+            if (!supports(device, mat, nullptr) || !sd_ggml_i8_describe(mat, &op) || !op.weight_scale)
                 return 0;
-#ifdef SD_CUDA_I8_CUTLASS
+#ifndef SD_CUDA_I8_CUTLASS
+            if (op.bias)
+                return 0;
+#else
             if (op.codebook && mat->ne[0] > decoded_chunk_cols(op.k()))
                 return 0;
 #endif
@@ -725,7 +728,7 @@ namespace SD_CUDA_NAMESPACE {
             if (first + 2 < ggml_graph_n_nodes(g) && match_gated_residual(mat, next, ggml_graph_node(g, first + 2), op))
                 return 3;
 #endif
-            if (next->op == GGML_OP_CONCAT && next->src[1] == mat && next->src[0] != mat && next->op_params[0] == 1 &&
+            if (!op.bias && next->op == GGML_OP_CONCAT && next->src[1] == mat && next->src[0] != mat && next->op_params[0] == 1 &&
                 next->type == GGML_TYPE_F32 && mat->ne[2] == 1 && mat->ne[3] == 1 &&
                 next->ne[2] == 1 && next->ne[3] == 1 && ggml_is_contiguous(next) && ggml_is_contiguous(next->src[0]))
                 return 2;
@@ -735,22 +738,26 @@ namespace SD_CUDA_NAMESPACE {
                 return 0;
             const auto activation = ggml_get_glu_op(next);
             const bool situ       = activation == GGML_GLU_OP_SITU && next->op_params[1] != 0;
-            if (situ) {
-#ifdef SD_CUDA_I8_CUTLASS
-                if (!next->data && !next->buffer && !next->view_src && cutlass_compatible(op, next)) {
-                    size_t workspace     = 0;
-                    auto* gemm           = sd_cuda_i8_gemm_prepare(device, ggml_nrows(mat), mat->ne[0], op.k(), SDI8GemmActivation::Situ, &workspace);
-                    const bool supported = gemm != nullptr;
-                    sd_cuda_i8_gemm_free(gemm);
-                    return supported ? 2 : 0;
-                }
-#endif
-#if !defined(SD_CUDA_VENDOR_HIP)
-                return 0;
-#endif
-            }
             if (!situ && (activation != GGML_GLU_OP_SWIGLU || next->op_params[1] != 0))
                 return 0;
+#ifdef SD_CUDA_I8_CUTLASS
+            if (op.bias || situ) {
+                if (op.bias && (situ || op.codebook || !blas_supported(device, cuda_device_info(device), mat->ne[0])))
+                    return 0;
+                if ((situ && (next->data || next->buffer)) || next->view_src || !cutlass_compatible(op, next))
+                    return 0;
+                size_t workspace = 0;
+                const auto kind  = situ ? SDI8GemmActivation::Situ : SDI8GemmActivation::SwigluBias;
+                auto* gemm       = sd_cuda_i8_gemm_prepare(device, ggml_nrows(mat), mat->ne[0], op.k(), kind, &workspace);
+                if (!gemm)
+                    return 0;
+                sd_cuda_i8_gemm_free(gemm);
+                return 2;
+            }
+#elif !defined(SD_CUDA_VENDOR_HIP)
+            if (situ)
+                return 0;
+#endif
             if (first + 2 < ggml_graph_n_nodes(g)) {
                 const auto* quant = ggml_graph_node(g, first + 2);
                 int group;
@@ -845,12 +852,14 @@ namespace SD_CUDA_NAMESPACE {
 #ifdef SD_CUDA_I8_CUTLASS
                 size_t gemm_bytes = 0;
                 // Retain cuBLAS when I32 accumulation can overflow.
-                if (p->use_blas && cutlass_compatible(op, dst) && (!op.bias || p->kind == MAT) &&
+                if (p->use_blas && cutlass_compatible(op, dst) && (!op.bias || p->kind == MAT || (p->kind == GATED && !p->situ)) &&
                     (p->kind != CONCAT || ggml_nbytes(dst->src[0]) % 16 == 0)) {
                     if (op.codebook && p->kind == MAT)
                         prepare_decoded_chunks(device, *p, gemm_bytes);
                     if (p->kind == GATED || p->kind == SWIGLU_QUANTIZE) {
-                        const auto activation = p->situ ? SDI8GemmActivation::Situ : SDI8GemmActivation::Swiglu;
+                        const auto activation = op.bias   ? SDI8GemmActivation::SwigluBias
+                                                : p->situ ? SDI8GemmActivation::Situ
+                                                          : SDI8GemmActivation::Swiglu;
                         p->gemm               = sd_cuda_i8_gemm_prepare(device, p->rows, p->n, p->k, activation, &gemm_bytes);
                         p->fused_activation   = p->gemm != nullptr;
                     }

@@ -107,3 +107,8 @@ if(SD_WEBM AND NOT SD_USE_SYSTEM_WEBM)
 
     target_include_directories(webm INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/libwebm)
 endif()
+
+if(SD_OPUS AND NOT SD_USE_SYSTEM_OPUS)
+    add_subdirectory(opus EXCLUDE_FROM_ALL)
+    install(FILES opus/COPYING DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/stable-diffusion/opus")
+endif()

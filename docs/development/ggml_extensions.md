@@ -246,6 +246,14 @@ fusion uses 64-channel F32 inputs and split-half RoPE. Copy fusion uses workspac
 when the destination overlaps an input. These registrations do not require
 CUTLASS. The old CUDA/HIP/MUSA RoPE dispatch is removed.
 
+The CUDA `sd.qkv_rms_rope.v1` kernel reads contiguous F32 projections shaped
+`[3*D, heads, tokens]` and writes three contiguous `[D*heads, tokens]` planes.
+Each half warp loads 16 four-channel groups for Q or K, so this layout requires
+`D = 64` and a 16-byte aligned projection. The two halves reduce independently
+using the native vectorized RMSNorm order. A single warp applies split-half
+RoPE to both and copies V. Unsupported layouts and `GGML_CUDA_DISABLE_FUSION=1`
+use the regular graph with the same projection.
+
 Shared CUDA-style kernels live in `src/core/cuda/` and are compiled separately
 for each enabled runtime. `SD_CUDA_NAMESPACE` expands to `sd_cuda`, `sd_hip`, or
 `sd_musa`, so implementations can coexist. `runtime.h` handles the small runtime
@@ -331,6 +339,11 @@ small-row policy, Stream-K scheduling, Ada column bands, and separate scaling
 order. The same extension matches `GEMM -> SwiGLU [-> ConvRot]` and row
 concatenation for custom GEMM nodes. Weight scales remain explicit
 inputs, including the gate/up scale permutation recorded on every SwiGLU launch.
+For biased packed SwiGLU, the scale permutation kernel also pairs bias values
+in a second array. The epilogue adds each bias after rescaling and before
+activation. This fusion honors `GGML_CUDA_DISABLE_FUSION`.
+Bias-free plans keep the original epilogue and scale-only packing.
+
 Two independent INT8 GEMMs sharing a quantized input can also fuse with split
 SwiGLU. A paired-column iterator reads the separate gate/up weight allocations,
 and the GEMM epilogue writes only the activated output. Both intermediate
