@@ -272,14 +272,18 @@ namespace sd::api {
         const auto vae_version = definition.traits.vae_format_override && !components.tae ? sd::vae::version_for_format(settings.vae_format, definition.version) : definition.version;
         const int scale        = sd_version_is_pid(definition.version) ? 1 : sd::vae::spatial_scale(vae_version);
         const int multiple     = scale * definition.geometry.diffusion_down_factor;
-        values["width"]       = sd_version_is_minit2i(definition.version)      ? 512
-                                : sd_version_is_lili_pixel(definition.version) ? lilipixel_canvas(image.width)
-                                                                               : sd::align_image_dimension(image.width, multiple);
-        values["height"]      = sd_version_is_minit2i(definition.version)      ? 512
-                                : sd_version_is_lili_pixel(definition.version) ? lilipixel_canvas(image.height)
-                                                                               : sd::align_image_dimension(image.height, multiple);
-        const auto axes        = tiling_options(image.vae_tiling_params, image.circular_x, image.circular_y);
-        auto schedule_options  = nlohmann::json::object();
+        values["width"]        = sd_version_is_minit2i(definition.version)      ? 512
+                                 : sd_version_is_lili_pixel(definition.version) ? lilipixel_canvas(image.width)
+                                                                                : sd::align_image_dimension(image.width, multiple);
+        values["height"]       = sd_version_is_minit2i(definition.version)      ? 512
+                                 : sd_version_is_lili_pixel(definition.version) ? lilipixel_canvas(image.height)
+                                                                                : sd::align_image_dimension(image.height, multiple);
+        // The runner takes one square sprite per call; refuse a mismatched pair
+        // up front instead of letting the model reject the shaped tensor later.
+        if (sd_version_is_lili_pixel(definition.version) && image.width != image.height)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "LiliPixel draws square canvases; width and height must match");
+        const auto axes       = tiling_options(image.vae_tiling_params, image.circular_x, image.circular_y);
+        auto schedule_options = nlohmann::json::object();
         if (std::isfinite(image.sample_params.flow_shift))
             schedule_options["flow_shift"] = image.sample_params.flow_shift;
         if (image.sample_params.extra_sample_args && *image.sample_params.extra_sample_args)

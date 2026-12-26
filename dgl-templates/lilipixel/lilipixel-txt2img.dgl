@@ -20,8 +20,11 @@ var {
     seed = 96
     # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cpu"
-    # @input {"type":"select","label":"Canvas","options":[16,32,64]}
+    # LiliPixel draws square 16 x 16, 32 x 32 or 64 x 64 canvases only; set both
+    # dimensions to the same supported size.
+    # @input {"type":"integer","label":"Width","min":16,"max":64}
     width = 32
+    # @input {"type":"integer","label":"Height","min":16,"max":64}
     height = 32
 
     # @input {"type":"integer","label":"Steps","min":1}
