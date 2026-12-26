@@ -542,7 +542,10 @@ struct LLMEmbedder : public Conditioner {
                     if (mask[i0] == 0.0f) {
                         value += masked_attention_value;
                     }
-                    if (i0 > i1) {
+                    // Only causal language models get the triangle; LiliPixel's
+                    // bidirectional Qwen3 caption must keep attending forward over
+                    // the valid tokens.
+                    if (!llm->config.bidirectional && i0 > i1) {
                         value += masked_attention_value;
                     }
                     attention_mask[static_cast<int64_t>(i0 + mask.size() * i1)] = value;
