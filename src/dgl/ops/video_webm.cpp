@@ -196,12 +196,13 @@ namespace sd::dgl::ops {
                 if (samples.size() / channels >= requested)
                     break;
                 opus->decode(reader.packet(packet.position, size_t(packet.size)), packet.timestamp, packet.discard_padding, samples);
+                if (samples.size() / channels > requested)
+                    samples.resize(size_t(requested) * channels);
                 if (samples.size() > media_decode_limit / sizeof(float))
                     throw std::runtime_error("decoded video audio exceeds 256 MiB; set max_frames");
             }
-            const auto count = size_t(std::min(static_cast<long double>(samples.size() / channels), requested));
-            if (count)
-                result.audio = copy_audio({uint32_t(rate), uint32_t(channels), count, samples.data()});
+            if (!samples.empty())
+                result.audio = copy_audio({uint32_t(rate), uint32_t(channels), samples.size() / channels, samples.data()});
             return result;
         }
 #endif
