@@ -5,6 +5,7 @@
   "size_multiple": 1,
   "min_width": 16,
   "min_height": 16,
+  "canvas_sizes": [16, 32, 64],
   "description": "Pixel-space sprite and scene model: 16/32/64 RGBA output denoised directly in pixel space, no VAE required.",
   "model_url": "https://huggingface.co/Pinkstack/LiliPixel-V1-190M",
   "slots": [

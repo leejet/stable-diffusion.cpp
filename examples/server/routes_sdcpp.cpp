@@ -380,6 +380,9 @@ static json make_capabilities_json(ServerRuntime& runtime) {
         {"max_batch_count", 8},
         {"max_queue_size", manager.max_pending_jobs},
     };
+    // Pixel-space recipes may pin the generation form to discrete sprite canvases.
+    if (recipe_limits.is_object() && recipe_limits.contains("canvas_sizes"))
+        result["limits"]["canvas_sizes"] = recipe_limits.at("canvas_sizes");
     result["samplers"]               = samplers;
     result["schedulers"]             = schedulers;
     result["output_formats"]         = top_level_output_formats;
