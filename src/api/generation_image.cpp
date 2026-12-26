@@ -250,14 +250,16 @@ namespace sd::api {
         request.flags["force_first_sigma"]       = force_first;
     }
 
-    // The grammar of RDFlow::parse_hex: optional surrounding space/tab, an
-    // optional leading '#', and 3, 6 or 8 hex digits. Kept in step with the
-    // inline-colour check of the rd_flow::sample palette argument.
+    // The grammar shared with the rd_flow::sample palette classifier and
+    // RDFlow::parse_hex: optional surrounding spaces, CR and LF (tabs are
+    // rejected everywhere), an optional leading '#', and 3, 6 or 8 hex digits.
+    // The predicate must stay no looser than the binding's is_hex_colour: a
+    // token it rejects would be read as a palette file downstream.
     static bool inline_hex_colour(const std::string& token) {
         std::string h = token;
-        while (!h.empty() && (h.front() == ' ' || h.front() == '\t'))
+        while (!h.empty() && (h.front() == ' ' || h.front() == '\r' || h.front() == '\n'))
             h.erase(h.begin());
-        while (!h.empty() && (h.back() == ' ' || h.back() == '\t'))
+        while (!h.empty() && (h.back() == ' ' || h.back() == '\r' || h.back() == '\n'))
             h.pop_back();
         if (!h.empty() && h.front() == '#')
             h.erase(h.begin());

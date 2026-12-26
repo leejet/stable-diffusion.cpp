@@ -16,13 +16,14 @@
 #include <sstream>
 
 namespace sd::dgl {
-    // The grammar RDFlow::parse_hex accepts: optional surrounding whitespace, an
+    // The grammar shared with the native image validator and RDFlow::parse_hex:
+    // optional surrounding spaces, CR and LF (tabs are rejected everywhere), an
     // optional leading '#', and 3, 6 or 8 hex digits.
     static bool is_hex_colour(const std::string& token) {
         std::string h = token;
-        while (!h.empty() && (h.front() == ' ' || h.front() == '\t'))
+        while (!h.empty() && (h.front() == ' ' || h.front() == '\r' || h.front() == '\n'))
             h.erase(h.begin());
-        while (!h.empty() && (h.back() == ' ' || h.back() == '\t' || h.back() == '\r' || h.back() == '\n'))
+        while (!h.empty() && (h.back() == ' ' || h.back() == '\r' || h.back() == '\n'))
             h.pop_back();
         if (!h.empty() && h.front() == '#')
             h.erase(h.begin());

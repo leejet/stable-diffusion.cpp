@@ -531,13 +531,15 @@ namespace RDFlow {
     }
 
     // parse_hex: "#aabbcc" | "aabbcc" | "abc" -> colours, deduped, in ramp order.
+    // Surrounding spaces, CR and LF are trimmed on both ends to match the
+    // palette classifiers; tabs are deliberately not whitespace here.
     // strict reports a token that is not a colour instead of dropping it, so a typo in
     // a user-supplied palette cannot silently draw with fewer colours.
     inline std::vector<RDFlowRGB> parse_hex(const std::vector<std::string>& colours, bool strict = false) {
         std::set<RDFlowRGB> seen;
         for (auto raw : colours) {
             std::string h = raw;
-            while (!h.empty() && (h.front() == ' ' || h.front() == '#'))
+            while (!h.empty() && (h.front() == ' ' || h.front() == '\r' || h.front() == '\n' || h.front() == '#'))
                 h.erase(h.begin());
             while (!h.empty() && (h.back() == ' ' || h.back() == '\r' || h.back() == '\n'))
                 h.pop_back();
