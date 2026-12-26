@@ -709,6 +709,8 @@ namespace sd::dgl {
             {Kind::Tensor}, upscale_latent);
         registry["audio_vae_encode"] = make_operation(
             {required("vae", Kind::AudioVAE), required("samples", Kind::Tensor), integer("sample_rate", 1000, 384000)}, {Kind::Tensor}, audio_vae_encode);
+        registry["audio_vae_prefetch"] = make_operation(
+            {required("vae", Kind::AudioVAE), required("latent", Kind::Tensor)}, {Kind::Boolean}, audio_vae_prefetch);
         registry["audio_vae_decode"] = make_operation(
             {required("vae", Kind::AudioVAE), required("latent", Kind::Tensor)}, audio_signature(), audio_vae_decode);
     }
@@ -809,7 +811,7 @@ namespace sd::dgl {
         registry.at("preview").model_use = Operation::ModelUse::Preview;
         for (const auto* name : {"tensor::save", "image::save", "video::save", "audio::save", "media::save"})
             registry.at(name).dry_run = [](Values& args, RunState&) { return Value::literal(get_string(args, "path")); };
-        for (const auto* name : {"audio_vae_decode", "audio_vae_encode", "detections::detect", "encode_audio", "encode_prompt", "encode_vision",
+        for (const auto* name : {"audio_vae_prefetch", "audio_vae_decode", "audio_vae_encode", "detections::detect", "encode_audio", "encode_prompt", "encode_vision",
                                  "ip_adapter::project", "photomaker::apply", "photomaker::encode_images", "photomaker::encode_prompt",
                                  "relayvsr::decode", "sample", "sefi::sample", "upscale", "upscale_latent", "vae_decode", "vae_encode"})
             registry.at(name).log_duration = true;
