@@ -6,6 +6,12 @@
 void sd_ggml_register_extensions(ggml_backend_t backend);
 void sd_ggml_rotate_convrot(float* values, int64_t width, int group);
 
+struct SDAudioActivation1D {
+    static constexpr int ratio = 2;
+    static constexpr int taps  = 12;
+    static constexpr float eps = 1e-9f;
+};
+
 #ifndef SD_USE_UPSTREAM_GGML
 #include "ggml-ext.h"
 
@@ -49,6 +55,9 @@ bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormPara
 
 ggml_ext_op_t sd_ggml_swiglu_bias_op();
 bool sd_ggml_swiglu_bias_describe(const ggml_tensor* node);
+
+ggml_ext_op_t sd_ggml_audio_activation1d_op();
+bool sd_ggml_audio_activation1d_describe(const ggml_tensor* node);
 
 struct SDI8Attributes {
     int64_t shape[3];

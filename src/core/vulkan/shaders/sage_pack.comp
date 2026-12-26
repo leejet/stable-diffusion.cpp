@@ -15,7 +15,8 @@ layout(constant_id = 0) const bool HALF_INPUT = false;
 layout(constant_id = 1) const bool QUANTIZE   = false;
 layout(constant_id = 2) const uint D          = 128;
 
-layout(constant_id = 3) const uint KV_DEPTH = 0;
+layout(constant_id = 3) const uint KV_DEPTH    = 0;
+layout(constant_id = 4) const bool INTERLEAVED = false;
 
 layout(binding = 0, std430) readonly buffer Src {
     float src[];
@@ -90,7 +91,7 @@ void main() {
         const uint index = (gl_WorkGroupID.y * D + channel) * (QUANTIZE ? 2 : 1);
         stats[index]     = QUANTIZE && p.fp8_max > 0.0 ? 0.0 : mean;
         if (QUANTIZE) {
-            stats[index + 1] = p.fp8_max > 0.0 ? quant_ratio(max(1e-7, max(s.y, s.z)), p.fp8_max) : max(1e-12, max(s.y - mean, mean + s.z)) / 127.0;
+            stats[index + 1] = p.fp8_max > 0.0 ? quant_ratio(max(1e-7, max(s.y, s.z)), p.fp8_max) : max(1e-12, max(s.y - mean, mean + s.z)) / SAGE_I8_PEAK;
         }
     }
 }
@@ -171,7 +172,7 @@ void main() {
             for (uint i = 1; i < 16; ++i)
                 sum += sums[x][i];
             // Signed cooperative matrices consume P - 128. Restore 128 * sum(V) once per tile.
-            correction[index] = 128 * sum;
+            correction[index] = int(SAGE_P_ZERO) * sum;
         }
 #endif
     }
@@ -202,14 +203,13 @@ void main() {
         peak = max(peak, abs(v[i]));
     }
     peak                      = subgroupMax(peak);
-    const float inverse_scale = quant_ratio(127.0, peak);
+    const float inverse_scale = quant_ratio(SAGE_I8_PEAK, peak);
     // The WMMA kernel recognizes padded keys by their zero scale. Even a
     // real all-zero row has a positive scale from the peak floor.
     if (lane == 0)
-        scales[row] = token < p.tokens ? quant_ratio(peak, 127.0) : 0.0;
+        scales[sage_scale_index(row, INTERLEAVED)] = token < p.tokens ? quant_ratio(peak, SAGE_I8_PEAK) : 0.0;
     [[unroll]] for (uint i = 0; i < D / 32; ++i) {
-        const uint col = lane + i * 32;
-        const uint dst = KV_DEPTH == 0 ? row * D + col : sage_key_index(row, lane, i, D / 32, KV_DEPTH);
+        const uint dst = sage_key_index(row, lane, i, D / 32, KV_DEPTH);
         rows[dst]      = int8_t(roundEven(v[i] * inverse_scale));
     }
 }

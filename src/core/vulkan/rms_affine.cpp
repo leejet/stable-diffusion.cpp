@@ -1,9 +1,13 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <iterator>
 #include "core/ggml_extensions.h"
 #include "core/indexed_modulation.h"
 #include "ggml-ext-vulkan.h"
+#include "projection.hpp"
+#include "rms_affine_pack_bf16.h"
+#include "rms_affine_pack_f16.h"
 #include "rms_modulate.h"
 #include "rms_modulate_subgroup.h"
 #include "shaders/rms_limits.h"
@@ -32,7 +36,7 @@ namespace sd_vulkan_rms_affine {
     }
     static bool supported_width(const ggml_ext_vulkan_device_info& info, int64_t width) {
         // Native RMSNorm uses smaller reductions for rows of at most 256 elements.
-        return width > SD_RMS_THREADS / 2 && width <= SD_RMS_THREADS * SD_RMS_ITERATIONS &&
+        return width > SD_RMS_THREADS / 2 && width <= UINT32_MAX - (SD_RMS_THREADS - 1) &&
                info.max_group_size[0] >= SD_RMS_THREADS && info.max_group_invocations >= SD_RMS_THREADS;
     }
     static bool bounded(const ggml_tensor* t, const ggml_ext_vulkan_device_info& info) {
@@ -62,61 +66,80 @@ namespace sd_vulkan_rms_affine {
         const ggml_tensor* shift;
         const ggml_tensor* output;
     };
+    constexpr int modulation_count = 3;                     // RMS, weight, modulation
+    constexpr int affine_count     = modulation_count + 1;  // Separate multiplication and addition
+    constexpr int residual_count   = affine_count + 1;      // Extra residual addition
+
     static Operation describe(ggml_tensor* const* nodes, int count) {
         Operation op = {nodes[0]->src[0], other(nodes[1], nodes[0]), nullptr, nullptr, nodes[count - 1]};
-        if (count == 3) {
+        if (count == modulation_count) {
             op.scale = nodes[2]->src[1];
             op.shift = nodes[2]->src[2];
-        } else if (count == 5) {
+        } else if (count == affine_count) {
+            op.scale = nodes[2]->src[1];
+            op.shift = other(nodes[3], nodes[2]);
+        } else if (count == residual_count) {
             op.scale = other(nodes[2], nodes[1]);
             op.shift = other(nodes[4], nodes[3]);
         }
         return op;
     }
-    static int match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
+    static int match_prefix(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, bool projection) {
         const auto* service = api(device);
         ggml_ext_vulkan_device_info info;
         auto* g = const_cast<ggml_cgraph*>(graph);
         if (!service || !service->device_info(device, &info) || info.fusion_disabled || first + 1 >= ggml_graph_n_nodes(g))
             return 0;
-        ggml_tensor* nodes[5] = {};
-        const int available   = std::min(5, ggml_graph_n_nodes(g) - first);
+        ggml_tensor* nodes[residual_count] = {};
+        const int available                = std::min(residual_count, ggml_graph_n_nodes(g) - first);
         for (int i = 0; i < available; ++i)
             nodes[i] = ggml_graph_node(g, first + i);
         if (nodes[0]->op != GGML_OP_RMS_NORM || nodes[1]->op != GGML_OP_MUL)
             return 0;
         const auto* x = nodes[0]->src[0];
-        if (!bounded(x, info) || !supported_width(info, x->ne[0]) || available < 3 || !ggml_is_contiguous(x) ||
+        if (!bounded(x, info) || !supported_width(info, x->ne[0]) || available < modulation_count || !ggml_is_contiguous(x) ||
             x->ne[1] <= 1 || x->ne[1] > info.max_group_count[0] || x->ne[2] != 1 || x->ne[3] != 1)
             return 0;
         int count;
         const bool indexed = ggml_ext_op_get(nodes[2]) == sd_ggml_indexed_modulation_op(false);
         if ((indexed || sd_ggml_modulate_describe(nodes[2])) && nodes[2]->src[0] == nodes[1]) {
-            count = 3;
-        } else if (available == 5 && nodes[2]->op == GGML_OP_MUL && nodes[3]->op == GGML_OP_ADD &&
+            count = modulation_count;
+        } else if (available == residual_count && nodes[2]->op == GGML_OP_MUL && nodes[3]->op == GGML_OP_ADD &&
                    other(nodes[3], nodes[1]) == nodes[2] && nodes[4]->op == GGML_OP_ADD) {
-            count = 5;
+            count = residual_count;
+        } else if (projection && available >= affine_count && nodes[2]->op == GGML_OP_MUL && nodes[2]->src[0] == nodes[1] && nodes[3]->op == GGML_OP_ADD) {
+            count = affine_count;
         } else {
             return 0;
         }
         const auto op = describe(nodes, count);
-        if (!op.weight || !op.scale || (count == 5 && !op.shift))
+        if (!op.weight || !op.scale || (count >= affine_count && !op.shift) ||
+            (count == affine_count && (op.scale == op.shift || op.weight == op.shift)))
             return 0;
         for (const auto* parameter : {op.weight, op.scale, op.shift}) {
             if (!parameter)
                 continue;
             if (!bounded(parameter, info) || parameter->ne[0] != x->ne[0])
                 return 0;
-            if ((!indexed || parameter == op.weight) && (!ggml_is_contiguous(parameter) || ggml_nelements(parameter) != x->ne[0]))
+            const bool residual = count == affine_count && parameter == op.shift;
+            if (residual && (!ggml_is_contiguous(parameter) || !ggml_are_same_shape(parameter, x)))
+                return 0;
+            if (!residual && (!indexed || parameter == op.weight) && (!ggml_is_contiguous(parameter) || ggml_nelements(parameter) != x->ne[0]))
                 return 0;
             for (int i = 0; i < count; ++i)
-                if (parameter == nodes[i])
+                if (parameter == nodes[i] && !(residual && i == 1))
                     return 0;
         }
         for (int i = 0; i < count; ++i)
             if (!bounded(nodes[i], info) || !ggml_are_same_shape(nodes[i], x) || !ggml_is_contiguous(nodes[i]))
                 return 0;
         return count;
+    }
+    static int match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
+        return match_prefix(device, graph, first, false);
+    }
+    int projection_prefix(ggml_backend_dev_t device, const ggml_cgraph* graph, int first) {
+        return match_prefix(device, graph, first, true);
     }
     static void optimize(ggml_backend_dev_t device, ggml_cgraph* graph, void*) {
         const auto* service = api(device);
@@ -145,15 +168,20 @@ namespace sd_vulkan_rms_affine {
         return GGML_STATUS_SUCCESS;
     }
     static void destroy(void*, void*) {}
-    static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
+    static ggml_status run(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, const ggml_ext_vulkan_binding* packed, bool fp16) {
         auto device         = ggml_backend_get_device(e->backend);
         const auto* service = api(device);
         ggml_ext_vulkan_device_info info;
         if (!service || !service->device_info(device, &info))
             return GGML_STATUS_FAILED;
         const auto op                      = describe(nodes, count);
-        const auto* ids                    = count == 3 ? op.output->src[3] : nullptr;
+        const auto* ids                    = count == modulation_count ? op.output->src[3] : nullptr;
         ggml_ext_vulkan_binding bindings[] = {{op.x}, {op.weight}, {op.output}, {op.scale}, {op.shift ? op.shift : op.scale}, {ids ? ids : op.scale}};
+        const bool self_residual           = count == affine_count && op.shift == nodes[1];
+        if (self_residual)
+            bindings[4] = {op.scale};
+        if (packed)
+            bindings[2] = *packed;
         ggml_ext_vulkan_buffer_info buffers[6];
         const int n = 6;
         for (int i = 0; i < n; ++i)
@@ -165,6 +193,8 @@ namespace sd_vulkan_rms_affine {
                 alias |= buffers[i].storage == buffers[2].storage && buffers[i].offset < buffers[2].offset + buffers[2].size &&
                          buffers[2].offset < buffers[i].offset + buffers[i].size;
         const auto destination = bindings[2];
+        if (packed && alias)
+            return GGML_STATUS_FAILED;
         if (alias) {
             bindings[2] = {nullptr, e->workspace, 0, ggml_nbytes(op.output)};
             if (!service->buffer_info(e->backend, bindings + 2, buffers + 2))
@@ -173,22 +203,28 @@ namespace sd_vulkan_rms_affine {
         Parameters p = {};
         p.ne10       = uint32_t(op.weight->ne[0]);
         if (ids) {
-            p.table_stride = uint32_t(op.scale->nb[1] / 4);
+            p.table_stride = uint32_t(op.scale->nb[1] / sizeof(float));
             p.table_rows   = uint32_t(op.scale->ne[1]);
         }
         for (int i = 0; i < 4; ++i) {
             p.ne[i]     = uint32_t(op.x->ne[i]);
-            p.stride[i] = uint32_t(op.x->nb[i] / 4);
+            p.stride[i] = uint32_t(op.x->nb[i] / sizeof(float));
         }
         for (int i = 0; i < n; ++i)
-            p.offsets[i] = buffers[i].shader_offset / 4;
+            p.offsets[i] = buffers[i].shader_offset / sizeof(float);
         std::memcpy(&p.eps, nodes[0]->op_params, sizeof(p.eps));
-        const uint32_t has_shift          = op.shift != nullptr;
+        const uint32_t constants[]        = {uint32_t(op.shift != nullptr && !self_residual), 1u, uint32_t(count == affine_count && !self_residual)};
         ggml_ext_vulkan_pipeline pipeline = {};
         pipeline.name                     = "sd.rms_modulate.vulkan";
         pipeline.spirv                    = sd_vulkan_shaders::rms_modulate;
         pipeline.spirv_size               = sizeof(sd_vulkan_shaders::rms_modulate);
-        if (use_subgroups(device, info)) {
+        if (packed) {
+            using namespace sd_vulkan_shaders;
+            pipeline.name           = fp16 ? "sd.rms_affine_pack_f16.vulkan" : "sd.rms_affine_pack_bf16.vulkan";
+            pipeline.spirv          = fp16 ? rms_affine_pack_f16 : rms_affine_pack_bf16;
+            pipeline.spirv_size     = fp16 ? sizeof(rms_affine_pack_f16) : sizeof(rms_affine_pack_bf16);
+            pipeline.full_subgroups = true;
+        } else if (use_subgroups(device, info)) {
             pipeline.name           = "sd.rms_modulate_subgroup.vulkan";
             pipeline.spirv          = sd_vulkan_shaders::rms_modulate_subgroup;
             pipeline.spirv_size     = sizeof(sd_vulkan_shaders::rms_modulate_subgroup);
@@ -196,13 +232,19 @@ namespace sd_vulkan_rms_affine {
         }
         pipeline.binding_count      = n;
         pipeline.push_constant_size = sizeof(p);
-        pipeline.constants          = &has_shift;
-        pipeline.constant_count     = 1;
+        pipeline.constants          = constants;
+        pipeline.constant_count     = packed ? uint32_t(std::size(constants)) : 1;
         uint32_t groups[]           = {p.ne[1], std::min(p.ne[2], info.max_group_count[1]), std::min(p.ne[3], info.max_group_count[2])};
         auto status                 = service->dispatch(e->backend, &pipeline, bindings, &p, groups);
         if (status == GGML_STATUS_SUCCESS && alias)
             status = service->copy(e->backend, bindings + 2, &destination);
         return status;
+    }
+    static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
+        return run(e, nodes, count, nullptr, false);
+    }
+    ggml_status pack(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, ggml_ext_vulkan_binding packed, bool fp16) {
+        return run(e, nodes, count, &packed, fp16);
     }
 }
 void sd_ggml_register_vulkan_rms_affine(ggml_backend_dev_t device) {

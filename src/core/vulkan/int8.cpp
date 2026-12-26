@@ -8,6 +8,8 @@
 #include "core/ggml_extensions.h"
 #include "core/indexed_modulation.h"
 #include "decode_w4a8.h"
+#include "fused_quantize_i8.h"
+#include "fused_quantize_i8_register.h"
 #include "ggml-ext-vulkan.h"
 #include "i8_lora_merge.h"
 #include "indexed_rms_convrot.h"
@@ -52,18 +54,17 @@
 #include "requantize_q8_subgroup.h"
 #include "rms_modulate_convrot.h"
 #include "shaders/rms_limits.h"
-#include "sigmoid_quantize_i8_convrot_6144.h"
-#include "sigmoid_quantize_i8_rowwise_6144.h"
-#include "swiglu_quantize_i8_convrot.h"
-#include "swiglu_quantize_i8_convrot_16384.h"
-#include "swiglu_quantize_i8_rowwise.h"
-#include "swiglu_quantize_i8_rowwise_16384.h"
+
+#include <iterator>
+#include "shaders/convrot_layout.h"
+#include "shaders/wmma_layout.h"
 
 namespace sd_vulkan_i8 {
-    // Keep these budgets in sync with the cooperative matrix shader tile layouts.
-    static constexpr uint32_t i8_cm1_amd_shared(uint32_t vectors, bool swiglu = false, uint32_t tile = 128) {
-        const uint32_t waves = tile / 32;
-        return 2 * tile * (vectors + 1) * 16 + (swiglu ? 2 : 1) * waves * 256 * 4;
+    using namespace sd_vulkan_layout;
+    static constexpr uint32_t i8_cm1_amd_shared(uint32_t vectors, bool swiglu = false, uint32_t tile = GEMM_TILE) {
+        const uint32_t waves  = tile / GEMM_WAVE_COLS * GEMM_WAVE_ROWS;
+        const uint32_t panels = (tile + tile) * (vectors + LDS_PAD_VECTORS) * I8_VECTOR_ELEMENTS;
+        return panels + (swiglu ? 2 : 1) * waves * WMMA_ELEMENTS * sizeof(int32_t);
     }
     static constexpr uint32_t w4a4_shared       = 2 * (64 + 64) * (64 / 4 + 4) * 4;
     static constexpr uint32_t w4a4_large_shared = 2 * (64 + 128) * (64 / 4 + 4) * 4;
@@ -71,7 +72,7 @@ namespace sd_vulkan_i8 {
         const ggml_ext_vulkan_api* api;
         ggml_ext_vulkan_device_info info;
         ggml_ext_vulkan_compute_info compute;
-        bool subgroup, cm1_amd, cm2, cm2_small;
+        bool subgroup, cm1_amd, cm2, cm2_small, amd;
         bool w4a4_cm2;
         uint32_t cm_m, cm_n, cm_k;
     };
@@ -83,12 +84,13 @@ namespace sd_vulkan_i8 {
         if (!query || !compute)
             return false;
         d.api        = query();
+        d.amd        = sd_backend_is_amd_vulkan(dev);
         auto service = compute();
         if (!d.api->device_info(dev, &d.info) || !service->properties(dev, &d.compute))
             return false;
         const bool wave32 = d.info.subgroup_size == 32 ||
                             (d.info.subgroup_size_control && d.info.subgroup_min_size <= 32 && d.info.subgroup_max_size >= 32);
-        d.subgroup        = wave32 && d.info.full_subgroups && d.info.subgroup_shuffle && d.compute.subgroup_arithmetic && d.info.max_group_invocations >= 256;
+        d.subgroup        = wave32 && d.info.full_subgroups && d.info.subgroup_shuffle && d.compute.subgroup_arithmetic && d.info.max_group_invocations >= ROT_THREADS;
         ggml_ext_vulkan_matrix_properties prop;
         for (uint32_t i = 0; service->matrix_properties(dev, i, &prop); ++i) {
             if (prop.a != GGML_TYPE_I8 || prop.b != GGML_TYPE_I8 || prop.accumulator != GGML_TYPE_I32 || prop.result != GGML_TYPE_I32 || prop.saturating || !prop.m || !prop.n || !prop.k)
@@ -98,7 +100,7 @@ namespace sd_vulkan_i8 {
                 d.cm_n = prop.n;
                 d.cm_k = prop.k;
             }
-            if (!prop.flexible && !prop.workgroup_scope && prop.m == 16 && prop.n == 16 && prop.k == 16)
+            if (!prop.flexible && !prop.workgroup_scope && prop.m == WMMA_EDGE && prop.n == WMMA_EDGE && prop.k == WMMA_EDGE)
                 d.cm1_amd = true;
             if (prop.flexible && prop.workgroup_scope && prop.invocations == 128 && 128 % prop.m == 0 && 64 % prop.n == 0 && 64 % prop.k == 0 && sizeof(sd_vulkan_shaders::mul_mat_i8_tensorwise_cm2) > 4) {
                 d.cm2 = true;
@@ -110,13 +112,16 @@ namespace sd_vulkan_i8 {
         }
         d.cm1_amd = d.cm1_amd && sizeof(sd_vulkan_shaders::mul_mat_i8_tensorwise_cm1_amd) > 4 &&
                     d.info.subgroup_size_control && d.info.subgroup_min_size <= 64 && d.info.subgroup_max_size >= 64 &&
-                    d.info.full_subgroups && d.info.max_group_invocations >= 256 &&
-                    d.info.max_group_size[0] >= 256 && d.compute.shared_memory >= i8_cm1_amd_shared(4) &&
-                    sd_backend_is_amd_vulkan(dev);
+                    d.info.full_subgroups && d.info.max_group_invocations >= GEMM_THREADS &&
+                    d.info.max_group_size[0] >= GEMM_THREADS && d.compute.shared_memory >= i8_cm1_amd_shared(I8_PANEL_VECTORS) &&
+                    d.amd;
         return d.info.integer_dot_product && sizeof(sd_vulkan_shaders::mul_mat_i8_tensorwise) > 4;
     }
+    static bool small_cm1(const Device& d, int64_t rows, int64_t cols) {
+        return (rows < GEMM_TILE || cols % GEMM_TILE) && d.info.subgroup_min_size <= WAVE32;
+    }
     static bool use_cm1_amd(const Device& d, int64_t rows, int64_t cols) {
-        return d.cm1_amd && rows >= 128 && cols % 128 == 0;
+        return d.cm1_amd && (small_cm1(d, rows, cols) ? cols % I8_SMALL_TILE == 0 : rows >= GEMM_TILE && cols % GEMM_TILE == 0);
     }
     static const ggml_tensor* node(const ggml_cgraph* graph, int i) {
         return ggml_graph_node(const_cast<ggml_cgraph*>(graph), i);
@@ -154,19 +159,19 @@ namespace sd_vulkan_i8 {
     }
     static bool can_modulate(const Device& d, int64_t k) {
         // One row and one vec2 reduction slot per thread live in shared memory.
-        return k > 0 && k % 256 == 0 && k <= SD_RMS_THREADS * SD_RMS_ITERATIONS &&
+        return k > 0 && k % ROT_GROUP == 0 && k <= UINT32_MAX &&
                d.info.max_group_invocations >= SD_RMS_THREADS && d.info.max_group_size[0] >= SD_RMS_THREADS &&
-               d.compute.shared_memory >= (k + 2 * SD_RMS_THREADS) * sizeof(float);
+               d.compute.shared_memory >= (uint64_t(k) + SD_RMS_REDUCTION_FLOATS * SD_RMS_THREADS) * sizeof(float);
     }
     static bool can_quantize(const Device& d, const ggml_tensor* dst, bool allow_unrotated = false) {
         int group;
-        if (!sd_ggml_convrot_describe(dst, &group) || (group != 256 && !(allow_unrotated && group == 1)) ||
+        if (!sd_ggml_convrot_describe(dst, &group) || (group != ROT_GROUP && !(allow_unrotated && group == 1)) ||
             !bounded(d, dst) || !bounded(d, dst->src[0]))
             return false;
         const auto* x = dst->src[0];
-        if (group == 1 && (x->ne[0] % 256 || (uint64_t(x->ne[0]) * GGML_PAD(ggml_nrows(x), 4)) % d.info.buffer_alignment))
+        if (group == 1 && (x->ne[0] % ROT_GROUP || (uint64_t(x->ne[0]) * GGML_PAD(ggml_nrows(x), 4)) % d.info.buffer_alignment))
             return false;
-        return x->ne[0] <= UINT32_MAX && ggml_nrows(x) <= UINT32_MAX && d.info.max_group_invocations >= 256 && d.info.max_group_size[0] >= 256;
+        return x->ne[0] <= UINT32_MAX && ggml_nrows(x) <= UINT32_MAX && d.info.max_group_invocations >= ROT_THREADS && d.info.max_group_size[0] >= ROT_THREADS;
     }
     static uint64_t w4a8_chunk_cols(const Device& d, const SDI8Operation& op) {
         const auto max_bytes = std::min<uint64_t>(UINT32_MAX, d.info.max_buffer_range);
@@ -176,24 +181,30 @@ namespace sd_vulkan_i8 {
         const auto alignment = std::max<uint64_t>(128, d.info.buffer_alignment / sizeof(float));
         return max_bytes / op.k() / alignment * alignment;
     }
-    static bool is_unchunked_matmul(const Device& d, const ggml_tensor* mat) {
+    static bool is_unchunked_matmul(const Device& d, const ggml_tensor* mat, bool allow_bias) {
         SDI8Operation op;
         // SwiGLU and residual epilogues index full-width projections.
-        return sd_ggml_i8_describe(mat, &op) &&
+        return sd_ggml_i8_describe(mat, &op) && (allow_bias || (!op.bias && !op.codebook)) &&
                (!op.codebook || w4a8_chunk_cols(d, op) == uint64_t(op.weight->ne[1]));
     }
+    // Bound the worst signed byte product, including two -128 operands.
+    constexpr int max_dot_k = INT32_MAX / (INT8_MIN * INT8_MIN);
     static bool can_matmul(const Device& d, const ggml_tensor* dst) {
         SDI8Operation op;
-        if (!sd_ggml_i8_describe(dst, &op) || !op.packed || !op.weight_scale || !bounded(d, dst))
+        if (!sd_ggml_i8_describe(dst, &op) || !op.weight_scale || !bounded(d, dst))
             return false;
-        for (auto* t : {op.weight, op.input, op.weight_scale, op.bias})
+        // Separate INT8 rows have no padding. The AMD kernel clamps panel reads to the last row.
+        if (op.k() > max_dot_k ||
+            (!op.packed && (!op.input_scale || op.codebook || d.cm2 || !use_cm1_amd(d, ggml_nrows(dst), dst->ne[0]))))
+            return false;
+        for (auto* t : {op.weight, op.input, op.input_scale, op.weight_scale, op.bias})
             if (t && !bounded(d, t))
                 return false;
         if (op.codebook && (!bounded(d, op.codebook) || !bounded(d, op.relative_scale) || !w4a8_chunk_cols(d, op)))
             return false;
         const uint64_t k = op.k(), cols = op.weight->ne[1], rows = ggml_nrows(dst);
         return k % 64 == 0 && k <= UINT32_MAX && ggml_nelements(dst) <= UINT32_MAX &&
-               (k * ((rows + 3) / 4 * 4)) % d.info.buffer_alignment == 0 &&
+               (!op.packed || (k * ((rows + 3) / 4 * 4)) % d.info.buffer_alignment == 0) &&
                (cols + 63) / 64 <= d.info.max_group_count[0] && (rows + 31) / 32 <= d.info.max_group_count[1] &&
                d.info.max_group_invocations >= 256 && d.info.max_group_size[0] >= 16 && d.info.max_group_size[1] >= 16;
     }
@@ -214,47 +225,69 @@ namespace sd_vulkan_i8 {
                (n + 63) / 64 <= d.info.max_group_count[0] && (rows + 31) / 32 <= d.info.max_group_count[1] &&
                d.info.max_group_invocations >= 256 && d.info.max_group_size[0] >= 16 && d.info.max_group_size[1] >= 16;
     }
-    static bool can_fuse_sigmoid_convrot(const Device& device, const ggml_cgraph* graph, int i) {
-        if (i + 2 >= count_nodes(graph) || !device.subgroup) {
-            return false;
-        }
-        const ggml_tensor* sigmoid = node(graph, i);
-        const ggml_tensor* mul     = node(graph, i + 1);
-        const ggml_tensor* quant   = node(graph, i + 2);
-        if (sigmoid->op != GGML_OP_UNARY || ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID ||
-            mul->op != GGML_OP_MUL || mul->src[1] != sigmoid ||
-            !is_convrot(quant) || quant->src[0] != mul ||
-            sigmoid->ne[0] != 6144 || !ggml_are_same_shape(sigmoid, mul->src[0]) ||
-            !can_quantize(device, quant, true)) {
-            return false;
-        }
-        for (const ggml_tensor* tensor : {sigmoid->src[0], mul->src[0]}) {
-            if (tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor) ||
-                tensor->view_offs % device.info.buffer_alignment != 0) {
-                return false;
-            }
-        }
-        return true;
+    static bool retain_convrot_row(int64_t k) {
+        // Limit live floats per lane in the register variant. Wider rows use two passes.
+        constexpr uint32_t max_lane_values = 64;
+        return k > 0 && k % ROT_GROUP == 0 && k / ROT_GROUP <= (max_lane_values / ROT_LANE_VALUES) * ROT_WAVES;
+    }
+    enum class Activation : uint32_t {
+        swiglu  = ROT_SWIGLU,
+        sigmoid = ROT_SIGMOID,
+        situ    = ROT_SITU,
+        gelu    = ROT_GELU,
+        scale   = ROT_SCALE
+    };
+
+    static Activation activation(const ggml_tensor* first) {
+        if (first->op == GGML_OP_SCALE)
+            return Activation::scale;
+        if (first->op == GGML_OP_GLU)
+            return ggml_get_glu_op(first) == GGML_GLU_OP_SITU ? Activation::situ : Activation::swiglu;
+        const auto op = ggml_get_unary_op(first);
+        return op == GGML_UNARY_OP_GELU ? Activation::gelu : op == GGML_UNARY_OP_SIGMOID ? Activation::sigmoid
+                                                                                         : Activation::swiglu;
     }
 
-    static bool can_fuse_swiglu_convrot(const Device& device, const ggml_cgraph* graph, int i) {
-        if (i + 1 >= count_nodes(graph) || !device.subgroup) {
-            return false;
-        }
-        const ggml_tensor* glu   = node(graph, i);
-        const ggml_tensor* quant = node(graph, i + 1);
-        if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
-            glu->src[1] == nullptr || param_i32(glu, 1) != 0 ||
-            !is_convrot(quant) || quant->src[0] != glu ||
-            !can_quantize(device, quant, true) || !ggml_is_contiguous(glu->src[0]) || !ggml_is_contiguous(glu->src[1])) {
-            return false;
-        }
-        for (const ggml_tensor* tensor : {glu->src[0], glu->src[1]}) {
-            if (tensor->type != GGML_TYPE_F32 || tensor->view_offs % device.info.buffer_alignment != 0) {
-                return false;
-            }
-        }
-        return true;
+    static const ggml_tensor* multiplier(const ggml_tensor* unary, const ggml_tensor* mul) {
+        return mul->src[0] == unary ? mul->src[1] : mul->src[1] == unary ? mul->src[0]
+                                                                         : nullptr;
+    }
+
+    static int match_activation(const Device& d, const ggml_cgraph* graph, int i) {
+        if (i + 1 >= count_nodes(graph) || !d.subgroup)
+            return 0;
+        const auto* first     = node(graph, i);
+        const auto* x         = first->src[0];
+        const ggml_tensor* up = nullptr;
+        int count             = 2;
+        if (first->op == GGML_OP_UNARY) {
+            const auto op = ggml_get_unary_op(first);
+            if (op == GGML_UNARY_OP_SILU || op == GGML_UNARY_OP_SIGMOID) {
+                const auto* mul = node(graph, i + 1);
+                if (i + 2 >= count_nodes(graph) || mul->op != GGML_OP_MUL)
+                    return 0;
+                up = multiplier(first, mul);
+                if (!up || up == first || !ggml_are_same_shape(x, up))
+                    return 0;
+                count = 3;
+            } else if (op != GGML_UNARY_OP_GELU)
+                return 0;
+        } else if (first->op == GGML_OP_GLU) {
+            const auto op = ggml_get_glu_op(first);
+            if (op != GGML_GLU_OP_SWIGLU && op != GGML_GLU_OP_SITU)
+                return 0;
+            up = first->src[1];
+            if (up ? (!ggml_are_same_shape(up, x) || first->op_params[1]) : (x->ne[0] != 2 * first->ne[0]))
+                return 0;
+        } else if (first->op != GGML_OP_SCALE)
+            return 0;
+        const auto* quant = node(graph, i + count - 1);
+        if (!is_convrot(quant) || quant->src[0] != node(graph, i + count - 2) || !can_quantize(d, quant, true))
+            return 0;
+        for (const auto* t : {x, up})
+            if (t && (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !bounded(d, t)))
+                return 0;
+        return count;
     }
 
     static int match_modulate_convrot(const Device& device, const ggml_cgraph* graph, int quant_idx, int* indices) {
@@ -269,7 +302,10 @@ namespace sd_vulkan_i8 {
 
         const ggml_tensor* mod = nullptr;
         const bool affine      = sd_ggml_modulate_describe(quant->src[0]);
-        const int count        = affine ? 2 : 3;
+        // RADV can round fused LayerNorm variance differently, changing INT8 bins.
+        // Keep its native normalization and fuse only the following multiply.
+        const bool include_norm = !affine && !device.amd;
+        const int count         = include_norm ? 3 : 2;
         if (affine) {
             nodes[0]                  = quant->src[0];
             nodes[1]                  = quant;
@@ -284,15 +320,16 @@ namespace sd_vulkan_i8 {
             if (mul->op != GGML_OP_MUL || mul->src[0]->op != GGML_OP_NORM) {
                 return 0;
             }
-            nodes[0] = mul->src[0];
-            nodes[1] = mul;
-            nodes[2] = quant;
-            mod      = mul->src[1];
+            if (include_norm)
+                nodes[0] = mul->src[0];
+            nodes[count - 2] = mul;
+            nodes[count - 1] = quant;
+            mod              = mul->src[1];
         }
         const ggml_tensor* x = nodes[0]->src[0];
         // NORM's variance can round differently from the standalone shader on
         // partial or odd passes. Restrict it to tested pairs of full passes.
-        if (!affine && x->ne[0] % (2 * SD_RMS_THREADS))
+        if (include_norm && x->ne[0] % (2 * SD_RMS_THREADS))
             return 0;
         if (!can_modulate(device, x->ne[0]) || !bounded(device, x, false) || !bounded(device, mod, false) ||
             (affine && nodes[0]->src[2] && !bounded(device, nodes[0]->src[2], false)) ||
@@ -314,9 +351,8 @@ namespace sd_vulkan_i8 {
         return next < 0 ? count : 0;
     }
 
-    static int match_rms_modulate_convrot(const Device& device, const ggml_cgraph* graph, int q, int* indices) {
-        if (q < 3 || q >= count_nodes(graph) || !device.compute.subgroup_arithmetic || !device.info.full_subgroups ||
-            (device.info.subgroup_size != 32 && device.info.subgroup_size != 64))
+    static int match_norm_modulate_convrot(const Device& device, const ggml_cgraph* graph, int q, int* indices) {
+        if (q < 2 || q >= count_nodes(graph))
             return 0;
         const auto* quant  = node(graph, q);
         const auto* affine = quant->src[0];
@@ -327,22 +363,33 @@ namespace sd_vulkan_i8 {
                 return 0;
             indices[2] = q - 1;
             indices[3] = q;
-        } else if (match_modulate_convrot(device, graph, q, indices + 2) != 2) {
+        } else if (!sd_ggml_modulate_describe(affine) || match_modulate_convrot(device, graph, q, indices + 2) != 2) {
             return 0;
         }
-        const auto weighted = node(graph, indices[2])->src[0];
-        if (weighted->op != GGML_OP_MUL || weighted->src[0]->op != GGML_OP_RMS_NORM || weighted->ne[0] <= SD_RMS_THREADS / 2) {
+        const auto* weighted = affine->src[0];
+        const auto* norm     = weighted->op == GGML_OP_MUL ? weighted->src[0] : weighted;
+        if (norm->op == GGML_OP_RMS_NORM) {
+            if (!device.compute.subgroup_arithmetic || !device.info.full_subgroups ||
+                (device.info.subgroup_size != WAVE32 && device.info.subgroup_size != WAVE64) || norm->ne[0] <= SD_RMS_THREADS / 2)
+                return 0;
+        } else if (device.amd || norm->op != GGML_OP_NORM || norm != weighted || norm->ne[0] % (2 * SD_RMS_THREADS) ||
+                   !sd_ggml_modulate_describe(affine))
             return 0;
-        }
-        const auto norm   = weighted->src[0];
-        const auto x      = norm->src[0];
-        const auto weight = weighted->src[1];
-        if (!bounded(device, x, false) || !bounded(device, weight, false) || x->type != GGML_TYPE_F32 ||
-            !ggml_is_contiguous(x) || weight->type != GGML_TYPE_F32 ||
-            !ggml_are_same_shape(x, weighted) || !ggml_is_contiguous(weight) ||
-            ggml_nelements(weight) != x->ne[0] || weight->ne[0] != x->ne[0]) {
+        const auto* x = norm->src[0];
+        if (!bounded(device, x, false) || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_are_same_shape(x, weighted))
             return 0;
+        if (weighted == norm) {
+            if (indices[2] < 1 || node(graph, indices[2] - 1) != norm)
+                return 0;
+            indices[0] = indices[2] - 1;
+            indices[1] = indices[2];
+            indices[2] = q;
+            return 3;
         }
+        const auto* weight = weighted->src[1];
+        if (!bounded(device, weight, false) || weight->type != GGML_TYPE_F32 || !ggml_is_contiguous(weight) ||
+            ggml_nelements(weight) != x->ne[0] || weight->ne[0] != x->ne[0])
+            return 0;
         int next = 1;
         for (int j = indices[2] - 1; j >= std::max(0, indices[2] - 64) && next >= 0; --j) {
             if (node(graph, j) == (next == 1 ? weighted : norm)) {
@@ -355,19 +402,18 @@ namespace sd_vulkan_i8 {
 
     static int can_fuse_modulate_convrot(const Device& device, const ggml_cgraph* graph, int i) {
         const ggml_op op = node(graph, i)->op;
-        if (op == GGML_OP_RMS_NORM) {
+        if (op == GGML_OP_RMS_NORM || op == GGML_OP_NORM) {
             int indices[4];
-            if (match_rms_modulate_convrot(device, graph, i + 3, indices) != 4) {
-                return 0;
+            for (int count : {3, 4}) {
+                if (match_norm_modulate_convrot(device, graph, i + count - 1, indices) != count)
+                    continue;
+                for (int j = 0; j < count; ++j)
+                    if (indices[j] != i + j)
+                        return 0;
+                return count;
             }
-            for (int j = 0; j < 4; ++j) {
-                if (indices[j] != i + j) {
-                    return 0;
-                }
-            }
-            return 4;
         }
-        if (op != GGML_OP_NORM && !sd_ggml_modulate_describe(node(graph, i))) {
+        if (op != (device.amd ? GGML_OP_MUL : GGML_OP_NORM) && !sd_ggml_modulate_describe(node(graph, i))) {
             return 0;
         }
         const int count = op == GGML_OP_NORM ? 3 : 2;
@@ -385,7 +431,7 @@ namespace sd_vulkan_i8 {
 
     static bool use_cm1_swiglu(const Device& d, const ggml_tensor* mat) {
         return !d.cm2 && use_cm1_amd(d, ggml_nrows(mat), mat->ne[0]) &&
-               d.compute.shared_memory >= i8_cm1_amd_shared(4, true);
+               d.compute.shared_memory >= i8_cm1_amd_shared(I8_PANEL_VECTORS, true);
     }
 
     static bool match_i8_swiglu_split(const Device& device, const ggml_cgraph* graph, int i, int* indices) {
@@ -394,22 +440,24 @@ namespace sd_vulkan_i8 {
         }
         const ggml_tensor* glu = node(graph, i);
         if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
-            param_i32(glu, 1) != 0 || glu->src[1] == nullptr || glu->ne[0] % 128 != 0 ||
+            param_i32(glu, 1) != 0 || glu->src[1] == nullptr || glu->ne[0] % (device.cm2_small ? GEMM_TILE : I8_SMALL_TILE) != 0 ||
             glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
             glu->view_offs % device.info.buffer_alignment != 0) {
             return false;
         }
         const ggml_tensor* gate = glu->src[0];
         const ggml_tensor* up   = glu->src[1];
+        if (!device.cm2 && small_cm1(device, ggml_nrows(glu), glu->ne[0]) && glu->ne[0] / (I8_SMALL_TILE / 2) > device.info.max_group_count[0])
+            return false;
         SDI8Operation gate_op, up_op;
         if (gate == up || (!device.cm2_small && !use_cm1_swiglu(device, gate)) ||
             !sd_ggml_i8_describe(gate, &gate_op) || !sd_ggml_i8_describe(up, &up_op) ||
-            gate_op.codebook || up_op.codebook || gate_op.input != up_op.input || !ggml_are_same_shape(gate, up)) {
+            gate_op.codebook || up_op.codebook || gate_op.bias || up_op.bias ||
+            gate_op.input != up_op.input || gate_op.input_scale != up_op.input_scale || !ggml_are_same_shape(gate, up)) {
             return false;
         }
         for (auto mat : {gate, up}) {
-            if (!is_mat(mat) || mat->view_src != nullptr || mat->src[3] != nullptr ||
-                !can_matmul(device, mat)) {
+            if (mat->view_src != nullptr || !can_matmul(device, mat)) {
                 return false;
             }
         }
@@ -435,8 +483,8 @@ namespace sd_vulkan_i8 {
     static bool swiglu_projection(const Device& device, const ggml_tensor* mat) {
         if (!device.cm2_small && !use_cm1_swiglu(device, mat))
             return false;
-        return is_unchunked_matmul(device, mat) && can_matmul(device, mat) &&
-               mat->view_src == nullptr && (!device.cm2_small || mat->src[3] == nullptr) && mat->ne[0] % 256 == 0;
+        return is_unchunked_matmul(device, mat, !device.cm2_small) && can_matmul(device, mat) &&
+               mat->view_src == nullptr && mat->ne[0] % (device.cm2_small ? 2 * GEMM_TILE : I8_SMALL_TILE) == 0;
     }
     static bool can_fuse_i8_swiglu(const Device& device, const ggml_cgraph* graph, int i) {
         if (i + 1 >= count_nodes(graph))
@@ -465,7 +513,7 @@ namespace sd_vulkan_i8 {
         const ggml_tensor* scaled_mat = mul->src[0];
         const bool scaled             = scaled_mat->op == GGML_OP_SCALE;
         const ggml_tensor* mat        = scaled ? scaled_mat->src[0] : scaled_mat;
-        if (!is_unchunked_matmul(device, mat) || !can_matmul(device, mat) || mat->src[3] != nullptr ||
+        if (!is_unchunked_matmul(device, mat, false) || !can_matmul(device, mat) ||
             (!device.cm2 && !use_cm1_amd(device, ggml_nrows(mat), mat->ne[0])) ||
             (scaled && param_f32(scaled_mat, 1) != 0.0f)) {
             return 0;
@@ -583,6 +631,10 @@ namespace sd_vulkan_i8 {
 
     struct QuantParameters {
         uint32_t k, rows;
+    };
+    struct ActivationParameters {
+        uint32_t k, rows;
+        float scale, bias;
     };
     struct PackParameters {
         uint32_t words_per_row, rows, scale_offset;
@@ -708,25 +760,27 @@ namespace sd_vulkan_i8 {
                 pipeline = q8 ? SD_VK_PIPELINE(requantize_q8_subgroup, 2, PackParameters) : SD_VK_PIPELINE(quantize_i8_rowwise_subgroup, 2, PackParameters);
             }
             pipeline.full_subgroups         = d.info.full_subgroups;
-            pipeline.required_subgroup_size = d.info.subgroup_size_control ? 32 : 0;
+            pipeline.required_subgroup_size = d.info.subgroup_size_control ? ROT_LANES : 0;
         }
         return finish(e, d, output, dst, alias, d.api->dispatch(e->backend, &pipeline, bindings, &pc, groups));
     }
     static ggml_status quantize(const ggml_ext_execution_context* e, const Device& d, ggml_tensor* const* nodes, int count, int group) {
         const auto* output                          = nodes[count - 1];
         const auto* first                           = nodes[0];
-        const bool modulate                         = count > 1 && (first->op == GGML_OP_NORM || sd_ggml_modulate_describe(first) || first->op == GGML_OP_RMS_NORM);
+        const bool modulate                         = count > 1 && (first->op == GGML_OP_NORM || first->op == GGML_OP_MUL || sd_ggml_modulate_describe(first) || first->op == GGML_OP_RMS_NORM);
         const bool rms                              = modulate && first->op == GGML_OP_RMS_NORM;
-        const bool affine                           = modulate && (rms || sd_ggml_modulate_describe(first));
-        const bool sigmoid                          = count > 1 && first->op == GGML_OP_UNARY;
+        const bool affine                           = modulate && (rms || sd_ggml_modulate_describe(nodes[count - 2]));
+        const bool norm                             = modulate && first->op == GGML_OP_NORM;
+        const bool weighted                         = rms && count == 4;
+        const bool fused                            = count > 1 && !modulate;
         const auto* x                               = count == 1 ? output->src[0] : first->src[0];
-        const auto* up                              = count == 1 || modulate ? nullptr : sigmoid ? nodes[1]->src[0]
-                                                                                                 : first->src[1];
-        const int extra                             = rms ? 2 : 0;
-        const auto* mod                             = modulate ? nodes[extra + (affine ? 0 : 1)]->src[1] : nullptr;
-        const auto* shift                           = modulate ? (affine ? nodes[extra]->src[2] : mod) : nullptr;
-        const auto* ids                             = rms ? nodes[extra]->src[3] : nullptr;
-        const auto* weight                          = rms ? nodes[1]->src[1] : x;
+        const auto* up                              = !fused ? nullptr : count == 3 ? multiplier(first, nodes[1])
+                                                                                    : first->src[1];
+        const auto* modulation                      = modulate ? nodes[count - 2] : nullptr;
+        const auto* mod                             = modulation ? modulation->src[1] : nullptr;
+        const auto* shift                           = affine ? modulation->src[2] : nullptr;
+        const auto* ids                             = rms ? modulation->src[3] : nullptr;
+        const auto* weight                          = weighted ? nodes[1]->src[1] : x;
         std::vector<ggml_ext_vulkan_binding> inputs = {{x}};
         if (up)
             inputs.push_back({up});
@@ -743,16 +797,33 @@ namespace sd_vulkan_i8 {
         bool alias;
         if (!output_binding(e, d, output, inputs, dst, alias))
             return GGML_STATUS_FAILED;
-        const uint32_t k = uint32_t(x->ne[0]), rows = uint32_t(ggml_nrows(x));
+        const uint32_t k = uint32_t(output->src[0]->ne[0]), rows = uint32_t(ggml_nrows(x));
         const size_t scale_offset = size_t(k) * ((uint64_t(rows) + 3) / 4 * 4);
         auto packed = range(dst, 0, scale_offset), scales = range(dst, scale_offset, size_t(rows) * 4);
         const uint32_t groups[] = {std::min(rows, d.info.max_group_count[0]), 1, 1};
         ggml_status status;
-        if (modulate) {
+        if (fused) {
+            const bool pair                          = first->op == GGML_OP_GLU && !up;
+            const uint32_t layout                    = pair ? (first->op_params[1] ? ROT_UP_FIRST : ROT_GATE_FIRST) : ROT_SEPARATE;
+            const uint32_t constants[]               = {k, uint32_t(activation(first)), layout, uint32_t(group == ROT_GROUP)};
+            auto pipeline                            = retain_convrot_row(k) ? SD_VK_PIPELINE(fused_quantize_i8_register, 4, ActivationParameters)
+                                                                             : SD_VK_PIPELINE(fused_quantize_i8, 4, ActivationParameters);
+            pipeline.constants                       = constants;
+            pipeline.constant_count                  = 4;
+            pipeline.full_subgroups                  = true;
+            pipeline.required_subgroup_size          = d.info.subgroup_size_control ? ROT_LANES : 0;
+            const ggml_ext_vulkan_binding bindings[] = {{x}, packed, scales, {up ? up : x}};
+            ActivationParameters pc                  = {k, rows, 1.f, 0.f};
+            if (first->op == GGML_OP_SCALE) {
+                pc.scale = param_f32(first, 0);
+                pc.bias  = param_f32(first, 1);
+            }
+            status = d.api->dispatch(e->backend, &pipeline, bindings, &pc, groups);
+        } else if (modulate) {
             std::vector<ggml_ext_vulkan_binding> bindings = {{x}, {mod}, {shift ? shift : mod}, packed, scales};
             if (rms)
                 bindings.push_back({weight});
-            ModulateParameters pc = {rows, 0, 0, 0, affine && !rms ? 0.f : param_f32(first, 0), k, 0, 0, 0};
+            ModulateParameters pc = {rows, 0, 0, 0, rms || norm ? param_f32(first, 0) : 0.f, k, 0, 0, 0};
             uint32_t* offsets[]   = {&pc.x_offset, &pc.m_offset, &pc.h_offset, nullptr, nullptr, &pc.w_offset};
             for (size_t i = 0; i < bindings.size(); ++i)
                 if (offsets[i]) {
@@ -769,38 +840,25 @@ namespace sd_vulkan_i8 {
                 pipeline = SD_VK_PIPELINE(indexed_rms_convrot, 7, ModulateParameters);
             }
             pipeline.full_subgroups    = rms;
-            const uint32_t constants[] = {k, uint32_t(affine), uint32_t(shift != nullptr), uint32_t(group == 256)};
+            const uint32_t constants[] = {k, uint32_t(affine), uint32_t(shift != nullptr), uint32_t(group == ROT_GROUP), uint32_t(rms ? weighted : norm)};
             pipeline.constants         = constants;
-            pipeline.constant_count    = 4;
+            pipeline.constant_count    = 5;
             status                     = d.api->dispatch(e->backend, &pipeline, bindings.data(), &pc, groups);
         } else {
-            ggml_ext_vulkan_binding bindings[] = {{x}, packed, scales, {up}};
+            ggml_ext_vulkan_binding bindings[] = {{x}, packed, scales};
             auto pipeline                      = group == 64 ? SD_VK_PIPELINE(quantize_i8_convrot_h64, 3, QuantParameters) : SD_VK_PIPELINE(quantize_i8_convrot, 3, QuantParameters);
-            bool subgroup                      = group == 256 && d.subgroup && k >= 1024;
+            bool subgroup                      = group == ROT_GROUP && d.subgroup && k >= 1024;
             uint32_t width                     = k;
+            const bool retain                  = retain_convrot_row(k);
             if (subgroup) {
-                pipeline = SD_VK_PIPELINE(quantize_i8_convrot_subgroup, 3, QuantParameters);
-                if (!up && ((uint64_t(k) + 2047) / 2048) * 8 <= 64) {
-                    pipeline                = SD_VK_PIPELINE(quantize_i8_convrot_register, 3, QuantParameters);
+                pipeline = retain ? SD_VK_PIPELINE(quantize_i8_convrot_register, 3, QuantParameters)
+                                  : SD_VK_PIPELINE(quantize_i8_convrot_subgroup, 3, QuantParameters);
+                if (retain) {
                     pipeline.constants      = &width;
                     pipeline.constant_count = 1;
                 }
-            }
-            if (up) {
-                subgroup = true;
-                if (group == 1) {
-                    pipeline = k == 16384 ? SD_VK_PIPELINE(swiglu_quantize_i8_rowwise_16384, 4, QuantParameters) : SD_VK_PIPELINE(swiglu_quantize_i8_rowwise, 4, QuantParameters);
-                    if (sigmoid)
-                        pipeline = SD_VK_PIPELINE(sigmoid_quantize_i8_rowwise_6144, 4, QuantParameters);
-                } else {
-                    pipeline = k == 16384 ? SD_VK_PIPELINE(swiglu_quantize_i8_convrot_16384, 4, QuantParameters) : SD_VK_PIPELINE(swiglu_quantize_i8_convrot, 4, QuantParameters);
-                    if (sigmoid)
-                        pipeline = SD_VK_PIPELINE(sigmoid_quantize_i8_convrot_6144, 4, QuantParameters);
-                }
-            }
-            if (subgroup) {
                 pipeline.full_subgroups         = d.info.full_subgroups;
-                pipeline.required_subgroup_size = d.info.subgroup_size_control ? 32 : 0;
+                pipeline.required_subgroup_size = d.info.subgroup_size_control ? ROT_LANES : 0;
             }
             QuantParameters pc = {k, rows};
             status             = d.api->dispatch(e->backend, &pipeline, bindings, &pc, groups);
@@ -845,6 +903,8 @@ namespace sd_vulkan_i8 {
         const uint32_t k = uint32_t(op.k()), n = uint32_t(op.weight->ne[1]), rows = uint32_t(ggml_nrows(mat));
         const size_t scale_offset                   = size_t(k) * ((uint64_t(rows) + 3) / 4 * 4);
         std::vector<ggml_ext_vulkan_binding> inputs = {{op.weight}, {op.input}, {op.weight_scale}, {op.bias ? op.bias : op.weight_scale}};
+        if (op.input_scale)
+            inputs.push_back({op.input_scale});
         if (op.codebook) {
             inputs.push_back({op.codebook});
             inputs.push_back({op.relative_scale});
@@ -873,7 +933,9 @@ namespace sd_vulkan_i8 {
 
         const auto destination             = concat ? range(dst, ggml_nbytes(concat->src[0]), ggml_nbytes(tail)) : dst;
         const uint32_t output_stride       = uint32_t(tail->ne[0]);
-        ggml_ext_vulkan_binding bindings[] = {{op.weight}, {op.input, nullptr, 0, scale_offset}, {op.weight_scale}, {op.input, nullptr, scale_offset, size_t(rows) * 4}, {op.bias ? op.bias : op.weight_scale}, destination, {up_mat ? up.weight : gate}, {up_mat ? up.weight_scale : residual}};
+        const auto activations             = op.packed ? range({op.input}, 0, scale_offset) : ggml_ext_vulkan_binding{op.input};
+        const auto scales                  = op.packed ? range({op.input}, scale_offset, size_t(rows) * sizeof(float)) : ggml_ext_vulkan_binding{op.input_scale};
+        ggml_ext_vulkan_binding bindings[] = {{op.weight}, activations, {op.weight_scale}, scales, {op.bias ? op.bias : op.weight_scale}, destination, {up_mat ? up.weight : gate}, {up_mat ? up.weight_scale : residual}};
         if (ids)
             bindings[4] = {ids};
         auto multiply_chunk = [&](uint32_t first, uint32_t cols) {
@@ -911,26 +973,35 @@ namespace sd_vulkan_i8 {
                     status                = dispatch(pipeline, tail_cols, tail_rows, {tail_rows, small ? 2u : 0u, glu ? 1u : 0u, tail_cols, tail_k, gate_stride, gate_rows}, full_rows, rows - full_rows);
                 }
             } else if (use_cm1_amd(d, rows, cols)) {
-                const bool deep_k = k >= 16384 && k % 128 == 0 && d.compute.shared_memory >= i8_cm1_amd_shared(8, glu != nullptr);
-                auto pipeline     = residual ? SD_VK_PIPELINE(mul_mat_i8_residual_cm1_amd, 8, MatParameters)
-                                             : SD_VK_PIPELINE(mul_mat_i8_tensorwise_cm1_amd, 6, MatParameters);
+                constexpr uint32_t deep_vectors = 2 * I8_PANEL_VECTORS;
+                // Retain the existing Wave64 panel and interleave policy.
+                constexpr uint32_t min_deep_k = 16384;
+                const bool deep_k             = k >= min_deep_k && k % (deep_vectors * I8_VECTOR_ELEMENTS) == 0 &&
+                                                d.compute.shared_memory >= i8_cm1_amd_shared(deep_vectors, glu != nullptr);
+                auto pipeline                 = residual ? SD_VK_PIPELINE(mul_mat_i8_residual_cm1_amd, 8, MatParameters)
+                                                         : SD_VK_PIPELINE(mul_mat_i8_tensorwise_cm1_amd, 6, MatParameters);
                 if (glu) {
                     pipeline = up_mat ? SD_VK_PIPELINE(mul_mat_i8_swiglu_split_cm1_amd, 8, MatParameters)
                                       : SD_VK_PIPELINE(mul_mat_i8_swiglu_cm1_amd, 6, MatParameters);
                 }
-                pipeline.full_subgroups         = true;
-                pipeline.required_subgroup_size = 64;
-                constexpr uint32_t large_tile   = 256;
+                pipeline.full_subgroups = true;
+                if (small_cm1(d, rows, cols)) {
+                    pipeline.required_subgroup_size = WAVE32;
+                    return dispatch(pipeline, glu ? I8_SMALL_TILE / 2 : I8_SMALL_TILE, I8_SMALL_TILE,
+                                    {I8_PANEL_VECTORS, I8_ROW_TILES, 1, gate_stride, gate_rows, I8_SMALL_THREADS, WAVE32}, 0, rows);
+                }
+                pipeline.required_subgroup_size = WAVE64;
+                constexpr uint32_t large_tile   = 2 * GEMM_TILE;
                 const bool wide                 = rows >= 2048 && !deep_k;
                 const bool large                = wide && !residual && !op.bias &&
                                                   output_cols % (glu ? large_tile / 2 : large_tile) == 0 &&
-                                                  d.info.max_group_size[0] >= 2 * large_tile && d.info.max_group_invocations >= 2 * large_tile &&
-                                                  d.compute.shared_memory >= i8_cm1_amd_shared(4, glu != nullptr, large_tile);
-                const uint32_t tile             = large ? large_tile : 128;
-                const uint32_t row_tiles        = wide && !large ? 8u : 4u;
+                                                  d.info.max_group_size[0] >= 2 * GEMM_THREADS && d.info.max_group_invocations >= 2 * GEMM_THREADS &&
+                                                  d.compute.shared_memory >= i8_cm1_amd_shared(I8_PANEL_VECTORS, glu != nullptr, large_tile);
+                const uint32_t tile             = large ? large_tile : GEMM_TILE;
+                const uint32_t row_tiles        = wide && !large ? 2 * I8_ROW_TILES : I8_ROW_TILES;
                 const uint32_t interleave       = !wide ? 1u : (large || k % 2048 == 0 ? 16u : 2u);
                 status                          = dispatch(pipeline, glu ? tile / 2 : tile, tile,
-                                                           {deep_k ? 8u : 4u, row_tiles, interleave, gate_stride, gate_rows, 2 * tile}, 0, rows);
+                                                           {deep_k ? deep_vectors : I8_PANEL_VECTORS, row_tiles, interleave, gate_stride, gate_rows, tile / GEMM_WAVE_COLS * GEMM_WAVE_ROWS * WAVE64, WAVE64}, 0, rows);
             } else {
                 uint32_t coop_rows = 0;
                 if (d.cm_m && k % d.cm_k == 0 && cols % (4 * d.cm_n) == 0 &&
@@ -1034,10 +1105,10 @@ namespace sd_vulkan_i8 {
             pipeline.constant_count = 3;
             tile_cols               = constants[0];
             tile_rows               = constants[1];
-        } else if (use_matrix && use_cm1_amd(d, rows, n) && aligned(op.weight, 8)) {
+        } else if (use_matrix && d.cm1_amd && rows >= GEMM_TILE && n % GEMM_TILE == 0 && aligned(op.weight, 8)) {
             pipeline                        = SD_VK_PIPELINE(mul_mat_w4a4_convrot_cm1_amd, 6, Parameters);
             pipeline.full_subgroups         = true;
-            pipeline.required_subgroup_size = 64;
+            pipeline.required_subgroup_size = WAVE64;
             tile_cols                       = 128;
             tile_rows                       = 128;
         }
@@ -1060,7 +1131,7 @@ namespace sd_vulkan_i8 {
         const auto k                       = n->src[0]->ne[0];
         constexpr uint32_t rotation_bytes  = 2 * 128 * 4 * sizeof(float);
         constexpr uint32_t reduction_bytes = 128 * sizeof(float);
-        return k % 256 == 0 && k <= INT_MAX / 16384 &&
+        return k % ROT_GROUP == 0 && k <= max_dot_k &&
                device_info(dev, d) && d.compute.shared_memory >= rotation_bytes + reduction_bytes && can_pack_rows(d, n);
     }
     static bool quant1_supports(ggml_backend_dev_t dev, const ggml_tensor* n, void*) {
@@ -1099,11 +1170,7 @@ namespace sd_vulkan_i8 {
             return 3;
         if (can_fuse_i8_swiglu(d, graph, first))
             return 2;
-        if (can_fuse_sigmoid_convrot(d, graph, first))
-            return 3;
-        if (can_fuse_swiglu_convrot(d, graph, first))
-            return 2;
-        return 0;
+        return match_activation(d, graph, first);
     }
     static void optimize(ggml_backend_dev_t dev, ggml_cgraph* graph, void*) {
         Device d;
@@ -1111,7 +1178,7 @@ namespace sd_vulkan_i8 {
             return;
         for (int last = 1; last < count_nodes(graph); ++last) {
             int indices[6];
-            int count = match_rms_modulate_convrot(d, graph, last, indices);
+            int count = match_norm_modulate_convrot(d, graph, last, indices);
             if (!count)
                 count = match_modulate_convrot(d, graph, last, indices);
             if (!count)
@@ -1295,10 +1362,11 @@ void sd_ggml_register_vulkan_i8(ggml_backend_dev_t device) {
         ggml_op op;
         const char* name;
     } fusions[] = {
-        {GGML_OP_NORM, "sd.norm_convrot.vulkan.v1"},
+        {info.amd ? GGML_OP_MUL : GGML_OP_NORM, info.amd ? "sd.mul_convrot.vulkan.v1" : "sd.norm_convrot.vulkan.v1"},
         {GGML_OP_RMS_NORM, "sd.rms_modulate_convrot.vulkan.v1"},
         {GGML_OP_GLU, "sd.swiglu_convrot.vulkan.v1"},
-        {GGML_OP_UNARY, "sd.sigmoid_convrot.vulkan.v1"}};
+        {GGML_OP_UNARY, "sd.unary_convrot.vulkan.v1"},
+        {GGML_OP_SCALE, "sd.scale_convrot.vulkan.v1"}};
     for (const auto& fusion : fusions) {
         d.op   = fusion.op;
         d.name = fusion.name;

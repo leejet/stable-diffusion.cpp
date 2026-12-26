@@ -1,0 +1,39 @@
+#ifndef SD_CONVROT_LAYOUT_H
+#define SD_CONVROT_LAYOUT_H
+
+#ifdef __cplusplus
+#include <cstdint>
+namespace sd_vulkan_layout {
+#define SD_LAYOUT_UINT constexpr uint32_t
+#else
+#define SD_LAYOUT_UINT const uint
+#endif
+
+// A subgroup performs the radix-four transform of one complete H256 group.
+SD_LAYOUT_UINT ROT_GROUP = 256;
+SD_LAYOUT_UINT ROT_RADIX = 4;
+SD_LAYOUT_UINT ROT_LANES = 32;
+SD_LAYOUT_UINT ROT_THREADS = 256;
+SD_LAYOUT_UINT ROT_WAVES = ROT_THREADS / ROT_LANES;
+SD_LAYOUT_UINT ROT_LANE_VALUES = ROT_GROUP / ROT_LANES;
+SD_LAYOUT_UINT ROT_PASS = ROT_GROUP * ROT_WAVES;
+SD_LAYOUT_UINT ROT_SWIGLU = 0;
+SD_LAYOUT_UINT ROT_SIGMOID = 1;
+SD_LAYOUT_UINT ROT_SITU = 2;
+SD_LAYOUT_UINT ROT_GELU = 3;
+SD_LAYOUT_UINT ROT_SCALE = 4;
+SD_LAYOUT_UINT ROT_SEPARATE = 0;
+SD_LAYOUT_UINT ROT_GATE_FIRST = 1;
+SD_LAYOUT_UINT ROT_UP_FIRST = 2;
+
+#undef SD_LAYOUT_UINT
+#ifdef __cplusplus
+static_assert(ROT_THREADS % ROT_LANES == 0 && ROT_LANE_VALUES == 8);
+static_assert(ROT_LANE_VALUES * ROT_LANES == ROT_GROUP);
+static_assert(ROT_GROUP == ROT_RADIX * ROT_RADIX * ROT_RADIX * ROT_RADIX);
+}
+#else
+const int I8_PEAK = 127;
+const float ROT_NORMALIZATION = 1.0 / sqrt(float(ROT_GROUP));
+#endif
+#endif

@@ -1,7 +1,7 @@
 #ifndef __SD_CORE_CUDA_CONVROT_KERNEL_H__
 #define __SD_CORE_CUDA_CONVROT_KERNEL_H__
 #include <cstdint>
-#include "runtime.h"
+#include "convrot_layout.h"
 namespace SD_CUDA_NAMESPACE {
     namespace sd_convrot {
         static __device__ __forceinline__ float warp_reduce_sum(float x) {
@@ -100,7 +100,7 @@ namespace SD_CUDA_NAMESPACE {
             const float* rms_shift         = nullptr,
             const int32_t* modulation_ids  = nullptr,
             int64_t modulation_stride      = 0) {
-            constexpr int group_size       = 256;
+            constexpr int group_size       = rotation_group;
             constexpr float rotation_scale = rotate ? (1.0f / 16.0f) : 1.0f;
             static_assert(rotate || swiglu || warp_rotation);
 
@@ -111,7 +111,7 @@ namespace SD_CUDA_NAMESPACE {
             }
 
             extern __shared__ float values[];
-            __shared__ float maxima[32];
+            __shared__ float maxima[logical_warp];
             const T* src_row = src + row * src_stride;
             int8_t* dst_row  = dst + row * dst_stride;
 
@@ -122,7 +122,7 @@ namespace SD_CUDA_NAMESPACE {
                     modulation += offset;
                     rms_shift += offset;
                 }
-                __shared__ float sums[32];
+                __shared__ float sums[logical_warp];
                 // Match the unfused RMSNorm reduction across a smaller physical block.
                 const int reduction_threads = rms_vec ? k / 4 : 1024;
                 for (int virtual_tid = tid; virtual_tid < reduction_threads; virtual_tid += blockDim.x) {
@@ -212,7 +212,7 @@ namespace SD_CUDA_NAMESPACE {
                 constexpr int group_threads   = group_size / 4;
                 constexpr int groups_per_wave = 1024 / group_threads;
                 if constexpr (normalize) {
-                    __shared__ float2 sums[32];
+                    __shared__ float2 sums[logical_warp];
                     float2 mean_var = make_float2(0.0f, 0.0f);
                     for (int64_t i = tid; i < k; i += 1024) {
                         const float value = src_row[i];

@@ -145,6 +145,62 @@ Some older code in the project may not fully follow the current conventions. Ple
 When adding or modifying model implementations, follow the
 [model config and weight detection conventions](docs/development/model_config.md).
 
+### Numeric Constants
+
+Avoid magic numbers, even when a value appears only once. Derive bounds,
+strides, and offsets from types, data layouts, configuration, or device
+capabilities whenever possible. Keep literals whose meaning is clear in
+context, such as starting an index at zero or dividing a range in half.
+
+Give fixed values descriptive names in the narrowest useful scope. Include
+units where they matter, such as bytes versus elements. Explain the basis
+for a fixed limit when it is unclear. If you cannot justify the limit,
+revisit it before giving it a name. In C++, prefer `constexpr` or
+`static constexpr` and reserve macros for values the preprocessor needs.
+
+Group fixed parameters at the start of the relevant kernel or layout
+definition, before the indexing logic. Distinguish instruction shapes and
+execution modes such as wave width from tuning choices such as tile size.
+Give independent dimensions such as `wave_rows` and `wave_cols` separate names
+even when their values match. Share a constant across kernels only when its
+meaning and constraints match.
+
+When each wave covers a full subtile, derive
+`waves_x = tile_cols / wave_cols` and check
+`static_assert(tile_cols % wave_cols == 0)`. Use the same layout definitions
+for dispatch, workspace sizing, launch configuration, and device indexing.
+
+## Performance Optimizations
+
+Optimize shared operators for a class of workloads. Do not hardcode a
+benchmark's model name, dimensions, token count, resolution, or layer count
+into shared operators, kernels, or dispatch logic. Do not copy or broaden
+existing special cases just because they are already present. The same
+rules apply to named constants and helper functions.
+
+Keep device-specific decisions in the backend. Model code should query
+capabilities through shared interfaces and must not select an optimization
+by backend name, hardware vendor, or device model.
+
+Separate correctness requirements from tuning decisions.
+
+- Derive eligibility from tensor metadata, algorithm requirements, memory
+  needs, and device capabilities. Prefer divisibility, alignment, and resource
+  checks over exact dimension matches when the kernel supports a range.
+  Preserve numerical behavior and a working fallback for unsupported inputs.
+  For example, a 16×16×16 WMMA instruction alone does not require a head
+  dimension of 128. If the kernel only implements that layout, keep the guard
+  and document why.
+- Before introducing a performance threshold, benchmark both paths on
+  representative shapes on either side of the cutoff and at the boundary.
+  Include setup costs such as packing. Report the hardware, shapes, and
+  measurements that justify the choice in the PR.
+
+Verify numerical results and fallback behavior on representative shapes
+beyond the original benchmark. In the PR, explain each new shape restriction,
+distinguish required limits from tuning thresholds, and identify remaining
+model-specific exceptions and untested configurations.
+
 ## Tokenizer Data
 
 New model integrations must use an external `tokenizer.json` by default. Do not

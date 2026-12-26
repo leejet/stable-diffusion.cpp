@@ -1,7 +1,7 @@
 #ifndef __SD_CORE_CUDA_SAGEATTENTION_HIP_WMMA_CUH__
 #define __SD_CORE_CUDA_SAGEATTENTION_HIP_WMMA_CUH__
 
-#include <hip/hip_runtime.h>
+#include "../../hip_wmma_wave32.cuh"
 
 #if (defined(__gfx1200__) || defined(__gfx1201__)) && __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12) && __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12)
 #define SD_HIP_SAGE_RDNA4
@@ -19,8 +19,8 @@ namespace sd_hip::sage {
         INT8,
     };
 
-    using Float8 = float __attribute__((ext_vector_type(8)));
-    using Int8   = int __attribute__((ext_vector_type(8)));
+    using wave32::Float8;
+    using Int8 = int __attribute__((ext_vector_type(wave32::outputs)));
 
     // RDNA3 repeats the entire input in both half-waves and distributes even/odd
     // accumulator rows. RDNA4 splits both operands and results into contiguous halves.
@@ -29,8 +29,8 @@ namespace sd_hip::sage {
 #else
     static constexpr bool replicate = false;
 #endif
-    static constexpr int elements = replicate ? 16 : 8;
-    using Bytes                   = int __attribute__((ext_vector_type(elements / 4)));
+    static constexpr int elements = replicate ? wave32::tile : wave32::outputs;
+    using Bytes                   = int __attribute__((ext_vector_type(elements / sizeof(int))));
     using Halves                  = _Float16 __attribute__((ext_vector_type(elements)));
 
     template <bool Signed>
@@ -45,24 +45,8 @@ namespace sd_hip::sage {
     }
 
     static __device__ __forceinline__ int acc_index(int i) {
-        const int group = (threadIdx.x / 16) % 2;
-        return replicate ? 2 * i + group : 8 * group + i;
-    }
-
-    template <typename T>
-    static __device__ __forceinline__ T pack_probabilities(Float8 p) {
-        T result;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if constexpr (replicate) {
-                const float peer  = __shfl_xor(p[i], 16, 32);
-                result[2 * i]     = threadIdx.x & 16 ? peer : p[i];
-                result[2 * i + 1] = threadIdx.x & 16 ? p[i] : peer;
-            } else {
-                result[i] = p[i];
-            }
-        }
-        return result;
+        const int group = (threadIdx.x / wave32::tile) % 2;
+        return replicate ? 2 * i + group : wave32::outputs * group + i;
     }
 }
 

@@ -3,13 +3,19 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 
-layout(local_size_x = 32, local_size_y = 8) in;
-layout(constant_id = 0) const uint DIM      = 128;
-layout(constant_id = 1) const uint KEYS     = 64;
-layout(constant_id = 2) const bool TILED_KV = false;
-layout(constant_id = 3) const bool CAST_V   = false;
-const uint PADDED                           = (DIM + 15) / 16 * 16;
-const uint TILES                            = (DIM + 31) / 32;
+#include "f16_rne.glsl"
+
+#include "wmma_layout.h"
+
+layout(local_size_x = ATTN_PACK_EDGE, local_size_y = ATTN_PACK_THREADS_Y) in;
+layout(constant_id = 0) const uint DIM          = 128;
+layout(constant_id = 1) const uint KEYS         = 64;
+layout(constant_id = 2) const bool TILED_KV     = false;
+layout(constant_id = 3) const bool CAST_V       = false;
+layout(constant_id = 4) const bool INTERLEAVE_V = false;
+layout(constant_id = 5) const bool SCALE_V      = false;
+const uint PADDED                               = (DIM + WMMA_EDGE - 1) / WMMA_EDGE * WMMA_EDGE;
+const uint TILES                                = (DIM + ATTN_PACK_EDGE - 1) / ATTN_PACK_EDGE;
 layout(binding = 0, std430) readonly buffer V {
     float16_t v[];
 };
@@ -25,12 +31,12 @@ layout(binding = 2, std430) readonly buffer K {
 layout(binding = 3, std430) writeonly buffer PackedK {
     float16_t packed_k[];
 };
-layout(push_constant) uniform Parameters {
-    uint keys, token_stride, head_stride;
-}
-p;
+#include "attention_params.h"
+layout(push_constant) uniform PushConstants {
+    PackParameters p;
+};
 
-shared float16_t tile[32][33];
+shared float16_t tile[ATTN_PACK_EDGE][ATTN_PACK_EDGE + 1];
 
 void main() {
     const uint x = gl_LocalInvocationID.x;
@@ -38,26 +44,30 @@ void main() {
     // Strided V is token-major. Visit neighboring heads before advancing
     // the token block so concurrent groups read nearby regions of the projection.
     const uint group   = gl_WorkGroupID.y * (gl_NumWorkGroups.x / TILES) + gl_WorkGroupID.x / TILES;
-    const uint token   = (CAST_V ? group / gl_NumWorkGroups.y : gl_WorkGroupID.x / TILES) * 32;
-    const uint channel = gl_WorkGroupID.x % TILES * 32;
+    const uint token   = (CAST_V ? group / gl_NumWorkGroups.y : gl_WorkGroupID.x / TILES) * ATTN_PACK_EDGE;
+    const uint channel = gl_WorkGroupID.x % TILES * ATTN_PACK_EDGE;
     const uint head    = CAST_V ? group % gl_NumWorkGroups.y : gl_WorkGroupID.y;
-    for (uint i = y; i < 32; i += 8) {
+    for (uint i = y; i < ATTN_PACK_EDGE; i += ATTN_PACK_THREADS_Y) {
         float16_t value = float16_t(0);
         if (token + i < p.keys && channel + x < DIM) {
-            value = CAST_V ? float16_t(values[head * p.head_stride + (token + i) * p.token_stride + channel + x])
-                           : v[(head * p.keys + token + i) * DIM + channel + x];
+            if (CAST_V) {
+                const float input_v = values[input_row(p.v, head, token + i) + channel + x];
+                value               = SCALE_V ? unpackFloat2x16(f16_rne(input_v * p.scale)).x : float16_t(input_v);
+            } else
+                value = v[input_row(p.v, head, token + i) + channel + x];
         }
-        tile[i][x] = value;
+        const uint col = INTERLEAVE_V ? interleave_channel(x) : x;
+        tile[i][col]   = value;
     }
     barrier();
-    const uint base = (head * ((p.keys + KEYS - 1) / KEYS) + token / KEYS) * (PADDED * KEYS);
-    for (uint i = y; i < 32; i += 8) {
+    const uint base = (packed_plane(head, gl_NumWorkGroups.y) * ((p.keys + KEYS - 1) / KEYS) + token / KEYS) * (PADDED * KEYS);
+    for (uint i = y; i < ATTN_PACK_EDGE; i += ATTN_PACK_THREADS_Y) {
         if (TILED_KV) {
             // Store each 16x16 K and transposed V fragment in one contiguous block.
-            const uint block                           = base + ((channel + i) / 16 * (KEYS / 16) + (token % KEYS + x) / 16) * 256;
-            packed_v[block + (i % 16) * 16 + x % 16]   = tile[x][i];
-            const uint k_block                         = base + ((channel + x) / 16 * (KEYS / 16) + (token % KEYS + i) / 16) * 256;
-            packed_k[k_block + (i % 16) * 16 + x % 16] = token + i < p.keys ? k[(head * p.keys + token + i) * DIM + channel + x] : float16_t(0);
+            const uint block                                                = base + ((channel + i) / WMMA_EDGE * (KEYS / WMMA_EDGE) + (token % KEYS + x) / WMMA_EDGE) * WMMA_ELEMENTS;
+            packed_v[block + (i % WMMA_EDGE) * WMMA_EDGE + x % WMMA_EDGE]   = tile[x][i];
+            const uint k_block                                              = base + ((channel + x) / WMMA_EDGE * (KEYS / WMMA_EDGE) + (token % KEYS + i) / WMMA_EDGE) * WMMA_ELEMENTS;
+            packed_k[k_block + (i % WMMA_EDGE) * WMMA_EDGE + x % WMMA_EDGE] = token + i < p.keys ? k[input_row(p.k, head, token + i) + channel + x] : float16_t(0);
         } else if (channel + i < PADDED)
             packed_v[base + (channel + i) * KEYS + token % KEYS + x] = tile[x][i];
     }

@@ -1,6 +1,7 @@
 #version 450
 
 #extension GL_EXT_control_flow_attributes : require
+#include "convrot_layout.h"
 #include "rms_limits.h"
 
 #ifdef RMS_AFFINE
@@ -17,6 +18,11 @@ layout(constant_id = 0) const uint K         = 4096;
 layout(constant_id = 1) const bool AFFINE    = false;
 layout(constant_id = 2) const bool HAS_SHIFT = true;
 layout(constant_id = 3) const bool ROTATE    = true;
+#ifdef RMS_AFFINE
+layout(constant_id = 4) const bool WEIGHTED = true;
+#else
+layout(constant_id = 4) const bool NORMALIZE = false;
+#endif
 layout(local_size_x = SD_RMS_THREADS, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) readonly buffer X {
     float data_x[];
@@ -53,14 +59,14 @@ shared float values[K];
 shared vec2 sums[SD_RMS_THREADS];
 
 uint quantize(float value, float inv_scale) {
-    return uint(clamp(int(roundEven(value * inv_scale)), -127, 127)) & 0xffu;
+    return uint(clamp(int(roundEven(value * inv_scale)), -I8_PEAK, I8_PEAK)) & 0xffu;
 }
 
 #ifdef RMS_AFFINE
 // Keep RMS arithmetic outside the scope of precise on the quantized output.
-float rms_row(uint row, uint tid) {
+float rms_row(uint row, uint tid, uint iterations) {
     float sum = 0.0;
-    [[unroll]] for (uint col = tid, iter = 0; iter < SD_RMS_ITERATIONS; col += SD_RMS_THREADS, ++iter) {
+    [[unroll]] for (uint col = tid, iter = 0; iter < iterations; col += SD_RMS_THREADS, ++iter) {
         float x = 0.0;
         if (col < p.k) {
             x           = data_x[p.x_offset + row * K + col];
@@ -86,21 +92,30 @@ void main() {
     const uint tid = gl_LocalInvocationID.x;
     for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
 #ifdef RMS_AFFINE
-        float inv_std = rms_row(row, tid);
-        float mean    = 0.0;
+        const uint blocks = (K + SD_RMS_THREADS - 1) / SD_RMS_THREADS;
+        float inv_std;
+        if (blocks <= SD_RMS_ITERATIONS)
+            inv_std = rms_row(row, tid, SD_RMS_ITERATIONS);
+        else if (blocks <= SD_RMS_WIDE_ITERATIONS)
+            inv_std = rms_row(row, tid, SD_RMS_WIDE_ITERATIONS);
+        else if (blocks <= SD_RMS_MAX_UNROLLED_ITERATIONS)
+            inv_std = rms_row(row, tid, SD_RMS_MAX_UNROLLED_ITERATIONS);
+        else
+            inv_std = rms_row(row, tid, blocks);
+        float mean = 0.0;
 #else
         vec2 sum = vec2(0.0);
         [[unroll]] for (uint col = tid; col < K; col += SD_RMS_THREADS) {
             const float x = data_x[p.x_offset + row * K + col];
             values[col]   = x;
-            if (!AFFINE) {
+            if (NORMALIZE) {
                 sum.x += x;
                 sum.y = fma(x, x, sum.y);
             }
         }
         float mean    = 0.0;
         float inv_std = 1.0;
-        if (!AFFINE) {
+        if (NORMALIZE) {
             sums[tid] = sum;
             barrier();
             [[unroll]] for (uint stride = SD_RMS_THREADS / 2; stride > 0; stride >>= 1) {
@@ -122,7 +137,10 @@ void main() {
         [[unroll]] for (uint col = tid; col < K; col += SD_RMS_THREADS) {
             precise float value;
 #ifdef RMS_AFFINE
-            values[col] = rms_weight(inv_std, values[col], data_w[p.w_offset + col]);
+            values[col] = rms_weight(inv_std, values[col], WEIGHTED ? data_w[p.w_offset + col] : 1.0);
+#else
+            if (NORMALIZE)
+                values[col] = (values[col] - mean) * inv_std;
 #endif
             if (AFFINE) {
                 precise float modulated = values[col] * data_m[p.m_offset + offset + col];
@@ -131,18 +149,17 @@ void main() {
                     value += data_h[p.h_offset + offset + col];
                 }
             } else {
-                value = (values[col] - mean) * inv_std;
-                value *= data_m[p.m_offset + offset + col];
+                value = values[col] * data_m[p.m_offset + offset + col];
             }
-            values[col] = ROTATE ? value * (1.0 / 16.0) : value;
+            values[col] = ROTATE ? value * ROT_NORMALIZATION : value;
         }
         barrier();
         if (ROTATE) {
-            [[unroll]] for (uint stride = 1; stride < 256; stride *= 4) {
-                for (uint i = tid; i < K / 4; i += SD_RMS_THREADS) {
-                    const uint group          = i / 64;
-                    const uint lane           = i % 64;
-                    const uint base           = group * 256 + (lane / stride) * 4 * stride + lane % stride;
+            [[unroll]] for (uint stride = 1; stride < ROT_GROUP; stride *= ROT_RADIX) {
+                for (uint i = tid; i < K / ROT_RADIX; i += SD_RMS_THREADS) {
+                    const uint group          = i / (ROT_GROUP / ROT_RADIX);
+                    const uint lane           = i % (ROT_GROUP / ROT_RADIX);
+                    const uint base           = group * ROT_GROUP + (lane / stride) * ROT_RADIX * stride + lane % stride;
                     const float a             = values[base];
                     const float b             = values[base + stride];
                     const float c             = values[base + 2 * stride];
@@ -167,12 +184,12 @@ void main() {
             }
             barrier();
         }
-        const float scale     = sums[0].x / 127.0;
+        const float scale     = sums[0].x / float(I8_PEAK);
         const float inv_scale = scale == 0.0 ? 0.0 : 1.0 / scale;
         if (tid == 0) {
             data_s[row] = scale;
         }
-        for (uint i = tid; i < K / 4; i += SD_RMS_THREADS) {
+        for (uint i = tid; i < K / ROT_RADIX; i += SD_RMS_THREADS) {
             data_d[row * (K / 4) + i] = quantize(values[i * 4], inv_scale) | (quantize(values[i * 4 + 1], inv_scale) << 8) | (quantize(values[i * 4 + 2], inv_scale) << 16) | (quantize(values[i * 4 + 3], inv_scale) << 24);
         }
         barrier();
