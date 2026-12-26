@@ -388,7 +388,11 @@ endif()
 # deps
 include(cmake/ggml.cmake)
 
-add_subdirectory(thirdparty)
+function(sd_add_thirdparty)
+    set(BUILD_SHARED_LIBS OFF)
+    add_subdirectory(thirdparty)
+endfunction()
+sd_add_thirdparty()
 
 target_sources(${SD_LIB} PRIVATE $<TARGET_OBJECTS:zip>)
 target_link_libraries(${SD_LIB} PUBLIC ggml)
