@@ -41,12 +41,13 @@ namespace sd::api {
                                                                                                 : std::round(request.values.at("height").get<int>() * double(hires.scale));
         if (width < 1 || height < 1 || width > 16384 || height > 16384)
             throw dgl::Error(SD_STATUS_OUT_OF_RANGE, "hires target dimensions must be in 1..16384");
-        // LiliPixel draws fixed 16, 32 or 64 pixel canvases only. A refinement
-        // target outside them would pass the generic checks above and then be
-        // rejected by the runner mid-program, after the first pass already ran.
+        // LiliPixel draws fixed square 16, 32 or 64 pixel canvases only. A
+        // refinement target that is non-square or outside them would pass the
+        // generic checks above and then be rejected by the runner mid-program,
+        // after the first pass already ran.
         if (sd_version_is_lili_pixel(version) &&
-            (width != 16 && width != 32 && width != 64 || height != 16 && height != 32 && height != 64))
-            throw dgl::Error(SD_STATUS_UNSUPPORTED, "LiliPixel hires refinement stays within 16, 32 or 64 pixel canvases");
+            (width != height || width != 16 && width != 32 && width != 64))
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "LiliPixel hires refinement stays within square 16, 32 or 64 pixel canvases");
         const auto& sampling             = request.image.sample_params;
         const int default_steps          = sampling.custom_sigmas_count ? sampling.custom_sigmas_count - 1 : sampling.sample_steps;
         const int steps                  = hires.steps > 0 ? hires.steps : default_steps;
