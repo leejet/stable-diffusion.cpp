@@ -46,8 +46,9 @@ pixel values.
 ### Web UI
 
 Follow the [Web UI guide](../../examples/server/README.md#web-ui) to start the
-server, then select the recipe below. Fill the component slots and click
-**Load models**. Use the files and compatibility requirements in
+server, then select the recipe below. Fill the component slots: selecting the
+required components enables **Generate**, and the job loads them alongside
+sampling. Use the files and compatibility requirements in
 [Model files](#model-files).
 
 | Recipe | Component slots |
