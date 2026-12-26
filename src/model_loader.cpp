@@ -471,6 +471,13 @@ SDVersion ModelLoader::get_sd_version() const {
             return VERSION_SEEDVR2;
     }
 
+    for (const std::string prefix : {"", "model.diffusion_model.", "inner.", "model.diffusion_model.inner."}) {
+        if (tensor_storage_map.count(prefix + "null_txt") &&
+            tensor_storage_map.count(prefix + "x_projs.1.weight") &&
+            tensor_storage_map.count(prefix + "blocks.0.table"))
+            return VERSION_LILI_PIXEL;
+    }
+
     if (tensor_storage_map.count("model.diffusion_model.perceiver.latent_queries")) {
         return VERSION_FIBO2;
     }

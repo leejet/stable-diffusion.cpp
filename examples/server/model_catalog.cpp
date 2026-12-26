@@ -221,7 +221,7 @@ static void check_keys(const json& object, const std::set<std::string>& keys) {
     }
 }
 
-static void apply_recipe_defaults(const json& defaults, SDGenerationParams& params) {
+static void apply_recipe_defaults(const json& defaults, SDGenerationParams& params, const json& recipe = json()) {
     check_keys(defaults, {"width", "height", "steps", "cfg_scale", "strength", "distilled_guidance", "sampling_method", "scheduler", "custom_sigmas",
                           "video_frames", "fps", "flow_shift", "moe_boundary", "high_noise_steps", "high_noise_cfg_scale",
                           "high_noise_flow_shift", "high_noise_sampling_method", "high_noise_scheduler", "img_cfg_scale", "shifted_timestep"});
@@ -239,8 +239,15 @@ static void apply_recipe_defaults(const json& defaults, SDGenerationParams& para
                                   : field == "video_frames" ? 4096
                                   : field == "fps"          ? 240
                                                             : 1000;
-        const int64_t minimum   = dimension ? k_min_generation_dimension : field == "shifted_timestep" ? 0
-                                                                                                       : 1;
+        // A recipe may declare its own dimension floor (pixel-space models such
+        // as LiliPixel ship 16/32/64 canvases); every other recipe keeps the
+        // server's minimum dimension.
+        const int64_t width_min  = recipe.is_object() && recipe.contains("min_width") ? recipe.at("min_width").get<int64_t>() : k_min_generation_dimension;
+        const int64_t height_min = recipe.is_object() && recipe.contains("min_height") ? recipe.at("min_height").get<int64_t>() : k_min_generation_dimension;
+        const int64_t minimum    = field == "width"              ? width_min
+                                   : field == "height"           ? height_min
+                                   : field == "shifted_timestep" ? 0
+                                                                 : 1;
         if ((value < minimum || value > maximum) && !(field == "high_noise_steps" && value == -1)) {
             throw std::runtime_error(std::string(key) + " is out of range");
         }
@@ -472,7 +479,7 @@ static void validate_video_constraints(const json& constraints) {
 }
 
 static void validate_recipe(const json& recipe) {
-    check_keys(recipe, {"schema_version", "id", "name", "description", "model_url", "slots", "required_any", "models", "defaults", "context", "features", "disabled_features", "size_multiple", "video_constraints"});
+    check_keys(recipe, {"schema_version", "id", "name", "description", "model_url", "slots", "required_any", "models", "defaults", "context", "features", "disabled_features", "size_multiple", "min_width", "min_height", "canvas_sizes", "video_constraints"});
     if (!recipe.at("schema_version").is_number_integer() || recipe.at("schema_version") != 1 ||
         !valid_identifier(recipe.at("id").get<std::string>()) || recipe.at("name").get<std::string>().empty()) {
         throw std::runtime_error("invalid schema_version, id or name");
@@ -483,6 +490,25 @@ static void validate_recipe(const json& recipe) {
     if (recipe.contains("size_multiple") &&
         (!recipe["size_multiple"].is_number_integer() || recipe["size_multiple"] < 1 || recipe["size_multiple"] > 4096)) {
         throw std::runtime_error("size_multiple must be an integer from 1 to 4096");
+    }
+    for (const char* key : {"min_width", "min_height"}) {
+        if (recipe.contains(key) &&
+            (!recipe[key].is_number_integer() || recipe[key] < 1 || recipe[key] > k_max_generation_dimension)) {
+            throw std::runtime_error(std::string(key) + " must be an integer from 1 to " + std::to_string(k_max_generation_dimension));
+        }
+    }
+    if (recipe.contains("canvas_sizes")) {
+        const auto& sizes = recipe.at("canvas_sizes");
+        if (!sizes.is_array() || sizes.empty() || sizes.size() > 8) {
+            throw std::runtime_error("canvas_sizes must be a nonempty array of at most 8 sizes");
+        }
+        int64_t previous = 0;
+        for (const auto& size : sizes) {
+            if (!size.is_number_integer() || size < 1 || size > k_max_generation_dimension || size <= previous) {
+                throw std::runtime_error("canvas_sizes must be increasing integers from 1 to " + std::to_string(k_max_generation_dimension));
+            }
+            previous = size.get<int64_t>();
+        }
     }
     if (recipe.contains("video_constraints")) {
         validate_video_constraints(recipe["video_constraints"]);
@@ -547,7 +573,7 @@ static void validate_recipe(const json& recipe) {
     SDContextParams context;
     apply_recipe_context(recipe.value("context", json::object()), context);
     SDGenerationParams defaults;
-    apply_recipe_defaults(recipe.value("defaults", json::object()), defaults);
+    apply_recipe_defaults(recipe.value("defaults", json::object()), defaults, recipe);
 }
 
 static json normalize_recipe(json recipe) {
@@ -771,7 +797,7 @@ ServerModelSelection resolve_model_selection(ServerRuntime& runtime, const json&
     auto context  = models.base_context;
     auto defaults = models.base_defaults;
     apply_recipe_context(recipe.value("context", json::object()), context);
-    apply_recipe_defaults(recipe_defaults, defaults);
+    apply_recipe_defaults(recipe_defaults, defaults, recipe);
     // Recipe-provided default models fill any slot the request did not select.
     // An explicit selection blocks the default for that slot, including an
     // empty string (a deliberate opt-out of the default). The tae/taesd pair

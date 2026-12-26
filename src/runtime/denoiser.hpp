@@ -1377,6 +1377,35 @@ struct DiscreteFlowDenoiser : public Denoiser {
     }
 };
 
+// LiliPixel-V1 rectified flow: uniform sigmas linspace(1, 0) (the reference's
+// FlowMatchEulerDiscreteScheduler with shift 1.0). The stock DiscreteScheduler
+// quantizes t to the 0..999 grid, which drifts from the reference schedule; emit
+// the exact uniform ladder instead.
+struct LiliPixelFlowDenoiser : DiscreteFlowDenoiser {
+    LiliPixelFlowDenoiser()
+        : DiscreteFlowDenoiser(INFINITY) {}
+
+    // The parameterization setup reapplies the policy shift (INFINITY marks a
+    // model that owns its schedule) to every DiscreteFlowDenoiser, which would
+    // turn the stock scalar mapping into inf/inf; keep it on the uniform
+    // ladder so sigma_max()/t_to_sigma() stay finite and consistent.
+    float t_to_sigma(float t) override {
+        return (t + 1.f) / 1000.f;
+    }
+
+    std::vector<float> get_sigmas(uint32_t n, int /*image_seq_len*/, scheduler_t /*scheduler_type*/, SDVersion /*version*/, const char* /*extra_sample_args*/ = nullptr) override {
+        std::vector<float> sigmas;
+        if (n == 0) {
+            return sigmas;
+        }
+        sigmas.reserve(n + 1);
+        for (uint32_t i = 0; i <= n; ++i) {
+            sigmas.push_back(1.0f - static_cast<float>(i) / static_cast<float>(n));
+        }
+        return sigmas;
+    }
+};
+
 struct MingImageFlowDenoiser : DiscreteFlowDenoiser {
     float resolution_shift = std::exp(1.35f);
 

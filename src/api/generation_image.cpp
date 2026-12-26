@@ -267,7 +267,7 @@ namespace sd::api {
         const bool image_guidance  = (inpaint || sd_version_is_control(version) || (sd_version_is_unet_edit(version) && refs) || reference_guidance) && std::isfinite(image_scale) && image_scale != 1.f;
         const bool ideogram_uncond = version == VERSION_IDEOGRAM4;
         request.flags              = {
-            {"has_init", bool(request.image.init_image.data)}, {"has_mask", mask}, {"mask_stage", mask || inpaint}, {"references", refs}, {"unet_edit", sd_version_is_unet_edit(version)}, {"inpaint_model", inpaint}, {"flux_fill", version == VERSION_FLUX_FILL}, {"flex", version == VERSION_FLEX_2}, {"control_image", control}, {"native_control", native_control}, {"controlnet", control && !native_control}, {"z_control", control && sd_version_is_z_image(version)}, {"image_guidance", image_guidance}, {"minit2i", sd_version_is_minit2i(version)}, {"ming", version == VERSION_MING_IMAGE}, {"ideogram_uncond", ideogram_uncond}, {"separate_negative_model", false}, {"sdxl_zero", sd_version_is_sdxl(version) && text(request.image.negative_prompt).empty() && prediction != EDM_V_PRED}, {"layered", version == VERSION_QWEN_IMAGE_LAYERED}, {"ph3", version == VERSION_P_H3_IMAGE}, {"h3_reference_noise", version == VERSION_MINIMAX_H3_IMAGE && refs}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
+            {"has_init", bool(request.image.init_image.data)}, {"has_mask", mask}, {"mask_stage", mask || inpaint}, {"references", refs}, {"unet_edit", sd_version_is_unet_edit(version)}, {"inpaint_model", inpaint}, {"flux_fill", version == VERSION_FLUX_FILL}, {"flex", version == VERSION_FLEX_2}, {"control_image", control}, {"native_control", native_control}, {"controlnet", control && !native_control}, {"z_control", control && sd_version_is_z_image(version)}, {"image_guidance", image_guidance}, {"minit2i", sd_version_is_minit2i(version)}, {"lilipixel", sd_version_is_lili_pixel(version)}, {"ming", version == VERSION_MING_IMAGE}, {"ideogram_uncond", ideogram_uncond}, {"separate_negative_model", false}, {"sdxl_zero", sd_version_is_sdxl(version) && text(request.image.negative_prompt).empty() && prediction != EDM_V_PRED}, {"layered", version == VERSION_QWEN_IMAGE_LAYERED}, {"ph3", version == VERSION_P_H3_IMAGE}, {"h3_reference_noise", version == VERSION_MINIMAX_H3_IMAGE && refs}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
         request.fields["predictor_core"]  = request.fields["predictor_options"];
         const bool ideogram4_6_edit       = version == VERSION_IDEOGRAM4_6 && refs;
         request.flags["ideogram4_6_edit"] = ideogram4_6_edit;
@@ -306,7 +306,8 @@ namespace sd::api {
             request.fields["negative_model"]         = "negative_model";
             request.fields["schedule_predictor"]     = "pos";
         }
-        if (sd_version_is_pid(version) || sd_version_is_minit2i(version) || version == VERSION_IRIS) {
+        if (sd_version_is_pid(version) || sd_version_is_minit2i(version) || version == VERSION_IRIS ||
+            sd_version_is_lili_pixel(version)) {
             request.fields["entry"] = "image_pixel";
             if (sd_version_is_pid(version) && !refs)
                 throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "PiD requires a reference image");

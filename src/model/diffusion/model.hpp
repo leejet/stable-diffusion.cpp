@@ -106,6 +106,10 @@ struct MiniT2IDiffusionExtra {
     const sd::Tensor<float>* mask = nullptr;
 };
 
+struct LiliPixelDiffusionExtra {
+    const sd::Tensor<float>* text_mask = nullptr;  // [L], 0 = padding; an all-zero mask is the unconditional (null-caption) branch
+};
+
 struct SenseNovaU1DiffusionExtra {
     const sd::Tensor<int32_t>* input_ids = nullptr;
 };
@@ -154,6 +158,7 @@ using DiffusionExtraParams = std::variant<std::monostate,
                                           LTXAVDiffusionExtra,
                                           MiniMaxH3DiffusionExtra,
                                           MiniT2IDiffusionExtra,
+                                          LiliPixelDiffusionExtra,
                                           SenseNovaU1DiffusionExtra,
                                           HunyuanVideoDiffusionExtra,
                                           LLaDAImageDiffusionExtra,
