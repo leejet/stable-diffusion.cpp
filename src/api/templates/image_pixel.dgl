@@ -26,7 +26,9 @@ fn main({{inputs}}) {
     mask_latent = mask_pixels
 {% endif %}
     positive_text = encode_prompt(text, prompt, width = width, height = height{{prompt_options}})
-{% if flags.minit2i %}
+{% if flags.rd_flow %}
+    negative_text = zero_out(positive_text, fields = ["vector"])
+{% elif flags.minit2i %}
     negative_text = zero_out(positive_text, fields = ["vector"])
 {% else %}
 {% if flags.encode_negative %}
@@ -54,6 +56,19 @@ fn main({{inputs}}) {
 {% else %}
     sampler_rng = make_rng(sampler_rng_type, seed = seed)
 {% endif %}
+{% if flags.rd_flow %}
+    # RD Flow 64 draws pixels and a palette in one pass: rd_flow::sample owns its
+    # shifted schedule, applies guidance by dropping the text rows (the reference
+    # has no negative prompt), extracts the colours partway through, then commits
+    # pointer-head tokens. It returns RGBA in 0..1 plus the palette and the per-
+    # pixel palette index it drew with; the stock API keeps the pixels.
+    # The noise sprite is [4, width, height, 1] because ggml fills the fastest axis
+    # first: a fixed seed then hands the model the same noise as the reference's
+    # randn((64, 64, 4)), which is channel-last.
+    noise = tensor::randn_like(tensor::zeros([4, width, height, 1]), rng = sampler_rng)
+    drawing = rd_flow::sample(noise, predict = pos, steps = steps, guidance = cfg_scale, background = rd_flow_background, palette = rd_flow_palette, shift = rd_flow_shift, merge = rd_flow_merge, palette_at = rd_flow_palette_at, max_colours = rd_flow_max_colours)
+    return {image = image::to_u8(drawing.image), latent = drawing.image}
+{% else %}
     start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
     latent = sample(start, sigmas, predict = guided, method = method, rng = sampler_rng, eta = eta{{sample_options}})
 {% if flags.hires %}
@@ -61,4 +76,5 @@ fn main({{inputs}}) {
 {% endif %}
     pixels = tensor::clamp(tensor::affine({{result_latent}}, scale = 0.5, offset = 0.5), 0, 1)
     return {image = image::to_u8(pixels), latent = {{result_latent}}}
+{% endif %}
 }

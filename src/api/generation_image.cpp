@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <sstream>
 
 #include "core/file_access.h"
 #include "core/image_geometry.h"
 #include "core/util.h"
 #include "model_loader.h"
+#include "runtime/guidance.h"
 
 namespace sd::api {
     static bool supports_reference_image_guidance(SDVersion version) {
@@ -248,6 +250,97 @@ namespace sd::api {
         request.flags["force_first_sigma"]       = force_first;
     }
 
+    // The grammar shared with the rd_flow::sample palette classifier and
+    // RDFlow::parse_hex: optional surrounding spaces, CR and LF (tabs are
+    // rejected everywhere), an optional leading '#', and 3, 6 or 8 hex digits.
+    // The predicate must stay no looser than the binding's is_hex_colour: a
+    // token it rejects would be read as a palette file downstream.
+    static bool inline_hex_colour(const std::string& token) {
+        std::string h = token;
+        while (!h.empty() && (h.front() == ' ' || h.front() == '\r' || h.front() == '\n'))
+            h.erase(h.begin());
+        while (!h.empty() && (h.back() == ' ' || h.back() == '\r' || h.back() == '\n'))
+            h.pop_back();
+        if (!h.empty() && h.front() == '#')
+            h.erase(h.begin());
+        if (h.size() != 3 && h.size() != 6 && h.size() != 8)
+            return false;
+        return std::all_of(h.begin(), h.end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        });
+    }
+
+    // RD Flow 64 draws a fixed 64 x 64 sprite from noise; unsupported inputs are
+    // refused and the sampler knobs are passed through to rd_flow::sample.
+    static void rd_flow_program(GenerationTemplate& request) {
+        const auto& image = request.image;
+        if (image.init_image.data)
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 draws from noise; init_image is not supported");
+        if (bound_tensor(request.options, "mask_image"))
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support mask_image");
+        if (image.control_image.data)
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support control_image");
+        // rd_flow::sample only conditions on the prompt, so a reference image would be
+        // bound and encoded but silently ignored; refuse it up front.
+        if (image.ref_images_count > 0)
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 draws from noise; reference images are not supported");
+        // The prompt reader takes plain caption tokens, so an inline prompt image has
+        // nothing to bind to. Escape rule matches prepare_prompt_images: a marker with
+        // an odd run of backslashes in front of it is literal text, not an image.
+        const auto inline_prompt_image = [](const std::string& prompt) {
+            for (size_t at = 0; (at = prompt.find("<image:", at)) != std::string::npos; at += 7) {
+                size_t slashes = 0;
+                while (at > slashes && prompt[at - slashes - 1] == '\\')
+                    ++slashes;
+                if (slashes % 2 == 0)
+                    return true;
+            }
+            return false;
+        };
+        if (inline_prompt_image(request.values.at("prompt").get<std::string>()) ||
+            inline_prompt_image(request.values.at("negative_prompt").get<std::string>()))
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 conditions on plain caption tokens; inline prompt images are not supported");
+        // rd_flow::sample owns its shifted schedule, so a custom sigma list has
+        // nothing to attach to and would be computed and then dropped.
+        if (image.sample_params.custom_sigmas_count > 0)
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 owns its shifted schedule; custom sigmas are not supported");
+        // rd_flow::sample drives guidance itself from the scalar scale and only
+        // takes a plain predictor, so a per-step guidance schedule or APG would
+        // configure the discarded guided branch instead of the drawing; refuse
+        // them rather than silently dropping the request. Ordinary scalar
+        // guidance (sample.guidance.txt_cfg) is unaffected.
+        const auto apg = sd::guidance::parse_adaptive_projected_guidance_args(image.sample_params.extra_sample_args);
+        if (sd::guidance::is_adaptive_projected_guidance_enabled(apg))
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 applies scalar guidance; APG extra sample args are not supported");
+        if (!sd::guidance::parse_guidance_schedule(image.sample_params.extra_sample_args).empty())
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 owns its guidance; guidance schedules are not supported");
+        if (image.hires.enabled && text(image.hires.upscaler) != "none")
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support hires fix; draw at 64 x 64 and scale separately");
+        const auto background = text(image.rd_flow_background);
+        if (background != "transparent" && background != "opaque")
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "rd_flow_background must be \"transparent\" or \"opaque\"");
+        // The image interface takes the palette as inline colour data only. The
+        // DGL builtin would otherwise read a palette file from the host for a
+        // lone non-colour token, which image callers are not authorized to do;
+        // file palettes stay available to DGL scripts.
+        const auto palette = text(image.rd_flow_palette);
+        if (!palette.empty()) {
+            std::stringstream stream(palette);
+            std::string colour;
+            while (std::getline(stream, colour, ',')) {
+                if (!colour.empty() && !inline_hex_colour(colour))
+                    throw dgl::Error(SD_STATUS_INVALID_ARGUMENT,
+                                     "rd_flow_palette accepts inline hex colours only; palette files are not supported by the image interface");
+            }
+        }
+        request.values["rd_flow_palette"]     = palette;
+        request.values["rd_flow_background"]  = background;
+        request.values["rd_flow_shift"]       = image.rd_flow_shift;
+        request.values["rd_flow_merge"]       = image.rd_flow_merge;
+        request.values["rd_flow_palette_at"]  = image.rd_flow_palette_at;
+        request.values["rd_flow_max_colours"] = image.rd_flow_max_colours;
+    }
+
     void prepare_image_program(GenerationTemplate& request) {
         const auto version            = request.definition.version;
         const auto& settings          = request.context.model.config.context;
@@ -264,10 +357,17 @@ namespace sd::api {
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "sample.guidance.img_cfg is not supported by this model with these inputs");
         if (version != VERSION_QWEN_IMAGE_LAYERED && request.options && scalar_values(request.options).contains("qwen_image_layers"))
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "qwen_image_layers requires Qwen Image Layered");
+        if (!sd_version_is_rd_flow(version) && request.options) {
+            const auto provided = scalar_values(request.options);
+            for (const char* key : {"rd_flow_palette", "rd_flow_background", "rd_flow_shift", "rd_flow_merge", "rd_flow_palette_at", "rd_flow_max_colours"}) {
+                if (provided.contains(key))
+                    throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow sampler options require RD Flow 64");
+            }
+        }
         const bool image_guidance  = (inpaint || sd_version_is_control(version) || (sd_version_is_unet_edit(version) && refs) || reference_guidance) && std::isfinite(image_scale) && image_scale != 1.f;
         const bool ideogram_uncond = version == VERSION_IDEOGRAM4;
         request.flags              = {
-            {"has_init", bool(request.image.init_image.data)}, {"has_mask", mask}, {"mask_stage", mask || inpaint}, {"references", refs}, {"unet_edit", sd_version_is_unet_edit(version)}, {"inpaint_model", inpaint}, {"flux_fill", version == VERSION_FLUX_FILL}, {"flex", version == VERSION_FLEX_2}, {"control_image", control}, {"native_control", native_control}, {"controlnet", control && !native_control}, {"z_control", control && sd_version_is_z_image(version)}, {"image_guidance", image_guidance}, {"minit2i", sd_version_is_minit2i(version)}, {"ming", version == VERSION_MING_IMAGE}, {"ideogram_uncond", ideogram_uncond}, {"separate_negative_model", false}, {"sdxl_zero", sd_version_is_sdxl(version) && text(request.image.negative_prompt).empty() && prediction != EDM_V_PRED}, {"layered", version == VERSION_QWEN_IMAGE_LAYERED}, {"ph3", version == VERSION_P_H3_IMAGE}, {"h3_reference_noise", version == VERSION_MINIMAX_H3_IMAGE && refs}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
+            {"has_init", bool(request.image.init_image.data)}, {"has_mask", mask}, {"mask_stage", mask || inpaint}, {"references", refs}, {"unet_edit", sd_version_is_unet_edit(version)}, {"inpaint_model", inpaint}, {"flux_fill", version == VERSION_FLUX_FILL}, {"flex", version == VERSION_FLEX_2}, {"control_image", control}, {"native_control", native_control}, {"controlnet", control && !native_control}, {"z_control", control && sd_version_is_z_image(version)}, {"image_guidance", image_guidance}, {"minit2i", sd_version_is_minit2i(version)}, {"rd_flow", sd_version_is_rd_flow(version)}, {"ming", version == VERSION_MING_IMAGE}, {"ideogram_uncond", ideogram_uncond}, {"separate_negative_model", false}, {"sdxl_zero", sd_version_is_sdxl(version) && text(request.image.negative_prompt).empty() && prediction != EDM_V_PRED}, {"layered", version == VERSION_QWEN_IMAGE_LAYERED}, {"ph3", version == VERSION_P_H3_IMAGE}, {"h3_reference_noise", version == VERSION_MINIMAX_H3_IMAGE && refs}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
         request.fields["predictor_core"]  = request.fields["predictor_options"];
         const bool ideogram4_6_edit       = version == VERSION_IDEOGRAM4_6 && refs;
         request.flags["ideogram4_6_edit"] = ideogram4_6_edit;
@@ -306,10 +406,13 @@ namespace sd::api {
             request.fields["negative_model"]         = "negative_model";
             request.fields["schedule_predictor"]     = "pos";
         }
-        if (sd_version_is_pid(version) || sd_version_is_minit2i(version) || version == VERSION_IRIS) {
+        if (sd_version_is_pid(version) || sd_version_is_minit2i(version) || version == VERSION_IRIS ||
+            sd_version_is_rd_flow(version)) {
             request.fields["entry"] = "image_pixel";
             if (sd_version_is_pid(version) && !refs)
                 throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "PiD requires a reference image");
+            if (sd_version_is_rd_flow(version))
+                rd_flow_program(request);
         }
         request.fields["unconditional_prompt_options"] = request.fields["negative_prompt_options"];
         image_references(request);

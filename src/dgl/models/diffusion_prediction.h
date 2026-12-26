@@ -12,6 +12,7 @@ struct AttentionProcessor;
 struct FluxImageBlockProcessor;
 struct UNetBlockProcessor;
 struct SDCondition;
+struct RDFlowDiffusionExtra;
 
 namespace sd_sample {
     struct SampleStepCacheDispatcher;
@@ -44,6 +45,8 @@ namespace sd::dgl::models {
         Rope::RefIndexMode ref_index_mode   = Rope::RefIndexMode::FIXED;
         Rope::RefRoPEAnchor ref_rope_anchor = Rope::RefRoPEAnchor::MODEL_DEFAULT;
         bool force_ref_timestep_zero        = false;
+        // RD Flow 64 only.
+        const RDFlowDiffusionExtra* rd_flow = nullptr;
         std::function<PredictionParameters(PredictionParameters)> transform;
     };
 

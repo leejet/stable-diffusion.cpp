@@ -50,4 +50,5 @@ For the project overview and supported models, see the [project README](../READM
 - [Position embedding cache](development/pe_cache.md)
 - [PuLID implementation and validation](development/pulid.md)
 - [Qwen Image 2.1 prefix cache internals](development/qwen_image_prefix_cache.md)
+- [RD Flow 64 internals](development/rd_flow_64_internals.md)
 - [Contribution guidelines](../CONTRIBUTING.md)
