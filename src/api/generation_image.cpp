@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <sstream>
 
 #include "core/file_access.h"
 #include "core/image_geometry.h"
 #include "core/util.h"
 #include "model_loader.h"
+#include "runtime/guidance.h"
 
 namespace sd::api {
     static bool supports_reference_image_guidance(SDVersion version) {
@@ -248,6 +250,24 @@ namespace sd::api {
         request.flags["force_first_sigma"]       = force_first;
     }
 
+    // The grammar of RDFlow::parse_hex: optional surrounding space/tab, an
+    // optional leading '#', and 3, 6 or 8 hex digits. Kept in step with the
+    // inline-colour check of the rd_flow::sample palette argument.
+    static bool inline_hex_colour(const std::string& token) {
+        std::string h = token;
+        while (!h.empty() && (h.front() == ' ' || h.front() == '\t'))
+            h.erase(h.begin());
+        while (!h.empty() && (h.back() == ' ' || h.back() == '\t'))
+            h.pop_back();
+        if (!h.empty() && h.front() == '#')
+            h.erase(h.begin());
+        if (h.size() != 3 && h.size() != 6 && h.size() != 8)
+            return false;
+        return std::all_of(h.begin(), h.end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        });
+    }
+
     // RD Flow 64 draws a fixed 64 x 64 sprite from noise; unsupported inputs are
     // refused and the sampler knobs are passed through to rd_flow::sample.
     static void rd_flow_program(GenerationTemplate& request) {
@@ -282,12 +302,36 @@ namespace sd::api {
         // nothing to attach to and would be computed and then dropped.
         if (image.sample_params.custom_sigmas_count > 0)
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 owns its shifted schedule; custom sigmas are not supported");
+        // rd_flow::sample drives guidance itself from the scalar scale and only
+        // takes a plain predictor, so a per-step guidance schedule or APG would
+        // configure the discarded guided branch instead of the drawing; refuse
+        // them rather than silently dropping the request. Ordinary scalar
+        // guidance (sample.guidance.txt_cfg) is unaffected.
+        const auto apg = sd::guidance::parse_adaptive_projected_guidance_args(image.sample_params.extra_sample_args);
+        if (sd::guidance::is_adaptive_projected_guidance_enabled(apg))
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 applies scalar guidance; APG extra sample args are not supported");
+        if (!sd::guidance::parse_guidance_schedule(image.sample_params.extra_sample_args).empty())
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 owns its guidance; guidance schedules are not supported");
         if (image.hires.enabled && text(image.hires.upscaler) != "none")
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "RD Flow 64 does not support hires fix; draw at 64 x 64 and scale separately");
         const auto background = text(image.rd_flow_background);
         if (background != "transparent" && background != "opaque")
             throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "rd_flow_background must be \"transparent\" or \"opaque\"");
-        request.values["rd_flow_palette"]     = text(image.rd_flow_palette);
+        // The image interface takes the palette as inline colour data only. The
+        // DGL builtin would otherwise read a palette file from the host for a
+        // lone non-colour token, which image callers are not authorized to do;
+        // file palettes stay available to DGL scripts.
+        const auto palette = text(image.rd_flow_palette);
+        if (!palette.empty()) {
+            std::stringstream stream(palette);
+            std::string colour;
+            while (std::getline(stream, colour, ',')) {
+                if (!colour.empty() && !inline_hex_colour(colour))
+                    throw dgl::Error(SD_STATUS_INVALID_ARGUMENT,
+                                     "rd_flow_palette accepts inline hex colours only; palette files are not supported by the image interface");
+            }
+        }
+        request.values["rd_flow_palette"]     = palette;
         request.values["rd_flow_background"]  = background;
         request.values["rd_flow_shift"]       = image.rd_flow_shift;
         request.values["rd_flow_merge"]       = image.rd_flow_merge;
