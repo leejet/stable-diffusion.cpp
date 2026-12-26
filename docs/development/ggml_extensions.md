@@ -510,7 +510,9 @@ memory on gfx11, or half of Q on gfx12. The first K barrier also makes
 these Q rows visible. Each output still sees the original reduction order.
 
 On gfx11 and gfx12, `hip_attention_wave64.cu` processes longer sequences.
-Two 16-row query tiles share each K and V load within a wave.
+Each wave shares K and V loads across 16-row query tiles. DirectK uses
+two tiles on gfx11. Packed K/V uses three on gfx12, where each operand
+fragment occupies fewer registers.
 The two halves exchange the running softmax subtotal to keep the wave32
 addition order. Only the upper half has the final sum, so it must broadcast
 that sum before any tail queries exit.

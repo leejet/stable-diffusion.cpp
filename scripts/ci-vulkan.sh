@@ -15,30 +15,22 @@ case "${1:-}" in
         "$2" --version
         ;;
     check)
-        # ggml embeds GLSL shader sources and compiles them on demand with its
-        # bundled shaderc, so there is no build-time matmul_bf16_cm1.spv to
-        # probe. Verify the native BF16 variant was generated and embedded in
-        # the ggml library, and that sd.cpp's own BF16 shader (compiled with
-        # glslc) is not the zero stub emitted when GL_EXT_bfloat16 is
-        # unavailable. A fallback-only build still loads BF16 weights and
-        # reports a successful build.
-        header="$2/ggml/src/ggml-vulkan/ggml-vulkan-shaders.hpp"
-        if ! LC_ALL=C grep -aFq 'matmul_bf16_cm1_data' "$header"; then
-            echo "Missing native BF16 shader in $header" >&2
-            exit 1
-        fi
-        if ! LC_ALL=C grep -aFq 'matmul_bf16_cm1' "$3"; then
-            echo "Missing native BF16 shader in $3" >&2
-            exit 1
-        fi
-        sd_shader="$2/src/core/vulkan/shaders/mul_mat_bf16_cm1_amd.h"
-        if [ ! -f "$sd_shader" ] || LC_ALL=C grep -aFq 'mul_mat_bf16_cm1_amd[] = {0};' "$sd_shader"; then
-            echo "Missing native BF16 shader in $sd_shader" >&2
+        # sd.cpp precompiles its BF16 shader and embeds the SPIR-V in the main library.
+        shader="$2/src/core/vulkan/shaders/mul_mat_bf16_cm1_amd.spv"
+        for file in "$shader" "$3"; do
+            if ! LC_ALL=C grep -aFq 'SPV_KHR_bfloat16' "$file"; then
+                echo "Missing native BF16 shader in $file" >&2
+                exit 1
+            fi
+        done
+        # ggml compiles on demand. Match the variant and native type in the same NUL-terminated recipe.
+        if ! LC_ALL=C grep -azEq 'matmul_bf16_cm1 .*[[:space:]]FLOAT_TYPE=bfloat16_t[[:space:]]' "$4"; then
+            echo "Missing native BF16 matmul recipe in $4" >&2
             exit 1
         fi
         ;;
     *)
-        echo "Usage: $0 install GLSLC_PATH | check BUILD_DIR VULKAN_LIBRARY" >&2
+        echo "Usage: $0 install GLSLC_PATH | check BUILD_DIR SD_LIBRARY GGML_VULKAN_LIBRARY" >&2
         exit 1
         ;;
 esac

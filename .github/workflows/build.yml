@@ -177,7 +177,7 @@ jobs:
             -DVulkan_GLSLC_EXECUTABLE="$RUNNER_TEMP/glslc" \
             -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE
           cmake --build . --config Release
-          bash ../scripts/ci-vulkan.sh check . bin/libggml-vulkan.so
+          bash ../scripts/ci-vulkan.sh check . bin/libstable-diffusion.so bin/libggml-vulkan.so
 
       - name: Get commit hash
         id: commit
@@ -671,7 +671,7 @@ jobs:
       - name: Verify Vulkan BF16 shaders
         if: ${{ matrix.build == 'vulkan' }}
         shell: bash
-        run: bash scripts/ci-vulkan.sh check build build/bin/ggml-vulkan.dll
+        run: bash scripts/ci-vulkan.sh check build build/bin/stable-diffusion.dll build/bin/ggml-vulkan.dll
 
       - name: Get commit hash
         id: commit

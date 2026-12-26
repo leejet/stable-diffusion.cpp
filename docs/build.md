@@ -292,10 +292,12 @@ GPU driver. Native FP8 also requires `GL_EXT_float_e4m3` in `glslc` and
 `VK_EXT_shader_float8` with compatible cooperative matrices. Use `-v` to
 check the detected matrix shape and FP8 accumulation modes.
 
-Native BF16 matrix multiplication requires a `glslc` that supports
-`GL_EXT_bfloat16` and a GPU driver that exposes BF16 cooperative matrices.
+Native BF16 matrix multiplication requires a GPU driver that exposes BF16
+cooperative matrices. ggml compiles its Vulkan shaders on demand with Shaderc.
+The sd.cpp AMD BF16 kernel is compiled at build time and requires a `glslc`
+that supports `GL_EXT_bfloat16`.
 The Linux x86-64 and Windows x64 release builds use Vulkan SDK 1.4.328.1.
-If CMake reports `GL_EXT_bfloat16 not supported by glslc`, use a fresh build
+If CMake reports `GL_EXT_bfloat16 unavailable in glslc`, use a fresh build
 directory and pass `-DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK/bin/glslc"` with
 the SDK environment set up. Check the selected GPU in `sd-cli --list-devices`
 for `bf16: 1`. Builds without native support can still load BF16 weights.
