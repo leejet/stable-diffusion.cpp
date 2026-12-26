@@ -126,15 +126,10 @@ inline sd::Tensor<float> process_vae_temporal_tiles(const sd::Tensor<float>& inp
     // Allocate the output once and write each tile at its running frame offset.
     // slice_assign validates rank and shape and throws std::invalid_argument on mismatch.
     std::vector<int64_t> shape = tiles[0].shape();
-    if (shape.size() < 3) {
-        sd::tensor_throw_invalid_argument("VAE temporal tiles require rank >= 3: tile_shape=" +
-                                          sd::tensor_shape_to_string(shape));
-    }
-    int64_t frames = 0;
+    int64_t frames             = 0;
     for (const auto& t : tiles) {
-        if (t.dim() != tiles[0].dim()) {
-            sd::tensor_throw_invalid_argument("VAE temporal tiles require matching rank: first_shape=" +
-                                              sd::tensor_shape_to_string(shape) + ", tile_shape=" +
+        if (t.dim() < 3) {
+            sd::tensor_throw_invalid_argument("VAE temporal tiles require rank >= 3: tile_shape=" +
                                               sd::tensor_shape_to_string(t.shape()));
         }
         frames += t.shape()[2];
