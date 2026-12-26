@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "core/backend_fit.h"
+#include "core/dry_run.h"
 #include "core/tensor_ggml.hpp"
 #include "model/common/block.hpp"
 #include "model/vae/vae_tiling.hpp"
@@ -283,6 +284,7 @@ public:
         const int scale_factor = get_scale_factor();
         const int64_t W        = input.shape()[0] / scale_factor;
         const int64_t H        = input.shape()[1] / scale_factor;
+        sd::DryRun::Fallback fallback;
         for (;;) {
             if (tiling_params.enabled) {
                 float tile_overlap;

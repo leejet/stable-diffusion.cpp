@@ -46,6 +46,12 @@ To repeat a run, execute the same `.dgl` file again with the same input files.
 `--check` checks syntax, function signatures, references and static types without
 loading weights. It does not check model-specific tensor compatibility.
 
+Use `sd-cli -M dgl --script program.dgl --dry-run` to build model graphs and
+report memory estimates. This requires local model files and reads script
+inputs. The CLI skips automatic downloads, previews, save operations and
+`--tensor` exports. Model calls return zero-filled tensors internally, so
+data-dependent paths can differ from a real run. Use `--check` separately.
+
 `--tensor NAME FILE.npy` exports a named output, and can be repeated. The result
 summary and tensor names appear in the verbose log (`-v`). `image::save(..., pixels)`
 writes PNG files during execution. Rerunning the script writes to the same
@@ -1871,6 +1877,7 @@ argument for each selected module.
 | --- | --- | --- |
 | `n_threads` | `--threads N` or `-t N` | Physical core count |
 | `auto_fit` | `--auto-fit on\|off` | On |
+| `dry_run` | `--dry-run` (CLI only) | Off |
 | `batched_cfg` | `--batched-cfg on\|off` | On |
 | `embed_metadata` | `--disable-image-metadata` to turn off | On |
 | `log_execution_time` | C API only | On |
@@ -1886,6 +1893,10 @@ The context accepts a thread count from 1 to 4096 and boolean strings such as
 discards cached models so they can be loaded with the new settings on next use.
 Models using graph-cut layer splitting prepare weights lazily even when eager
 loading is enabled.
+
+With `dry_run` enabled, `sd_dgl_run` logs memory estimates and returns a
+`void` result. On a context borrowed through `sd_ctx_get_dgl_ctx`, the setting
+also applies to native generation until you turn it off.
 
 `image::save` (PNG) and `video::save` (AVI) embed the exact executed DGL source
 by default. Set `sd_dgl_ctx_set(ctx, "embed_metadata", "off")` to disable this

@@ -126,6 +126,11 @@ namespace sd::weights {
         void evict_session_copies(const std::vector<ggml_tensor*>& tensors);
         bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors, ggml_backend_t compute_backend);
         ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const;
+        // Identifies whose weights a tensor is: the shared weights key, which a model and its LoRA
+        // variants share, else its resource. Empty for a tensor residency does not know.
+        std::string weights_key(ggml_tensor* tensor) const;
+        // Whether host memory can take an allocation now, without reclaiming anything.
+        bool host_memory_available(size_t pending) const;
 
         void register_runtime_owner(uintptr_t owner_id) { runtime_owners_.insert(owner_id); }
         void remove_runtime_owner(uintptr_t owner_id);

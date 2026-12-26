@@ -3,6 +3,7 @@
 #include "model/vae/geometry.hpp"
 
 #include "core/backend_fit.h"
+#include "core/dry_run.h"
 #include "core/ggml_tensor_utils.h"
 #include "core/image_geometry.h"
 #include "core/util.h"
@@ -187,6 +188,7 @@ namespace sd::dgl::models {
         auto tiling_params                = first_stage_model->resolve_tiling_params(vae_tiling_params);
         const bool prefer_temporal_tiling = decode_video && latents.dim() == 5 && latents.shape()[2] > 1 &&
                                             first_stage_model->can_temporal_tile_decode();
+        sd::DryRun::Fallback fallback;
         for (;;) {
             int tile_size_w = static_cast<int>(latents.shape()[0]);
             int tile_size_h = static_cast<int>(latents.shape()[1]);

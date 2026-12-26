@@ -807,6 +807,12 @@ namespace sd::dgl {
         for (const auto* name : {"controlnet::apply", "ip_adapter::apply", "pulid::apply"})
             registry.at(name).model_use = Operation::ModelUse::Capture;
         registry.at("preview").model_use = Operation::ModelUse::Preview;
+        for (const auto* name : {"tensor::save", "image::save", "video::save", "audio::save", "media::save"})
+            registry.at(name).dry_run = [](Values& args, RunState&) { return Value::literal(get_string(args, "path")); };
+        for (const auto* name : {"image::encode", "video::encode", "audio::encode"})
+            registry.at(name).dry_run = [](Values&, RunState&) {
+                return Value::dict({{"data", Value::object(std::make_shared<Bytes>(std::vector<uint8_t>{}))}, {"mime_type", Value::literal("")}});
+            };
         for (const auto* name : {"audio_vae_decode", "audio_vae_encode", "detections::detect", "encode_audio", "encode_prompt", "encode_vision",
                                  "ip_adapter::project", "photomaker::apply", "photomaker::encode_images", "photomaker::encode_prompt",
                                  "relayvsr::decode", "sample", "sefi::sample", "upscale", "upscale_latent", "vae_decode", "vae_encode"})

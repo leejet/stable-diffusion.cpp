@@ -20,6 +20,26 @@ use the same compiler and executor. The C API keeps the rendered source in
    the context, and current RAM and device budgets. It chooses where to keep
    weights and respects explicit backend and split settings. Models first
    encountered inside an iteration join the plan when their loader executes.
+   When a component can move to another discrete GPU with a positive budget,
+   the plan first executes the graph once as a dry run (`sd::DryRun`).
+   Each `GGMLRunner::compute()` builds and measures its graph, tracks the
+   weights it reads and returns zeros without allocating compute buffers.
+   The measurement includes live runner caches and newly staged outputs.
+   Only successful calls publish cache shapes, which expire at runner end.
+   The conditioning cache is bypassed. VAE tiling uses the host path to avoid
+   GPU allocations and kernel launches outside the runner.
+   A layout that does not fit reports an allocation failure when the caller
+   supports a smaller retry or enters an `sd::DryRun::Fallback` scope.
+   Elsewhere the graph is recorded and the dry run goes on, since
+   such callers may not handle a failure. Measurement checks host memory without
+   reclaiming it, and any other failure stops the dry run. The executor runs an
+   operation's `dry_run` hook instead of `execute` when it has one; saving and
+   encoding operations use it to skip their effects. Events stay quiet and logs
+   drop to debug level. A failed dry run leaves the unmeasured models at their
+   default estimates.
+   An explicit `--dry-run` always measures the graph, including when auto-fit
+   is disabled. It propagates errors to the caller and returns a void DGL
+   result after planning. It skips the normal execution step.
 3. **Execute the graph.** The executor evaluates the bound calls in source
    order and releases intermediate values after their last use. As execution
    advances, the model manager uses the plan's next-use information to reclaim

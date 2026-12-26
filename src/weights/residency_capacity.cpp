@@ -298,6 +298,14 @@ namespace sd::weights {
         return false;
     }
 
+    bool Residency::host_memory_available(size_t pending) const {
+        size_t available = 0;
+        if (fits_host_capacity(pending, false, 0, available))
+            return true;
+        const auto raw_free = available_host_memory().available_bytes();
+        return raw_free < 0 || static_cast<uint64_t>(raw_free) >= pending;
+    }
+
     bool Residency::ensure_host_memory(size_t pending, const std::vector<ggml_tensor*>& protected_params, size_t pending_device_commit, bool require_available) {
         std::vector<TensorState*> states;
         const auto policy = require_available ? HostCapacityPolicy::Required : HostCapacityPolicy::Advisory;

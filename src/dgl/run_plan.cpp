@@ -4,6 +4,7 @@
 #include <set>
 
 #include "context.h"
+#include "core/dry_run.h"
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "executor.h"
@@ -34,9 +35,10 @@ namespace sd::dgl {
         return found != args.end() && trim(found->second.scalar.template get<std::string>()).empty();
     }
 
-    RunPlan::RunPlan(const Graph& graph, RunState& state)
+    RunPlan::RunPlan(const Graph& graph, RunState& state, const Values* inputs)
         : graph_(graph), state_(state), enabled_(state.context.auto_fit()), vae_preview_(state.events.previews_enabled() && (state.events.callbacks().mode == PREVIEW_VAE || state.events.callbacks().mode == PREVIEW_TAE)) {
-        if (graph.resources.empty())
+        const bool dry_run_only = inputs && state.context.dry_run;
+        if (graph.resources.empty() && !dry_run_only)
             return;
         if (std::any_of(graph.resources.begin(), graph.resources.end(), [](const auto& call) {
                 return is_model_kind(call.operation->second.output.type.kind) && empty_argument(call.arguments, "backend");
@@ -47,7 +49,7 @@ namespace sd::dgl {
             })
                                         : sd_backend_resolve_name("");
         }
-        if (!enabled_)
+        if (!enabled_ && !dry_run_only)
             return;
         for (const auto& call : graph.resources) {
             state.events.check_cancelled();
@@ -71,17 +73,29 @@ namespace sd::dgl {
             }
         }
         update_budgets();
-        place_models();
+        if (dry_run_only)
+            measure(*inputs);
+        if (enabled_)
+            place_models(dry_run_only ? nullptr : inputs);
         if (!models_.empty()) {
-            LOG_VERBOSE("auto-fit plan: %zu models, %zu phases, %.2f MiB RAM for weights", models_.size(), graph.phases.size(), ram_budget_ / double(MiB));
+            auto log_plan = [&](const char* format, auto... args) {
+                log_printf(dry_run_only ? SD_LOG_INFO : SD_LOG_VERBOSE, __FILE__, __LINE__, format, args...);
+            };
+            log_plan("%s plan: %zu model%s, %zu phase%s, %.2f MiB RAM for weights", dry_run_only ? "dry run" : "auto-fit",
+                     models_.size(), models_.size() == 1 ? "" : "s", graph.phases.size(), graph.phases.size() == 1 ? "" : "s", ram_budget_ / double(MiB));
             for (const auto& [device, budget] : budgets_)
-                LOG_VERBOSE("  %s: available weight/compute budget %.2f MiB", budget.name.c_str(), budget.bytes / double(MiB));
+                log_plan("  %s: available weight/compute budget %.2f MiB", budget.name.c_str(), budget.bytes / double(MiB));
             for (const auto& entry : models_) {
                 const auto& memory = entry.memory;
                 const auto compute = memory.compute_backends.empty() ? "(none)" : ggml_backend_name(memory.compute_backends.front());
                 const auto params  = memory.mode == ModelManager::ResidencyMode::Disk ? "disk" : memory.params_backend ? ggml_backend_name(memory.params_backend)
                                                                                                                        : "(none)";
-                LOG_VERBOSE("  %s: %.2f MiB params, compute %s, params %s", entry.name.c_str(), memory.params_bytes / double(MiB), compute, params);
+                log_plan("  %s: %.2f MiB params, compute %s, params %s", entry.name.c_str(), memory.params_bytes / double(MiB), compute, params);
+                if (entry.measured)
+                    log_plan("    measured: %.2f MiB weights used, %.2f MiB compute (%.2f MiB largest segment), %.2f MiB reserved",
+                             entry.used_bytes / double(MiB), entry.compute / double(MiB), entry.segment_compute / double(MiB), entry.reserve / double(MiB));
+                else
+                    log_plan("    not measured, %.2f MiB reserved", entry.reserve / double(MiB));
             }
             for (const auto& phase : graph.phases) {
                 std::string names;
@@ -97,7 +111,8 @@ namespace sd::dgl {
                 LOG_VERBOSE("  phase %s: %s", phase.name.c_str(), names.empty() ? "(deferred)" : names.c_str());
             }
         }
-        update_priorities();
+        if (!dry_run_only)
+            update_priorities();
     }
 
     RunPlan::~RunPlan() {
@@ -168,6 +183,70 @@ namespace sd::dgl {
         }
     }
 
+    void RunPlan::measure(const Values& inputs) {
+        const auto start = ggml_time_us();
+        sd::DryRun recorder;
+        bool complete = false;
+        try {
+            dry_run(graph_, state_, *this, inputs);
+            complete = true;
+        } catch (const std::bad_alloc&) {
+            if (state_.context.dry_run)
+                throw;
+            LOG_DEBUG("auto-fit dry run ran out of host memory");
+        } catch (const Error& error) {
+            if (state_.context.dry_run || error.status == SD_STATUS_CANCELLED)
+                throw;
+            LOG_DEBUG("auto-fit dry run stopped: %s", error.what());
+        } catch (const std::exception& error) {
+            if (state_.context.dry_run)
+                throw;
+            LOG_DEBUG("auto-fit dry run stopped: %s", error.what());
+        }
+        // Models share a weights key with their LoRA variants, which execute in their place.
+        for (const auto& graph : recorder.graphs()) {
+            // A graph belongs to the model whose weights it reads most, not to LoRA adapters it also reads.
+            const auto owner = std::max_element(graph.weights.begin(), graph.weights.end(), [](const auto& a, const auto& b) {
+                return a.second < b.second;
+            });
+            if (owner == graph.weights.end() || graph.buffers.empty())
+                continue;
+            for (auto& entry : models_) {
+                if (entry.key != owner->first)
+                    continue;
+                entry.measured        = true;
+                entry.compute         = std::max(entry.compute, graph.buffers.front().bytes);
+                entry.segment_compute = std::max(entry.segment_compute, graph.segment_buffers.front().bytes);
+            }
+        }
+        // Allocation estimates drift by about this much, as in the runtime's segmentation decision.
+        constexpr size_t headroom = 128 * MiB;
+        for (auto& entry : models_) {
+            if (!entry.measured)
+                continue;
+            entry.used_bytes = recorder.weight_bytes(entry.key);
+            // Weights an incomplete run did not reach may still load.
+            if (!complete)
+                entry.used_bytes = entry.memory.params_bytes;
+            const auto device  = entry.memory.compute_backends.empty() ? std::string()
+                                                                       : sd::weights::physical_device_key(ggml_backend_get_device(entry.memory.compute_backends.front()));
+            const auto budget  = budgets_.find(device);
+            const auto compute = budget != budgets_.end() && add_size(weight_bytes(entry), entry.compute) > budget->second.bytes
+                                     ? entry.segment_compute
+                                     : entry.compute;
+            entry.reserve      = add_size(compute, headroom);
+        }
+        const auto elapsed = (ggml_time_us() - start) / 1000.0;
+        if (state_.context.dry_run)
+            LOG_INFO("dry run measured %zu graph%s in %.2f ms", recorder.graphs().size(), recorder.graphs().size() == 1 ? "" : "s", elapsed);
+        else
+            LOG_VERBOSE("auto-fit dry run measured %zu graphs in %.2f ms%s", recorder.graphs().size(), elapsed, complete ? "" : " before stopping");
+    }
+
+    size_t RunPlan::weight_bytes(const ModelEntry& entry) const {
+        return entry.measured ? std::min(entry.memory.params_bytes, entry.used_bytes) : entry.memory.params_bytes;
+    }
+
     bool RunPlan::move_model(size_t index, const std::string& backend) {
         const auto previous    = models_[index].backend;
         models_[index].backend = backend;
@@ -204,25 +283,48 @@ namespace sd::dgl {
         return moved;
     }
 
-    void RunPlan::place_models() {
+    void RunPlan::place_models(const Values* inputs) {
+        if (budgets_.size() < 2)
+            return;
+        auto device_of = [](const ModelEntry& entry) {
+            return entry.memory.compute_backends.empty()
+                       ? std::string()
+                       : sd::weights::physical_device_key(ggml_backend_get_device(entry.memory.compute_backends.front()));
+        };
+        auto can_move = [&](const ModelEntry& entry) {
+            return entry.automatic && entry.compute_automatic && entry.kind != Kind::Denoiser &&
+                   !entry.memory.split && entry.memory.compute_backends.size() == 1 && budgets_.count(device_of(entry));
+        };
+        auto can_target = [&](const ModelEntry& entry, const auto& device) {
+            // An integrated GPU shares the RAM that this move is meant to free.
+            return device.first != device_of(entry) && device.second.bytes > 0 &&
+                   ggml_backend_dev_type(device.second.device) != GGML_BACKEND_DEVICE_TYPE_IGPU;
+        };
         std::vector<size_t> order;
         for (size_t i = 0; i < models_.size(); ++i) {
             auto cached = state_.context.resources.find({models_[i].key, {}});
             if (cached != state_.context.resources.end() && cached->second.value.lock())
                 order.push_back(i);
         }
+        const bool movable = std::any_of(order.begin(), order.end(), [&](size_t index) {
+            const auto& entry = models_[index];
+            if (!can_move(entry))
+                return false;
+            return std::any_of(budgets_.begin(), budgets_.end(), [&](const auto& device) {
+                return can_target(entry, device);
+            });
+        });
+        if (!movable)
+            return;
+        if (inputs)
+            measure(*inputs);
         std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             const auto& left  = models_[a];
             const auto& right = models_[b];
             if (priority(left.kind) != priority(right.kind))
                 return priority(left.kind) < priority(right.kind);
-            return left.memory.params_bytes > right.memory.params_bytes;
+            return weight_bytes(left) > weight_bytes(right);
         });
-        auto device_of = [](const ModelEntry& entry) {
-            return entry.memory.compute_backends.empty()
-                       ? std::string()
-                       : sd::weights::physical_device_key(ggml_backend_get_device(entry.memory.compute_backends.front()));
-        };
         auto disk = [](const ModelEntry& entry) {
             return entry.memory.mode == ModelManager::ResidencyMode::Disk;
         };
@@ -253,10 +355,10 @@ namespace sd::dgl {
                 }
                 const bool in_ram = devices.empty() || stored_in_ram(entry);
                 if (in_ram)
-                    result.ram = add_size(result.ram, entry.memory.params_bytes);
+                    result.ram = add_size(result.ram, weight_bytes(entry));
                 for (const auto& device : devices) {
                     if (!in_ram)
-                        result.params[device] = add_size(result.params[device], entry.memory.params_bytes);
+                        result.params[device] = add_size(result.params[device], weight_bytes(entry));
                     result.reserve[device] = std::max(result.reserve[device], entry.reserve);
                 }
             }
@@ -280,15 +382,15 @@ namespace sd::dgl {
             const auto others = usage(index);
             std::string best;
             size_t best_free = 0;
-            for (const auto& [device, budget] : budgets_) {
-                // An integrated GPU shares the RAM that this move is meant to free.
-                if (device == device_of(entry) || ggml_backend_dev_type(budget.device) == GGML_BACKEND_DEVICE_TYPE_IGPU)
+            for (const auto& target : budgets_) {
+                if (!can_target(entry, target))
                     continue;
-                const auto params  = others.params.count(device) ? others.params.at(device) : 0;
-                const auto reserve = std::max(others.reserve.count(device) ? others.reserve.at(device) : 0, entry.reserve);
-                const auto used    = add_size(params, reserve);
-                const auto free    = budget.bytes > used ? budget.bytes - used : 0;
-                if (entry.memory.params_bytes <= free && (best.empty() || free > best_free)) {
+                const auto& [device, budget] = target;
+                const auto params            = others.params.count(device) ? others.params.at(device) : 0;
+                const auto reserve           = std::max(others.reserve.count(device) ? others.reserve.at(device) : 0, entry.reserve);
+                const auto used              = add_size(params, reserve);
+                const auto free              = budget.bytes > used ? budget.bytes - used : 0;
+                if (weight_bytes(entry) <= free && (best.empty() || free > best_free)) {
                     best      = device;
                     best_free = free;
                 }
@@ -299,9 +401,9 @@ namespace sd::dgl {
             const auto& entry = models_[index];
             auto current      = usage(index);
             if (stored_in_ram(entry))
-                current.ram = add_size(current.ram, entry.memory.params_bytes);
+                current.ram = add_size(current.ram, weight_bytes(entry));
             else
-                current.params[device] = add_size(current.params[device], entry.memory.params_bytes);
+                current.params[device] = add_size(current.params[device], weight_bytes(entry));
             current.reserve[device] = std::max(current.reserve[device], entry.reserve);
             return fits_usage(current);
         };
@@ -309,12 +411,11 @@ namespace sd::dgl {
         // Lower-priority modules move first, and only to a GPU that holds all their weights. A move
         // that alone makes the plan fit goes before one that only reduces the overflow.
         std::set<size_t> tried;
-        while (budgets_.size() > 1 && !fits()) {
+        while (!fits()) {
             std::vector<std::pair<size_t, std::string>> moves;
             for (auto it = order.rbegin(); it != order.rend(); ++it) {
                 const auto& entry = models_[*it];
-                if (tried.count(*it) || !entry.automatic || !entry.compute_automatic || entry.kind == Kind::Denoiser ||
-                    entry.memory.split || entry.memory.compute_backends.size() != 1 || !budgets_.count(device_of(entry)))
+                if (tried.count(*it) || !can_move(entry))
                     continue;
                 auto target = target_of(*it);
                 if (!target.empty())

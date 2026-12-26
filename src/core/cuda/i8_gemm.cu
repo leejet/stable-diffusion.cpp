@@ -407,7 +407,7 @@ namespace sd_i8_cutlass {
                 return false;
             bytes = std::max(bytes, params.get_workspace_size());
         }
-        p.kernel_bytes   = bytes;
+        p.kernel_bytes = bytes;
         // Gated N is a multiple of 256, so the paired arrays preserve workspace alignment.
         p.scratch_offset = Types::kGated ? size_t(p.n) * sizeof(float) * (Types::kBias ? 2 : 1) : 0;
         p.launch         = launch<Types>;

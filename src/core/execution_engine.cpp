@@ -1,10 +1,12 @@
 #include "core/execution_engine.h"
 
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <exception>
 #include <unordered_set>
 
+#include "core/dry_run.h"
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_tensor_utils.h"
 #include "core/layer_split_partition.h"
@@ -30,6 +32,7 @@ namespace sd {
         const ComputeTask& task_;
         std::shared_ptr<DeviceResidencyManager> manager_;
         std::unordered_set<const ggml_tensor*> params_tensor_set_;
+        std::unordered_set<const ggml_tensor*> dry_run_inputs_;
         ggml_status last_compute_status_ = GGML_STATUS_FAILED;
         Tensor<float> output_;
         std::string device_memory_error_;
@@ -46,7 +49,8 @@ namespace sd {
         void copy_data_to_backend_tensor(ggml_cgraph* graph);
         const GraphCutPlan& resolve_graph_cut_plan(ggml_cgraph* graph);
         bool assign_graph_cut_layer_split_backends(ggml_cgraph* graph);
-        ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr);
+        ComputeWorkspace::Measurement measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs = nullptr, bool dry_run = false);
+        std::vector<ExecutionSession::DryRunSegment> measure_segments(ggml_cgraph* graph, const GraphCutPlan& plan);
         std::vector<DeviceMemoryRequest> memory_requests(const std::vector<BackendBufferSize>& sizes, size_t pending_cache_bytes) const;
         bool fits(const std::vector<DeviceMemoryRequest>& requests, const std::vector<ggml_tensor*>& params, DeviceMemoryCheck check) const;
         bool execute_segment(ggml_cgraph* graph, int n_threads, SegmentWeightPipeline& weights, bool defer_sync);
@@ -86,6 +90,8 @@ namespace sd {
             }
             return {GGML_STATUS_SUCCESS, std::move(output_), {}, AllocStatus::Success};
         }
+
+        ComputeResult dry_run(DryRun& recorder);
     };
 
     static bool backend_can_allocate_op(ggml_backend_t backend, const ggml_tensor* node) {
@@ -400,9 +406,9 @@ namespace sd {
         return true;
     }
 
-    ComputeWorkspace::Measurement GraphExecution::measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs) {
+    ComputeWorkspace::Measurement GraphExecution::measure(ggml_cgraph* graph, const std::unordered_set<const ggml_tensor*>* external_outputs, bool dry_run) {
         auto external_backend = [&](const ggml_tensor* tensor) -> ggml_backend_t {
-            if (external_outputs != nullptr && external_outputs->count(tensor)) {
+            if ((external_outputs != nullptr && external_outputs->count(tensor)) || (dry_run && dry_run_inputs_.count(tensor))) {
                 return session_.backend_;
             }
             if (!params_tensor_set_.count(tensor)) {
@@ -414,12 +420,199 @@ namespace sd {
         auto assign_nodes = [&](ggml_backend_sched_t scheduler, ggml_cgraph* copy) {
             pin_multi_device_nodes(scheduler, copy, graph);
         };
-        auto ensure_host_memory = [&](size_t bytes, bool require_available) {
-            return manager_ == nullptr || manager_->residency().ensure_host_memory(bytes, task_.weights, 0, require_available);
+        // A dry run checks host memory for the measurement scheduler but must not reclaim it.
+        CheckHostMemory ensure_host_memory = [&](size_t bytes, bool require_available) {
+            if (manager_ == nullptr) {
+                return true;
+            }
+            if (dry_run) {
+                return !require_available || manager_->residency().host_memory_available(bytes);
+            }
+            return manager_->residency().ensure_host_memory(bytes, task_.weights, 0, require_available);
         };
         // Whole-graph probes can be much larger than any segment that will actually run.
         return session_.workspace_.measure(graph, external_backend, assign_nodes, !is_multi_device(),
                                            external_outputs != nullptr, ensure_host_memory);
+    }
+
+    std::vector<ExecutionSession::DryRunSegment> GraphExecution::measure_segments(ggml_cgraph* graph, const GraphCutPlan& plan) {
+        std::vector<ExecutionSession::DryRunSegment> result;
+        auto buffer_type = ggml_backend_get_default_buffer_type(session_.backend_);
+        // Cut outputs of earlier segments that later segments still read stay allocated meanwhile.
+        std::map<std::string, size_t> live_cuts;
+        std::unordered_set<std::string> staged;
+        size_t staged_bytes = 0;
+        for (const auto& segment : plan.segments) {
+            for (auto it = live_cuts.begin(); it != live_cuts.end();) {
+                it = segment.live_cut_names.count(it->first) ? std::next(it) : live_cuts.erase(it);
+            }
+            size_t cache_bytes = 0;
+            for (const auto& cut : live_cuts) {
+                cache_bytes = add_bytes(cache_bytes, cut.second);
+            }
+            std::map<std::string, size_t> produced;
+            for (size_t i = 0; i < segment.output_node_indices.size(); ++i) {
+                auto* output = ggml_graph_cut::output_tensor(graph, segment, i);
+                if (output != nullptr && ggml_graph_cut::is_graph_cut_tensor(output) && segment.future_cut_names.count(output->name)) {
+                    const size_t bytes     = buffer_type == nullptr ? SIZE_MAX
+                                                                    : GGML_PAD(ggml_backend_buft_get_alloc_size(buffer_type, ggml_graph_cut::cache_source_tensor(output)),
+                                                                               ggml_backend_buft_get_alignment(buffer_type));
+                    produced[output->name] = bytes;
+                    cache_bytes            = add_bytes(cache_bytes, bytes);
+                }
+            }
+            std::unordered_set<const ggml_tensor*> cache_outputs;
+            for (int output_index : segment.output_node_indices) {
+                auto tensor = ggml_graph_node(graph, output_index);
+                if (ggml_graph_cut::is_graph_cut_tensor(tensor) && segment.future_cut_names.count(tensor->name) &&
+                    GraphCutTensorCache::can_bind_output(session_.backend_, tensor)) {
+                    cache_outputs.insert(tensor);
+                }
+            }
+            // A real run binds inputs from earlier segments to the cut cache, which detaches them
+            // from the nodes that computed them. Detach them for the measurement only.
+            struct Detached {
+                ggml_tensor* tensor;
+                ggml_op op;
+                std::array<ggml_tensor*, GGML_MAX_SRC> src;
+            };
+            std::vector<Detached> detached;
+            auto detach = [&](ggml_tensor* tensor) {
+                Detached saved{tensor, tensor->op, {}};
+                std::copy(std::begin(tensor->src), std::end(tensor->src), saved.src.begin());
+                detached.push_back(saved);
+                tensor->op = GGML_OP_NONE;
+                std::fill(std::begin(tensor->src), std::end(tensor->src), nullptr);
+                cache_outputs.insert(tensor);
+            };
+            for (const auto& input : segment.input_refs) {
+                auto* tensor = input.type == ggml_graph_cut::Segment::INPUT_PREVIOUS_CUT ? ggml_graph_cut::input_tensor(graph, input) : nullptr;
+                if (tensor == nullptr) {
+                    continue;
+                }
+                detach(tensor);
+                if (tensor->view_src != nullptr) {
+                    auto* root = tensor->view_src;
+                    while (root->view_src != nullptr) {
+                        root = root->view_src;
+                    }
+                    if (!cache_outputs.count(root)) {
+                        detach(root);
+                    }
+                }
+            }
+            struct Restore {
+                std::vector<Detached>& tensors;
+                ~Restore() {
+                    for (auto it = tensors.rbegin(); it != tensors.rend(); ++it) {
+                        it->tensor->op = it->op;
+                        std::copy(it->src.begin(), it->src.end(), std::begin(it->tensor->src));
+                    }
+                }
+            } restore{detached};
+            ggml_context* context = nullptr;
+            auto segment_graph    = ggml_graph_cut::build_segment_graph(graph, segment, &context);
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> owner(context, ggml_free);
+            auto measurement = measure(segment_graph, &cache_outputs, true);
+            if (measurement.buffers.empty()) {
+                return {};
+            }
+            // Runner outputs remain pending until the entire graph succeeds.
+            staged_bytes = add_bytes(staged_bytes, session_.cache_.pending_bytes(segment_graph, &staged));
+            cache_bytes  = add_bytes(cache_bytes, staged_bytes);
+            result.push_back({std::move(measurement.buffers), ggml_graph_cut::param_tensors(graph, segment), cache_bytes});
+            live_cuts.insert(produced.begin(), produced.end());
+        }
+        return result;
+    }
+
+    ComputeResult GraphExecution::dry_run(DryRun& recorder) {
+        auto* graph       = task_.graph;
+        const auto params = collect_used_param_tensors(graph);
+        DryRunGraph record;
+        record.description = task_.description;
+        record.backend     = session_.backend_;
+        if (manager_ != nullptr) {
+            for (auto* param : params) {
+                const auto key = manager_->residency().weights_key(param);
+                if (key.empty()) {
+                    continue;
+                }
+                auto& bytes = record.weights[key];
+                bytes       = add_bytes(bytes, ggml_nbytes(param));
+                recorder.add_weight(key, ggml_get_name(param), ggml_nbytes(param));
+            }
+        }
+        const auto retained    = session_.cache_.dry_run_inputs(dry_run_inputs_);
+        const auto& plan       = resolve_graph_cut_plan(graph);
+        const bool can_segment = session_.can_segment_graph() && !sd_backend_is_cpu(session_.backend_) &&
+                                 plan.valid && plan.has_cuts && plan.segments.size() > 1;
+        const bool probe_full  = !can_segment || (!session_.segmented_compute_forced() &&
+                                                  fits(memory_requests({{session_.backend_, 0}}, retained), params, DeviceMemoryCheck::Reclaimable));
+        bool fits_device       = false;
+        if (probe_full) {
+            record.buffers = measure(graph, nullptr, true).buffers;
+            if (!record.buffers.empty()) {
+                const auto cache_bytes       = add_bytes(retained, session_.cache_.pending_bytes(graph));
+                fits_device                  = manager_ == nullptr || fits(memory_requests(record.buffers, cache_bytes), params, DeviceMemoryCheck::Reclaimable);
+                record.buffers.front().bytes = add_bytes(record.buffers.front().bytes, cache_bytes);
+            }
+        }
+        record.segment_buffers = record.buffers;
+        if (can_segment) {
+            auto& cached = session_.dry_run_segments_;
+            // Staged outputs may change independently of the graph layout. Cached segments
+            // also borrow parameter pointers, so their leaf bindings must still match.
+            if (!session_.cache_.outputs().empty()) {
+                cached = {{}, {}, {}, measure_segments(graph, plan)};
+            } else {
+                auto layout = ggml_graph_cut::graph_layout(graph, true);
+                std::vector<ggml_tensor*> leaves;
+                for (int i = 0; i < ggml_graph_cut::leaf_count(graph); ++i) {
+                    auto* leaf = ggml_graph_cut::leaf_tensor(graph, i);
+                    leaves.push_back(leaf);
+                    layout.push_back(dry_run_inputs_.count(leaf));
+                }
+                if (cached.segments.empty() || cached.layout != layout || cached.cut_markers != plan.cut_markers || cached.leaves != leaves) {
+                    cached = {std::move(layout), plan.cut_markers, std::move(leaves), measure_segments(graph, plan)};
+                }
+            }
+            bool segments_fit = !cached.segments.empty();
+            std::vector<BackendBufferSize> peak;
+            for (const auto& segment : cached.segments) {
+                const auto cache_bytes = add_bytes(retained, segment.cache_bytes);
+                if (segments_fit && manager_ != nullptr) {
+                    segments_fit = fits(memory_requests(segment.buffers, cache_bytes), segment.params, DeviceMemoryCheck::Reclaimable);
+                }
+                auto buffers          = segment.buffers;
+                buffers.front().bytes = add_bytes(buffers.front().bytes, cache_bytes);
+                if (peak.empty()) {
+                    peak = std::move(buffers);
+                    continue;
+                }
+                for (size_t i = 0; i < peak.size() && i < buffers.size(); ++i) {
+                    peak[i].bytes = std::max(peak[i].bytes, buffers[i].bytes);
+                }
+            }
+            if (!peak.empty()) {
+                record.segment_buffers = std::move(peak);
+                if (record.buffers.empty()) {
+                    record.buffers = record.segment_buffers;
+                }
+            }
+            fits_device = fits_device || segments_fit;
+        }
+        // A real run fails to allocate when no layout fits, and callers with a fallback, such as
+        // tiling, retry with less work. Other callers may not handle a failure, and a real run
+        // may still succeed once auto-fit has placed the models, so the dry run goes on.
+        if (!fits_device && (task_.capacity_failure_recoverable || DryRun::fallback_available())) {
+            record_failure(AllocStatus::DeviceAllocFailed);
+            return {last_compute_status_, {}, {}, failure_};
+        }
+        if (!record.buffers.empty()) {
+            recorder.record(std::move(record));
+        }
+        return {GGML_STATUS_SUCCESS, {}, {}, AllocStatus::Success};
     }
 
     std::vector<DeviceMemoryRequest> GraphExecution::memory_requests(
@@ -996,6 +1189,18 @@ namespace sd {
         GGML_ASSERT(backend_ != nullptr);
     }
 
+    bool ExecutionSession::started() const {
+        const auto* dry_run = DryRun::active();
+        return dry_run ? dry_run_id_ == dry_run->id() : started_;
+    }
+
+    void ExecutionSession::end_dry_run() {
+        GGML_ASSERT(DryRun::active());
+        cache_.clear();
+        dry_run_segments_ = {};
+        dry_run_id_       = 0;
+    }
+
     size_t ExecutionSession::resident_bytes(ggml_backend_t backend) const {
         size_t bytes = workspace_.bytes(backend);
         if (backend == backend_) {
@@ -1131,7 +1336,26 @@ namespace sd {
 
     void ExecutionEngine::clear_cache(ExecutionSession& session) {
         session.cache_.clear();
-        sync_residency(session);
+        if (DryRun::active() == nullptr) {
+            sync_residency(session);
+        }
+    }
+
+    ComputeResult ExecutionEngine::dry_run(ExecutionSession& session, const ComputeTask& task, DryRun& recorder) {
+        if (session.executing_ || task.graph == nullptr) {
+            return {};
+        }
+        if (session.dry_run_id_ != recorder.id()) {
+            session.dry_run_segments_ = {};
+            session.dry_run_id_       = recorder.id();
+        }
+        struct Restore {
+            ExecutionSession& session;
+            decltype(session.params_) params;
+            ~Restore() { session.params_ = std::move(params); }
+        } restore{session, session.params_};
+        GraphExecution execution(*this, session, task);
+        return execution.dry_run(recorder);
     }
 
     void ExecutionEngine::discard_graph(ExecutionSession& session) {

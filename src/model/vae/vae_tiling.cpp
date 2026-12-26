@@ -71,6 +71,9 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
 #ifndef SD_VAE_GPU_TILING
     return TileDecodeStatus::Fallback;
 #else
+    // GPU tiling allocates a rolling window and submits kernels outside GGMLRunner.
+    if (sd::DryRun::active())
+        return TileDecodeStatus::Fallback;
     const auto* ops        = runtime_backend ? tile_ops(runtime_backend) : nullptr;
     const auto& shape      = input.shape();
     const int scale        = get_scale_factor();
