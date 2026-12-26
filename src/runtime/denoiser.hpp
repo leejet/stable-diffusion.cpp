@@ -1382,6 +1382,14 @@ struct LiliPixelFlowDenoiser : DiscreteFlowDenoiser {
     LiliPixelFlowDenoiser()
         : DiscreteFlowDenoiser(INFINITY) {}
 
+    // The parameterization setup reapplies the policy shift (INFINITY marks a
+    // model that owns its schedule) to every DiscreteFlowDenoiser, which would
+    // turn the stock scalar mapping into inf/inf; keep it on the uniform
+    // ladder so sigma_max()/t_to_sigma() stay finite and consistent.
+    float t_to_sigma(float t) override {
+        return (t + 1.f) / 1000.f;
+    }
+
     std::vector<float> get_sigmas(uint32_t n, int /*image_seq_len*/, scheduler_t /*scheduler_type*/, SDVersion /*version*/, const char* /*extra_sample_args*/ = nullptr) override {
         std::vector<float> sigmas;
         if (n == 0) {
