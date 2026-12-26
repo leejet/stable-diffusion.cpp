@@ -13,6 +13,7 @@
 #include "core/temporary_output.h"
 #include "dgl/ops/audio.h"
 #include "dgl/ops/ffmpeg.h"
+#include "dgl/ops/ffmpeg_process.h"
 #include "dgl/ops/image.h"
 #include "dgl/ops/media_encoding.h"
 #include "dgl/ops/media_input.h"
@@ -543,18 +544,25 @@ namespace sd::dgl::ops {
         return write_avi(frames, nullptr, options);
     }
 
+    static void create_parent_directory(const std::filesystem::path& path) {
+        if (!path.has_parent_path())
+            return;
+        std::error_code error;
+        std::filesystem::create_directories(path.parent_path(), error);
+        if (error)
+            throw std::runtime_error("cannot create output directory '" + path.parent_path().u8string() + "': " + error.message());
+    }
+
     void save_video(const sd_tensor_t& frames, const std::filesystem::path& path, const VideoSaveOptions& options) {
         require_file_access(path.u8string(), SD_DGL_FILE_WRITE);
-        if (path.has_parent_path()) {
-            std::error_code error;
-            std::filesystem::create_directories(path.parent_path(), error);
-            if (error)
-                throw std::runtime_error("cannot create output directory '" + path.parent_path().u8string() + "': " + error.message());
-        }
         const auto format = media_path_format(path);
-        if (format == "avi")
+        if (format == "avi") {
+            create_parent_directory(path);
             write_avi(frames, &path, options);
-        else if (format == "mp4" && !active_file_access.callback) {
+        } else if (format == "mp4" && !active_file_access.callback) {
+            if (!ffmpeg_available(true))
+                throw UnsupportedMedia("video output format '" + format + "' requires FFmpeg");
+            create_parent_directory(path);
             const TemporaryOutput temporary(path, ".dgl-mp4-");
             encode_video_with_ffmpeg(frames, options, format, &temporary.path());
             check_run_cancelled();
