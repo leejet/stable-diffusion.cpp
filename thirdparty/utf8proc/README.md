@@ -1,7 +1,7 @@
 # utf8proc source subset
 
 This directory contains the utf8proc sources used by sd.cpp's
-[JSON tokenizer](../../src/tokenizers/json_tokenizer.cpp) for NFC normalization,
+[JSON tokenizer](../../src/tokenizers/hf_tokenizer.cpp) for NFC normalization,
 lowercase mapping, and UTF-8 decoding and encoding.
 
 ## Upstream source
