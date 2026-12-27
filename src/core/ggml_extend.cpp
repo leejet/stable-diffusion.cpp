@@ -768,6 +768,12 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
 }
 #endif
 
+#if defined(GGML_USE_HIP) && !defined(SD_USE_UPSTREAM_GGML)
+namespace sd_hip {
+    ggml_tensor* cast_attention_rows(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* rows);
+}
+#endif
+
 ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     ggml_tensor* q,
                                     ggml_tensor* k,
@@ -824,6 +830,37 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
 #endif
 
     if (!skip_reshape) {
+#ifdef GGML_USE_HIP
+        // HIP flash attention can read token-major rows directly, including batched windows.
+        constexpr size_t flash_alignment = 16;
+        const auto query_layout = reinterpret_cast<uintptr_t>(q->data) | q->view_offs | q->nb[1] | q->nb[2];
+        if (attn_type != SDAttentionType::DEFAULT && !mask && kv_scale == 1.f && sd_backend_is(backend, "ROCm") &&
+            q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
+            query_layout % flash_alignment == 0 && d_head * sizeof(ggml_fp16_t) % flash_alignment == 0 &&
+            ggml_are_same_shape(k, v) && q->ne[2] == k->ne[2] && q->ne[3] == 1 && k->ne[3] == 1 &&
+            ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(v)) {
+            auto heads = [&](ggml_tensor* rows, int64_t count) {
+                return ggml_view_4d(ctx, rows, d_head, rows->ne[1], count, N, rows->nb[1], d_head * rows->nb[0], rows->nb[2], 0);
+            };
+            auto cast = [&](ggml_tensor* rows) {
+#ifndef SD_USE_UPSTREAM_GGML
+                if (auto* packed = sd_hip::cast_attention_rows(ctx, backend, rows))
+                    return packed;
+#endif
+                return ggml_cast(ctx, rows, GGML_TYPE_F16);
+            };
+            auto query = heads(q, n_head);
+            auto key   = heads(cast(k), n_kv_head);
+            auto value = heads(cast(v), n_kv_head);
+            auto out   = ggml_flash_attn_ext(ctx, query, key, value, nullptr, scale, 0.f, 0.f);
+            if (ggml_backend_supports_op(backend, out)) {
+                ggml_prec_set_acc(out, GGML_PREC_F32);
+                if (used_flash_attn)
+                    *used_flash_attn = true;
+                return ggml_reshape_3d(ctx, out, C, L_q, N);
+            }
+        }
+#endif
         q = ggml_reshape_4d(ctx, q, d_head, n_head, L_q, N);              // [N, L_q, n_head, d_head]
         q = ggml_ext_cont(runner_ctx, ggml_permute(ctx, q, 0, 2, 1, 3));  // [N, n_head, L_q, d_head]
         q = ggml_reshape_3d(ctx, q, d_head, L_q, n_head * N);             // [N * n_head, L_q, d_head]
@@ -1144,6 +1181,12 @@ ggml_tensor* ggml_ext_vec_concat(GGMLRunnerContext* runner_ctx, std::vector<ggml
 }
 
 #ifndef SD_USE_UPSTREAM_GGML
+#ifdef GGML_USE_HIP
+namespace sd_hip::wmma_i8 {
+    ggml_tensor* build_ffn(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* down, ggml_tensor*& previous);
+}
+#endif
+
 ggml_tensor* ggml_ext_mul_mat_i8_tensorwise(GGMLRunnerContext* runner_ctx,
                                             ggml_tensor* w,
                                             ggml_tensor* x,
@@ -1183,7 +1226,14 @@ ggml_tensor* ggml_ext_mul_mat_i8_tensorwise(GGMLRunnerContext* runner_ctx,
         inputs[count++] = codebook;
         inputs[count++] = relative_scale;
     }
-    return ggml_ext_op_create(ctx, sd_ggml_i8_op(), inputs, count, &attr);
+    auto* result = ggml_ext_op_create(ctx, sd_ggml_i8_op(), inputs, count, &attr);
+#ifdef GGML_USE_HIP
+    if (result && logical->op == GGML_OP_GLU && logical != x && runner_ctx->backend) {
+        sd_ggml_register_extensions(runner_ctx->backend);
+        result = sd_hip::wmma_i8::build_ffn(ctx, runner_ctx->backend, result, runner_ctx->last_i8_ffn);
+    }
+#endif
+    return result;
 }
 
 ggml_tensor* ggml_ext_quantize_i8_convrot(GGMLRunnerContext* runner_ctx, ggml_tensor* x, int group) {

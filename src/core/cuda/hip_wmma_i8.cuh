@@ -30,9 +30,16 @@ namespace sd_hip::wmma_i8 {
 
     enum class Pass { Dense,
                       Swiglu,
+                      DenseBias,
+                      SwigluBias,
+                      BiasResidual,
                       Residual };
 
-    struct Residual {
+    template <Pass pass>
+    constexpr bool is_swiglu = pass == Pass::Swiglu || pass == Pass::SwigluBias;
+
+    struct Epilogue {
+        const void* bias;
         const void* table;
         const void* skip;
         const int32_t* ids;
@@ -40,26 +47,35 @@ namespace sd_hip::wmma_i8 {
     };
 
     template <Pass pass, typename F32, typename Acc, int Columns>
-    static __device__ __forceinline__ void store(const Acc (&sums)[Columns], const F32* ws, F32* dst, int row, int col0, int n, float scale, Residual residual) {
-        constexpr bool glu    = pass == Pass::Swiglu;
+    static __device__ __forceinline__ void store(const Acc (&sums)[Columns], const F32* ws, F32* dst, int row, int col0, int n, float scale, Epilogue epilogue) {
+        constexpr bool glu    = is_swiglu<pass>;
         constexpr int outputs = sizeof(F32) / sizeof(float);
+        auto dequantize = [&](Acc sum, int col) {
+            if constexpr (pass == Pass::DenseBias || pass == Pass::BiasResidual || pass == Pass::SwigluBias) {
+                // Match the separate rounding of the HIP INT32 dequantization kernel.
+#pragma clang fp contract(off) reassociate(off)
+                return __builtin_convertvector(sum, F32) * scale * ws[col] + static_cast<const F32*>(epilogue.bias)[col];
+            }
+            return __builtin_convertvector(sum, F32) * scale * ws[col];
+        };
 #pragma unroll
         for (int j = 0; j < (glu ? Columns / 2 : Columns); ++j) {
             const int col = col0 + j * (fragment / outputs);
             const int at  = row * (n / (glu ? 2 * outputs : outputs)) + col;
-            F32 value     = __builtin_convertvector(sums[j], F32) * scale * ws[col];
+            F32 value     = dequantize(sums[j], col);
             if constexpr (glu) {
                 // Match the original Wave32 fast-math rounding. Reassociation can
                 // otherwise move a weight scale across the gate/up product.
 #pragma clang fp reassociate(off)
-                F32 up = __builtin_convertvector(sums[j + Columns / 2], F32) * scale * ws[col + n / (2 * outputs)];
+                F32 up = dequantize(sums[j + Columns / 2], col + n / (2 * outputs));
 #pragma unroll
                 for (int t = 0; t < outputs; ++t)
                     value[t] = (value[t] * up[t]) / (1.f + expf(-value[t]));
-            } else if constexpr (pass == Pass::Residual) {
-                const auto* table = static_cast<const F32*>(residual.table);
-                F32 gate          = table[residual.ids[row] * (residual.stride_bytes / sizeof(F32)) + col];
-                F32 skip          = static_cast<const F32*>(residual.skip)[at];
+            } else if constexpr (pass == Pass::Residual || pass == Pass::BiasResidual) {
+                const auto* table = static_cast<const F32*>(epilogue.table);
+                const size_t base = pass == Pass::BiasResidual ? 0 : epilogue.ids[row] * (epilogue.stride_bytes / sizeof(F32));
+                F32 gate          = table[base + col];
+                F32 skip          = static_cast<const F32*>(epilogue.skip)[at];
 #pragma unroll
                 for (int t = 0; t < outputs; ++t)
                     value[t] = __fadd_rn(skip[t], __fmul_rn(value[t], gate[t]));
@@ -84,6 +100,6 @@ namespace sd_hip::wmma_i8 {
         }
 
         bool supported();
-        ggml_status launch(CUDAStream stream, Pass pass, const Vec* x, const Vec* w, const float* xs, const void* ws, void* dst, int m, int n, int k, Residual residual);
+        ggml_status launch(CUDAStream stream, Pass pass, const Vec* x, const Vec* w, const float* xs, const void* ws, void* dst, int m, int n, int k, Epilogue epilogue);
     }
 }

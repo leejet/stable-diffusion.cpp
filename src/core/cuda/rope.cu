@@ -897,11 +897,27 @@ namespace SD_CUDA_NAMESPACE {
         return error == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
-#if defined(SD_CUDA_VENDOR_CUDA)
+#if defined(SD_CUDA_VENDOR_CUDA) || defined(SD_CUDA_VENDOR_HIP)
     // Each half warp loads one head of Q or K, with the same float4 grouping as native RMSNorm.
     static constexpr int qkv_lanes    = 32;
     static constexpr int qkv_warps    = 4;
     static constexpr int qkv_head_dim = (qkv_lanes / 2) * (sizeof(float4) / sizeof(float));
+
+    static __device__ __forceinline__ float qkv_sum_squares(float4 qk) {
+#if defined(SD_CUDA_VENDOR_HIP)
+        // In the separate graph the position gather splits Q's native HIP RMSNorm
+        // from RoPE. K uses the fused RoPE kernel's reverse reduction order.
+        if (threadIdx.x < qkv_lanes / 2) {
+            float sum = __fmaf_rn(qk.x, qk.x, __fmul_rn(qk.y, qk.y));
+            sum       = __fmaf_rn(qk.z, qk.z, sum);
+            sum       = __fmaf_rn(qk.w, qk.w, sum);
+            for (int mask = 1; mask < qkv_lanes / 2; mask *= 2)
+                sum = __fadd_rn(sum, cuda_shuffle_xor(sum, mask, qkv_lanes / 2));
+            return sum;
+        }
+#endif
+        return sd_warp_sum<qkv_lanes / 2>(sum_squares(qk));
+    }
 
     static __global__ void qkv_rms_rope(const float* x, const float* pe, float* dst, int64_t heads, int64_t rows, int rot_half, float eps) {
         const int lane    = threadIdx.x;
@@ -911,7 +927,7 @@ namespace SD_CUDA_NAMESPACE {
         const float* src   = x + row * (3 * qkv_head_dim);
         const float4 qk    = reinterpret_cast<const float4*>(src)[lane];
         const float2 value = reinterpret_cast<const float2*>(src + 2 * qkv_head_dim)[lane];
-        const float scale  = rsqrtf(sd_warp_sum<qkv_lanes / 2>(sum_squares(qk)) / qkv_head_dim + eps);
+        const float scale  = rsqrtf(qkv_sum_squares(qk) / qkv_head_dim + eps);
         __shared__ float4 normalized[qkv_warps][qkv_lanes];
         normalized[threadIdx.y][lane] = make_float4(scale * qk.x, scale * qk.y, scale * qk.z, scale * qk.w);
         __syncwarp();
@@ -922,9 +938,18 @@ namespace SD_CUDA_NAMESPACE {
         float* out                                       = dst + row * qkv_head_dim;
         reinterpret_cast<float2*>(out + 2 * plane)[lane] = value;
         if (lane < rot_half) {
-            const float* m               = pe + 4 * ((row / heads) * rot_half + lane);
-            const float2 qr              = rotate_pair(q[lane], q[lane + rot_half], m[0], m[2]);
-            const float2 kr              = rotate_pair(k[lane], k[lane + rot_half], m[0], m[2]);
+            const float* m = pe + 4 * ((row / heads) * rot_half + lane);
+            auto rotate = [&](const float* values) {
+                const float a = values[lane], b = values[lane + rot_half];
+#if defined(SD_CUDA_VENDOR_HIP)
+                // Pin the contracted operand to match the standalone HIP rotation.
+                return make_float2(__fmaf_rn(a, m[0], -b * m[2]), __fmaf_rn(a, m[2], b * m[0]));
+#else
+                return rotate_pair(a, b, m[0], m[2]);
+#endif
+            };
+            const float2 qr              = rotate(q);
+            const float2 kr              = rotate(k);
             out[lane]                    = qr.x;
             out[lane + rot_half]         = qr.y;
             out[plane + lane]            = kr.x;
@@ -974,10 +999,10 @@ namespace SD_CUDA_NAMESPACE {
         desc.destroy              = rope_destroy;
         desc.execute              = rope_execute;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
-#if defined(SD_CUDA_VENDOR_CUDA)
+#if defined(SD_CUDA_VENDOR_CUDA) || defined(SD_CUDA_VENDOR_HIP)
         ggml_ext_kernel_desc packed = {};
         packed.abi_version          = GGML_EXT_ABI_VERSION;
-        packed.name                 = "sd.qkv_rms_rope.cuda.v1";
+        packed.name                 = "sd.qkv_rms_rope." SD_CUDA_NAME ".v1";
         packed.op                   = GGML_OP_CUSTOM;
         packed.custom_op            = sd_ggml_qkv_rms_rope_op();
         packed.priority             = 100;
