@@ -68,6 +68,7 @@ namespace sd_cuda::sage {
         float v_scale             = 1.0f;
         bool query_quantized      = false;
         bool key_quantized        = false;
+        int value_groups          = 1;
     };
 
     inline int pad_to(int value, int multiple) {
@@ -254,6 +255,7 @@ namespace sd_cuda::sage {
         float* v_scale;
         ValueQuant value;
         float fp8_max;
+        int first_plane = 0;
     };
 
     // blockIdx.z 0 reduces K to its channel mean; 1 reduces V to the per-channel INT8 mean and
@@ -264,7 +266,7 @@ namespace sd_cuda::sage {
         constexpr int ROWS = 256 / D;
         const bool value   = ValueOnly || blockIdx.z == 1;
         const Input& in    = value ? a.v : a.k;
-        const int plane    = blockIdx.y;
+        const int plane    = blockIdx.y + a.first_plane;
         const int channel  = threadIdx.x % D;
         const int row      = threadIdx.x / D;
         const int chunks   = gridDim.x;
@@ -374,6 +376,7 @@ namespace sd_cuda::sage {
         const float* k_mean;
         const float* v_scale;
         const float* v_mean;
+        int first_plane;
     };
 
     // Per-thread INT8 groups matching upstream sageattention/triton/quant_per_thread.py: eight
@@ -516,7 +519,7 @@ namespace sd_cuda::sage {
         }
         if constexpr (VALUE != ValueQuant::None) {
             block -= a.k_blocks * a.kv_planes;
-            sage_quantize_value<D, VALUE, REORDER>(a, block / a.v_blocks, block % a.v_blocks);
+            sage_quantize_value<D, VALUE, REORDER>(a, a.first_plane + block / a.v_blocks, block % a.v_blocks);
         }
     }
 
@@ -639,23 +642,23 @@ namespace sd_cuda::sage {
 
     // Reduces K, and V unless value is None, to the statistics the quantizers need.
     template <int D>
-    static void run_stats(cudaStream_t stream, const Problem& p, char* data, const Workspace& work, const Buffers& b, ValueQuant value, float fp8_max) {
+    static void run_stats(cudaStream_t stream, const Problem& p, char* data, const Workspace& work, const Buffers& b, ValueQuant value, float fp8_max, int first = 0, int count = 0) {
         const int kv_planes = p.hk * p.batch;
         const int chunks    = Workspace::stat_chunks(p);
         const int tensors   = value == ValueQuant::None ? 1 : 2;
         auto* counters      = reinterpret_cast<uint32_t*>(data + work.counters);
-        if (chunks > 1)
+        if (chunks > 1 && first == 0)
             cudaMemsetAsync(counters, 0, size_t(tensors) * kv_planes * sizeof(uint32_t), stream);
         const StatsArgs args = {p.k, p.v, p.hk, p.head_dim, p.lk, reinterpret_cast<float*>(data + work.stats), counters,
-                                b.k_mean, b.v_mean, b.v_scale, value, fp8_max};
+                                b.k_mean, b.v_mean, b.v_scale, value, fp8_max, first};
         if (p.key_quantized)
-            sage_kv_stats<D, true><<<dim3(chunks, kv_planes), 256, 0, stream>>>(args);
+            sage_kv_stats<D, true><<<dim3(chunks, count ? count : kv_planes), 256, 0, stream>>>(args);
         else
             sage_kv_stats<D><<<dim3(chunks, kv_planes, tensors), 256, 0, stream>>>(args);
     }
 
     template <int D, bool ROTATE, ValueQuant VALUE, bool REORDER = false>
-    static void run_quantize(cudaStream_t stream, const Problem& p, const Buffers& b) {
+    static void run_quantize(cudaStream_t stream, const Problem& p, const Buffers& b, int first = 0, int count = 0) {
         const int padded = pad_to(p.lk, 64);
         QuantArgs args   = {};
         args.q           = p.q;
@@ -671,7 +674,8 @@ namespace sd_cuda::sage {
         args.k_blocks    = p.key_quantized ? 0 : padded / 64;
         args.v_blocks    = padded / 32;
         args.q_planes    = p.query_quantized ? 0 : p.hq * p.batch;
-        args.kv_planes   = p.hk * p.batch;
+        args.kv_planes   = count ? count : p.hk * p.batch;
+        args.first_plane = first;
         args.q_out       = b.q;
         args.k_out       = b.k;
         args.v_out       = b.v;
@@ -685,14 +689,41 @@ namespace sd_cuda::sage {
         sage_quantize_qkv<D, ROTATE, VALUE, REORDER><<<blocks, 256, 0, stream>>>(args);
     }
 
+    inline int fp8_value_groups(const Problem& p, int l2_bytes, int sm_count) {
+        if (!p.query_quantized || !p.key_quantized || p.v.f16 || l2_bytes <= 0 || sm_count <= 0)
+            return 1;
+
+        // Keep V and its packed output in L2 between passes. Smaller working sets
+        // already see cache hits and do not amortize the extra launches.
+        constexpr size_t min_input_caches = 3;
+        const int planes                  = p.hk * p.batch;
+        const size_t input_bytes          = size_t(p.head_dim) * p.lk * sizeof(float);
+        if (input_bytes * planes < min_input_caches * l2_bytes)
+            return 1;
+        const size_t packed_bytes = size_t(padded_head_dim(p.head_dim)) * pad_to(p.lk, 64);
+        const int fit             = int(l2_bytes / (input_bytes + packed_bytes));
+        if (fit == 0)
+            return 1;
+
+        // Even the smallest group should supply one statistics block per SM.
+        const int groups = 1 + (planes - 1) / fit;
+        return int64_t(planes / groups) * Workspace::stat_chunks(p) >= sm_count ? groups : 1;
+    }
+
     template <int D, bool PLUS_PLUS, bool ROTATE>
     static void run_fp8(cudaStream_t stream, const Problem& p, char* data, const Workspace& work) {
         const int lq = p.lq, lk = p.lk, padded = pad_to(lk, 64);
         const int hq = p.hq, hk = p.hk, batch = p.batch;
         const Buffers b(data, work);
-        // The smaller V range keeps the FP16 instruction accumulator finite in SageAttention2++.
-        run_stats<D>(stream, p, data, work, b, ValueQuant::Fp8, PLUS_PLUS ? 2.25f : 448.0f);
-        run_quantize<D, ROTATE, ValueQuant::Fp8>(stream, p, b);
+        const int planes = p.hk * p.batch;
+        const int groups = p.value_groups;
+        for (int i = 0; i < groups; ++i) {
+            const int first = i * (planes / groups) + std::min(i, planes % groups);
+            const int count = planes / groups + (i < planes % groups);
+            // The smaller V range keeps the FP16 instruction accumulator finite in SageAttention2++.
+            run_stats<D>(stream, p, data, work, b, ValueQuant::Fp8, PLUS_PLUS ? 2.25f : 448.0f, first, count);
+            run_quantize<D, ROTATE, ValueQuant::Fp8>(stream, p, b, first, count);
+        }
         auto launch = [&](auto* out) {
             using Output = std::remove_pointer_t<decltype(out)>;
             auto kernel  = sageattention::qk_int_sv_f8_attn_kernel<128, 64, 32, 64, D,

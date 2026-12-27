@@ -7,10 +7,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
-#include <mutex>
-#include <unordered_map>
 #include "core/ggml_extensions.h"
 #include "core/indexed_modulation.h"
+#include "i8_gemm_tiles.cuh"
 
 namespace sd_i8_gated {
     struct BandedStreamK : cutlass::gemm::threadblock::ThreadblockSwizzleStreamK {
@@ -18,10 +17,10 @@ namespace sd_i8_gated {
         using Base::Base;
 
         CUTLASS_DEVICE cutlass::gemm::GemmCoord get_tile_offset(int index) const {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
             const auto shape = tiled_shape();
             if (problem_size.m() >= 4096 && problem_size.n() >= 16384 && shape.m() >= shape.n()) {
-                // Column bands retain weight tiles in Ada's L2 across successive row tiles.
+                // Column bands retain weight tiles in large L2 caches (Ada/Hopper/Blackwell) across successive row tiles.
                 constexpr int band_width = 16;
                 if (index >= shape.m() * shape.n()) {
                     return {shape.m(), shape.n(), get_batch_idx()};
@@ -36,44 +35,7 @@ namespace sd_i8_gated {
         }
     };
 
-    template <int M, int N, int WM, int Stages = 4, int Band = 1>
-    struct TileConfig {
-        using Tile                   = cutlass::gemm::GemmShape<M, N, 64>;
-        using Warp                   = cutlass::gemm::GemmShape<WM, 64, 64>;
-        static constexpr int kStages = Stages;
-        static constexpr int kBand   = Band;
-    };
-
-    enum Tile {
-        TILE_128_256,
-        TILE_128_128,
-        TILE_64_128,
-        TILE_16_128,
-    };
-
-    static bool small_rows_enabled(int64_t rows, int64_t n, int64_t k) {
-        static const char* setting = std::getenv("GGML_CUDA_I8_SMALL_ROWS");
-        return setting ? std::atoi(setting) != 0 : rows < 32 && n >= 4096 && k >= 4096;
-    }
-
-    static Tile select_tile(int64_t rows, int64_t n, int nsm) {
-        if (rows < 32) {
-            return TILE_16_128;
-        }
-        const int64_t columns = (n + 127) / 128;
-        if (((rows + 15) / 16) * columns <= nsm) {
-            return TILE_16_128;
-        }
-        if (((rows + 63) / 64) * columns <= nsm) {
-            return TILE_64_128;
-        }
-        const int64_t wide_tiles   = ((rows + 127) / 128) * ((n + 255) / 256);
-        const int64_t square_tiles = ((rows + 127) / 128) * columns;
-        // A narrower tile costs more per output element, but can waste less of the last wave.
-        const double wide_cost   = double((wide_tiles + nsm - 1) / nsm) / wide_tiles;
-        const double square_cost = 1.08 * double((square_tiles + nsm - 1) / nsm) / square_tiles;
-        return wide_cost <= square_cost ? TILE_128_256 : TILE_128_128;
-    }
+    using namespace sd_i8_tiles;
 
     template <class T>
     struct MulRound {
@@ -201,30 +163,6 @@ namespace sd_i8_gated {
         using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
     };
 
-    struct DeviceInfo {
-        int ordinal        = -1;
-        int major          = 0;
-        int sms            = 0;
-        int threads_per_sm = 0;
-        size_t shared      = 0;
-    };
-    static DeviceInfo device_info(ggml_backend_dev_t device) {
-        static std::mutex mutex;
-        static std::unordered_map<ggml_backend_dev_t, DeviceInfo> cache;
-        std::lock_guard<std::mutex> lock(mutex);
-        auto found = cache.find(device);
-        if (found != cache.end())
-            return found->second;
-        DeviceInfo info;
-        auto reg             = ggml_backend_dev_backend_reg(device);
-        auto query           = reinterpret_cast<ggml_ext_cuda_device_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_cuda_device_v1"));
-        int ordinal          = query ? query(device) : -1;
-        cudaDeviceProp props = {};
-        if (ordinal >= 0 && cudaGetDeviceProperties(&props, ordinal) == cudaSuccess)
-            info = {ordinal, props.major, props.multiProcessorCount, props.maxThreadsPerMultiProcessor, size_t(props.sharedMemPerBlockOptin)};
-        cache.emplace(device, info);
-        return info;
-    }
     static float param_f32(const ggml_tensor* tensor, int index) {
         float value;
         std::memcpy(&value, tensor->op_params + index, sizeof(value));
@@ -354,22 +292,26 @@ namespace sd_i8_gated {
     template <class Config>
     static bool configure(const Operation& op, Plan& plan) {
         if (op.scale != 1.f)
-            return op.rows >= 8192 ? configure<Config, true, true>(op, plan) : configure<Config, true, false>(op, plan);
-        return op.rows >= 8192 ? configure<Config, false, true>(op, plan) : configure<Config, false, false>(op, plan);
+            return op.rows >= stream_k_rows ? configure<Config, true, true>(op, plan) : configure<Config, true, false>(op, plan);
+        return op.rows >= stream_k_rows ? configure<Config, false, true>(op, plan) : configure<Config, false, false>(op, plan);
     }
     static bool configure(const Operation& op, Plan& plan) {
         if (op.indices) {
             if (op.scale != 1.f)
                 return false;
-            if (op.rows < 8192)
+            if (prefer_wide(plan.device, op.rows, op.n, op.k) && configure<Wide, false, false, true>(op, plan))
+                return true;
+            if (op.rows < stream_k_rows)
                 return configure<TileConfig<128, 128, 64>, false, false, true>(op, plan);
             if (select_tile(op.rows, op.n, plan.device.sms) == TILE_128_256 &&
                 configure<TileConfig<128, 256, 64>, false, true, true>(op, plan))
                 return true;
             return configure<TileConfig<128, 128, 64>, false, true, true>(op, plan);
         }
+        if (op.scale == 1.f && prefer_wide(plan.device, op.rows, op.n, op.k) && configure<Wide, false, false>(op, plan))
+            return true;
         if (op.scale == 1.f &&
-            op.rows >= 8192 && op.n >= 2048 && op.n <= 4096 && op.k >= 4096) {
+            op.rows >= stream_k_rows && op.n >= 2048 && op.n <= 4096 && op.k >= 4096) {
             if (op.k >= 2 * op.n) {
                 if (configure<TileConfig<128, 256, 64, 3, 4>, false, false>(op, plan))
                     return true;
@@ -377,9 +319,8 @@ namespace sd_i8_gated {
                 return true;
             }
         }
-        if (op.scale == 1.f &&
-            op.rows >= 4096 && op.rows < 8192 && op.n == 3072 && (op.k == 3072 || op.k == 8192) &&
-            configure<TileConfig<128, 128, 64, 3, 4>, false, false>(op, plan))
+        if (op.scale == 1.f && prefer_square(plan.device, op.rows, op.n) &&
+            configure<Square, false, false>(op, plan))
             return true;
         auto try_tile = [&](Tile tile) {
             switch (tile) {
@@ -388,9 +329,9 @@ namespace sd_i8_gated {
                 case TILE_128_128:
                     return configure<TileConfig<128, 128, 64>>(op, plan);
                 case TILE_64_128:
-                    return configure<TileConfig<64, 128, 32>>(op, plan);
+                    return configure<Small>(op, plan);
                 case TILE_16_128:
-                    return configure<TileConfig<16, 128, 16>>(op, plan);
+                    return configure<Narrow>(op, plan);
             }
             return false;
         };

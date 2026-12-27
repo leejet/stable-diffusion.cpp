@@ -643,6 +643,7 @@ namespace SD_CUDA_NAMESPACE {
                     QUANTIZE,
                     GATED,
                     GATED_RESIDUAL,
+                    GELU_QUANTIZE,
                     SWIGLU_QUANTIZE,
                     CONCAT };
         static bool fusion_disabled() {
@@ -650,6 +651,153 @@ namespace SD_CUDA_NAMESPACE {
             return disabled;
         }
 #ifdef SD_CUDA_I8_CUTLASS
+        // Keep the rotated groups live until the row scale is known.
+        constexpr int gelu_groups_per_warp = 4;
+        static __global__ __launch_bounds__(sd_convrot::reduction_threads) void gelu_quantize_registers(
+            const float* src,
+            int8_t* dst,
+            float* scales,
+            int width) {
+            using sd_convrot::convrot_h4_cuda;
+            using sd_convrot::logical_warp;
+            using sd_convrot::rotation_group;
+            // The first and last H4 stages are local to a lane. Only the two
+            // middle stages exchange values, each within a 16-lane group.
+            constexpr int radix       = 4;
+            constexpr int group_lanes = radix * radix;
+            constexpr int stride      = group_lanes * radix;
+            constexpr int batches     = gelu_groups_per_warp * group_lanes / logical_warp;
+            static_assert(stride * radix == rotation_group && logical_warp % group_lanes == 0);
+            static_assert(batches * logical_warp == gelu_groups_per_warp * group_lanes);
+            const int lane    = threadIdx.x % logical_warp;
+            const int local   = lane % group_lanes;
+            const int warp    = threadIdx.x / logical_warp;
+            const int warps   = blockDim.x / logical_warp;
+            const int64_t row = int64_t(blockIdx.x) * width;
+            float values[batches][radix][radix];
+            float peak = 0.f;
+#pragma unroll
+            for (int g = 0; g < batches; ++g) {
+                const int base = (threadIdx.x + g * blockDim.x) / group_lanes * rotation_group + local * radix;
+                auto& data     = values[g];
+#pragma unroll
+                for (int j = 0; j < radix; ++j) {
+                    // Even an inactive group must participate in the full-mask shuffles.
+                    const float4 v = base < width ? *reinterpret_cast<const float4*>(src + row + base + j * stride) : float4{};
+                    const float a  = sd_convrot::gelu_tanh(v.x) * sd_convrot::h256_scale;
+                    const float b  = sd_convrot::gelu_tanh(v.y) * sd_convrot::h256_scale;
+                    const float c  = sd_convrot::gelu_tanh(v.z) * sd_convrot::h256_scale;
+                    const float d  = sd_convrot::gelu_tanh(v.w) * sd_convrot::h256_scale;
+#pragma unroll
+                    for (int i = 0; i < radix; ++i)
+                        data[j][i] = convrot_h4_cuda(a, b, c, d, i);
+                }
+#pragma unroll
+                for (int step = 1; step < group_lanes; step *= radix) {
+                    const int first = local & ~((radix - 1) * step);
+#pragma unroll
+                    for (int j = 0; j < radix; ++j) {
+#pragma unroll
+                        for (int i = 0; i < radix; ++i) {
+                            const float v = data[j][i];
+                            const float a = cuda_shuffle(v, first, group_lanes);
+                            const float b = cuda_shuffle(v, first + step, group_lanes);
+                            const float c = cuda_shuffle(v, first + 2 * step, group_lanes);
+                            const float d = cuda_shuffle(v, first + 3 * step, group_lanes);
+                            data[j][i]    = convrot_h4_cuda(a, b, c, d, (local / step) % radix);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < radix; ++i) {
+                    const float a = data[0][i], b = data[1][i], c = data[2][i], d = data[3][i];
+#pragma unroll
+                    for (int j = 0; j < radix; ++j) {
+                        data[j][i] = convrot_h4_cuda(a, b, c, d, j);
+                        peak       = fmaxf(peak, fabsf(data[j][i]));
+                    }
+                }
+            }
+            __shared__ float maxima[logical_warp];
+            peak = sd_convrot::warp_reduce_max<logical_warp>(peak);
+            if (lane == 0)
+                maxima[warp] = peak;
+            __syncthreads();
+            const float scale = sd_convrot::warp_reduce_max<logical_warp>(lane < warps ? maxima[lane] : 0.f) / 127.f;
+            if (threadIdx.x == 0)
+                scales[blockIdx.x] = scale;
+            const float inverse = scale == 0.f ? 0.f : 1.f / scale;
+#pragma unroll
+            for (int g = 0; g < batches; ++g) {
+                const int base = (threadIdx.x + g * blockDim.x) / group_lanes * rotation_group + local * radix;
+                if (base >= width)
+                    continue;
+#pragma unroll
+                for (int j = 0; j < radix; ++j) {
+                    uint32_t packed = 0;
+#pragma unroll
+                    for (int i = 0; i < radix; ++i) {
+                        const int value = scale == 0.f ? 0 : __float2int_rn(values[g][j][i] * inverse);
+                        packed |= uint32_t(uint8_t(max(-127, min(127, value)))) << (8 * i);
+                    }
+                    *reinterpret_cast<uint32_t*>(dst + row + base + j * stride) = packed;
+                }
+            }
+        }
+
+        struct GeluChunks {
+            SDI8CudaGemmPlan* full                   = nullptr;
+            SDI8CudaGemmPlan* tail                   = nullptr;
+            int64_t rows                             = 0;
+            size_t workspace                         = 0;
+            int register_threads                     = 0;
+            GeluChunks()                             = default;
+            GeluChunks(const GeluChunks&)            = delete;
+            GeluChunks& operator=(const GeluChunks&) = delete;
+
+            ~GeluChunks() {
+                sd_cuda_i8_gemm_free(full);
+                sd_cuda_i8_gemm_free(tail);
+            }
+            bool prepare(ggml_backend_dev_t device, const ggml_tensor* mat, const SDI8Operation& op) {
+                const auto info  = cuda_device_info(device);
+                const auto n     = mat->ne[0];
+                const auto total = ggml_nrows(mat);
+                int cache        = 0;
+                if (info.device < 0 || info.shared_memory < sd_convrot::reduction_bytes ||
+                    cudaDeviceGetAttribute(&cache, cudaDevAttrL2CacheSize, info.device) != cudaSuccess || cache <= 0 ||
+                    ggml_nbytes(op.weight) > size_t(cache))
+                    return false;
+                const int groups  = int(n / sd_convrot::rotation_group);
+                const int threads = (groups + gelu_groups_per_warp - 1) / gelu_groups_per_warp * sd_convrot::logical_warp;
+                if (threads <= sd_convrot::reduction_threads)
+                    register_threads = threads;
+                else if (size_t(n) * sizeof(float) + sd_convrot::reduction_bytes > info.shared_memory)
+                    return false;
+                // Keep the F32 intermediate within L2 and at most half its
+                // original size. Power-of-two chunks preserve GEMM tile alignment.
+                const int64_t capacity = cache / (sizeof(float) * n);
+                rows                   = 1;
+                while (rows <= capacity / 2)
+                    rows *= 2;
+                if (total < 2 * rows || rows % (alignof(float4) / sizeof(float)))
+                    return false;
+                if (register_threads)
+                    rows = sd_cuda_i8_gemm_chunk_rows(device, total, n, rows);
+                full = sd_cuda_i8_gemm_prepare(device, rows, n, op.k(), SDI8GemmActivation::None, &workspace);
+                if (!full)
+                    return false;
+                if (total % rows) {
+                    size_t bytes = 0;
+                    tail         = sd_cuda_i8_gemm_prepare(device, total % rows, n, op.k(), SDI8GemmActivation::None, &bytes);
+                    if (!tail)
+                        return false;
+                    workspace = std::max(workspace, bytes);
+                }
+                return true;
+            }
+        };
+
         static int64_t decoded_chunk_cols(int64_t k) {
             constexpr int64_t decoded_bytes = 16 * 1024 * 1024;
             constexpr int64_t alignment     = 256;
@@ -657,7 +805,8 @@ namespace SD_CUDA_NAMESPACE {
         }
 
         static bool cutlass_compatible(const SDI8Operation& op, const ggml_tensor* dst) {
-            return op.weight_scale && op.k() <= INT_MAX / 16384 && aligned(op.bias, 16) &&
+            constexpr int max_product = INT8_MIN * INT8_MIN;
+            return op.weight_scale && op.k() <= INT_MAX / max_product && aligned(op.bias, 16) &&
                    aligned(op.weight, 16) && aligned(op.weight_scale, 16) && aligned(dst, 16) &&
                    (op.input->type == GGML_TYPE_F32 || (aligned(op.input, 16) && aligned(op.input_scale, 16)));
         }
@@ -724,6 +873,18 @@ namespace SD_CUDA_NAMESPACE {
                 return 0;
 #endif
             const auto* next = ggml_graph_node(g, first + 1);
+#ifdef SD_CUDA_I8_CUTLASS
+            if (next->op == GGML_OP_UNARY && ggml_get_unary_op(next) == GGML_UNARY_OP_GELU && next->src[0] == mat &&
+                first + 2 < ggml_graph_n_nodes(g) && op.packed && !op.codebook && !op.w4a4 && !op.bias) {
+                const auto* quant = ggml_graph_node(g, first + 2);
+                int group;
+                GeluChunks chunks;
+                if (quant->src[0] == next && sd_ggml_convrot_describe(quant, &group) && group == sd_convrot::rotation_group &&
+                    ggml_are_same_shape(mat, next) && !quant->data && !quant->buffer && !quant->view_src && cutlass_compatible(op, quant) &&
+                    blas_supported(device, cuda_device_info(device), mat->ne[0]) && chunks.prepare(device, mat, op))
+                    return 3;
+            }
+#endif
 #if defined(SD_CUDA_VENDOR_HIP)
             if (first + 2 < ggml_graph_n_nodes(g) && match_gated_residual(mat, next, ggml_graph_node(g, first + 2), op))
                 return 3;
@@ -789,6 +950,7 @@ namespace SD_CUDA_NAMESPACE {
             SDI8CudaGemmPlan* gemm = nullptr;
 #ifdef SD_CUDA_I8_CUTLASS
             SDI8CudaGemmPlan* tail_gemm = nullptr;
+            GeluChunks gelu;
 #endif
             int64_t chunk_cols    = 0;
             bool use_blas         = false;
@@ -832,19 +994,33 @@ namespace SD_CUDA_NAMESPACE {
             *state      = p;
             auto device = ggml_backend_get_device(backend);
             p->device   = cuda_device_info(device);
-            p->kind     = !mat ? QUANTIZE : count == 3              ? (dst->op == GGML_OP_ADD ? GATED_RESIDUAL : SWIGLU_QUANTIZE)
-                                        : count == 1                ? MAT
-                                        : dst->op == GGML_OP_CONCAT ? CONCAT
-                                                                    : GATED;
-            p->k        = mat ? op.k() : dst->ne[0];
-            p->n        = mat ? nodes[0]->ne[0] : 0;
-            p->rows     = mat ? ggml_nrows(nodes[0]) : ggml_nrows(dst->src[0]);
-            p->padded   = sd_convrot::padded_rows(p->rows);
-            p->group    = mat ? op.group_size : 0;
-            p->situ     = (p->kind == GATED || p->kind == SWIGLU_QUANTIZE) && ggml_get_glu_op(nodes[1]) == GGML_GLU_OP_SITU;
+            if (!mat)
+                p->kind = QUANTIZE;
+            else if (count == 3)
+                p->kind = dst->op == GGML_OP_ADD ? GATED_RESIDUAL : nodes[1]->op == GGML_OP_UNARY ? GELU_QUANTIZE
+                                                                                                  : SWIGLU_QUANTIZE;
+            else
+                p->kind = count == 1 ? MAT : dst->op == GGML_OP_CONCAT ? CONCAT
+                                                                       : GATED;
+            p->situ   = (p->kind == GATED || p->kind == SWIGLU_QUANTIZE) && ggml_get_glu_op(nodes[1]) == GGML_GLU_OP_SITU;
+            p->k      = mat ? op.k() : dst->ne[0];
+            p->n      = mat ? nodes[0]->ne[0] : 0;
+            p->rows   = mat ? ggml_nrows(nodes[0]) : ggml_nrows(dst->src[0]);
+            p->padded = sd_convrot::padded_rows(p->rows);
+            p->group  = mat ? op.group_size : 0;
             if (!mat)
                 sd_ggml_convrot_describe(dst, &p->group);
             size_t total = 0;
+#ifdef SD_CUDA_I8_CUTLASS
+            if (p->kind == GELU_QUANTIZE) {
+                if (!p->gelu.prepare(device, nodes[0], op))
+                    return GGML_STATUS_FAILED;
+                p->gemm_offset = reserve(total, p->gelu.workspace);
+                p->accum       = reserve(total, p->gelu.rows * p->n * sizeof(float));
+                *workspace     = total;
+                return GGML_STATUS_SUCCESS;
+            }
+#endif
             if (mat) {
                 p->use_blas = blas_supported(device, p->device, p->n);
                 p->quant    = reserve(total, op.input->type == GGML_TYPE_F32 || (!op.packed && p->rows != p->padded) ? size_t(p->k) * p->padded : 0);
@@ -1139,7 +1315,41 @@ namespace SD_CUDA_NAMESPACE {
             if (w4op)
                 op = *w4op;
             const auto* residual = p.kind == GATED_RESIDUAL ? residual_input(nodes[1], dst) : nullptr;
-            bool alias           = false;
+#ifdef SD_CUDA_I8_CUTLASS
+            if (p.kind == GELU_QUANTIZE) {
+                if (overlaps(dst, op.input) || overlaps(dst, op.weight) || overlaps(dst, op.weight_scale))
+                    return GGML_STATUS_FAILED;
+                auto kernel = sd_convrot::quantize<false, false, false, false, true, float, false, false, false, false, true>;
+                if (!p.gelu.register_threads &&
+                    cuda_set_shared_memory(kernel, int(p.device.shared_memory - sd_convrot::reduction_bytes)) != cuda_success)
+                    return GGML_STATUS_FAILED;
+                const auto* input = static_cast<const int8_t*>(op.input->data);
+                const auto* xs    = reinterpret_cast<const float*>(input + p.padded * p.k);
+                auto* temp        = reinterpret_cast<float*>(scratch_at(p.accum));
+                auto* output      = static_cast<int8_t*>(dst->data);
+                auto* scales      = reinterpret_cast<float*>(output + p.padded * p.n);
+                if (p.padded > p.rows && cuda_memset_async(output + p.n * p.rows, 0, p.n * (p.padded - p.rows), stream) != cuda_success)
+                    return GGML_STATUS_FAILED;
+                for (int64_t row = 0; row < p.rows; row += p.gelu.rows) {
+                    const int64_t rows = std::min(p.rows - row, p.gelu.rows);
+                    auto* gemm         = rows == p.gelu.rows ? p.gelu.full : p.gelu.tail;
+                    if (sd_cuda_i8_gemm_execute(gemm, input + row * p.k, static_cast<const int8_t*>(op.weight->data), xs + row,
+                                                static_cast<const float*>(op.weight_scale->data), temp, scratch_at(p.gemm_offset), stream) != GGML_STATUS_SUCCESS)
+                        return GGML_STATUS_FAILED;
+                    if (p.gelu.register_threads) {
+                        gelu_quantize_registers<<<unsigned(rows), p.gelu.register_threads, 0, stream>>>(temp, output + row * p.n, scales + row, int(p.n));
+                    } else {
+                        kernel<<<unsigned(rows), sd_convrot::gelu_threads(p.n), p.n * sizeof(float), stream>>>(
+                            temp, output + row * p.n, scales + row, p.n, rows, p.n, nullptr, p.n, p.n,
+                            nullptr, nullptr, nullptr, 0.f, 1.f, 0.f, nullptr, nullptr, nullptr, 0);
+                    }
+                    if (cuda_last_error() != cuda_success)
+                        return GGML_STATUS_FAILED;
+                }
+                return GGML_STATUS_SUCCESS;
+            }
+#endif
+            bool alias = false;
             for (int i = 0; i < count; ++i)
                 for (auto* input : nodes[i]->src) {
                     bool internal = false;

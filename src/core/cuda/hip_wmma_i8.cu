@@ -2,7 +2,7 @@
 #include "convrot_layout.h"
 #include "core/ggml_compat.h"
 #include "core/indexed_modulation.h"
-#include "hip_wmma_wave32.cuh"
+#include "hip_wmma_i8.cuh"
 #include "int8_common.h"
 
 #include <climits>
@@ -11,20 +11,14 @@
 namespace sd_hip {
     namespace wmma_i8 {
         using Pair = int __attribute__((ext_vector_type(2)));
-        using Vec  = int __attribute__((ext_vector_type(4)));
         using Acc  = int __attribute__((ext_vector_type(wave32::outputs)));
         using F32  = float __attribute__((ext_vector_type(wave32::outputs)));
 
-        constexpr int fragment        = wave32::tile;
         constexpr int outputs         = wave32::outputs;
-        constexpr int vector_bytes    = sizeof(Vec);
-        constexpr int fragments       = 4;
-        constexpr int tile            = fragments * fragment;
-        constexpr int pack_depth      = 64;
         constexpr int vectors_per_row = pack_depth / vector_bytes;
         constexpr int pack_threads    = tile * vectors_per_row;
-        constexpr int waves_x         = 2;
-        constexpr int waves_y         = 2;
+        constexpr int waves_x         = block_cols / tile;
+        constexpr int waves_y         = block_rows / tile;
         constexpr int threads         = waves_x * waves_y * wave32::lanes;
         constexpr int max_product     = INT8_MIN * INT8_MIN;
         static_assert(vector_bytes == fragment && pack_depth % vector_bytes == 0);
@@ -38,30 +32,33 @@ namespace sd_hip {
         constexpr bool replicate = true;
 #endif
 
-        enum class Pass { Dense,
-                          Swiglu,
-                          Residual };
-
-        struct Residual {
-            const F32* table;
-            const F32* skip;
-            const int32_t* ids;
-            size_t stride;
-        };
-
-        // SwiGLU pairs 32 gate columns with their corresponding up columns.
-        template <bool weight, bool paired = false>
+        template <bool wide, bool weight, bool paired = false>
         static __global__ void pack(const Vec* src, Vec* dst, int m, int k) {
 #ifdef SD_HIP_WMMA_I8
             __shared__ Vec data[tile][vectors_per_row + 1];
             const int t = threadIdx.x;
             int row     = blockIdx.y * tile + t / vectors_per_row;
-            if constexpr (paired)
+            if constexpr (paired && wide)
+                row = blockIdx.y / wave64::panels * tile + t / vectors_per_row + blockIdx.y % wave64::panels * (m / 2);
+            else if constexpr (paired)
                 row = blockIdx.y * (tile / 2) + t / vectors_per_row % (tile / 2) + t / (pack_threads / 2) * (m / 2);
             data[t / vectors_per_row][t % vectors_per_row] = row < m ? src[row * (k / vector_bytes) + blockIdx.x * vectors_per_row + t % vectors_per_row] : Vec{};
             __syncthreads();
             const int index = blockIdx.y * (tile / vector_bytes * k) + blockIdx.x * pack_threads + t;
-            if constexpr (replicate) {
+            if constexpr (wide) {
+                // Adjacent weight panels supply the two halves of a Wave64 output tile.
+                static_assert(pack_threads == fragments * wave64::lanes && vectors_per_row == wave64::parts);
+                constexpr int panels = weight ? wave64::panels : 1;
+                const int base       = blockIdx.y / panels * panels * (tile / vector_bytes * k);
+                const int offset     = (blockIdx.x * panels + blockIdx.y % panels) * pack_threads;
+                const int r          = t / wave64::lanes * fragment + t % fragment;
+                const int part       = wave64::quarter(t % wave64::lanes);
+                Vec values;
+#pragma unroll
+                for (int i = 0; i < vectors_per_row; ++i)
+                    values[i] = data[r][i][part];
+                dst[base + offset + t] = values;
+            } else if constexpr (replicate) {
                 // gfx11 repeats a full K fragment in both half-waves. Interleave
                 // weight rows so its even/odd accumulators hold contiguous columns.
                 const int col = weight ? wave32::half_wave_index(t % fragment) : t % fragment;
@@ -81,14 +78,11 @@ namespace sd_hip {
         template <Pass pass>
         static __global__ __launch_bounds__(threads) void project(const Vec* x, const Vec* w, const float* xs, const F32* ws, F32* dst, int m, int n, int k, Residual residual) {
 #ifdef SD_HIP_WMMA_I8
-            constexpr bool glu  = pass == Pass::Swiglu;
-            constexpr int group = 8;
+            constexpr bool glu = pass == Pass::Swiglu;
             const int tid = threadIdx.x, lane = tid % wave32::lanes, wave = tid / wave32::lanes;
-            const int first  = blockIdx.y / group * group;
-            const int height = min(group, int(gridDim.y) - first);
-            const int index  = (blockIdx.y - first) * gridDim.x + blockIdx.x;
-            const int row0   = ((first + index % height) * waves_y + wave / waves_x) * tile;
-            const int col0   = (index / height * waves_x + wave % waves_x) * tile;
+            const int2 origin = block_origin();
+            const int row0    = origin.y + wave / waves_x * tile;
+            const int col0    = origin.x + wave % waves_x * tile;
             if (row0 >= m)
                 return;
             constexpr int step = replicate ? fragment : wave32::lanes;
@@ -140,26 +134,8 @@ namespace sd_hip {
                 const int row = row0 + i * fragment + lane % fragment;
                 if (row >= m)
                     continue;
-                const float scale = xs[row];
-#pragma unroll
-                for (int j = 0; j < (glu ? fragments / 2 : fragments); ++j) {
-                    const int col = col0 / (glu ? 2 * outputs : outputs) + j * (fragment / outputs) + lane / fragment;
-                    const int at  = row * (n / (glu ? 2 * outputs : outputs)) + col;
-                    F32 value     = __builtin_convertvector(sums[i][j], F32) * scale * ws[col];
-                    if constexpr (glu) {
-                        F32 up = __builtin_convertvector(sums[i][j + fragments / 2], F32) * scale * ws[col + n / (2 * outputs)];
-#pragma unroll
-                        for (int t = 0; t < outputs; ++t)
-                            value[t] = (value[t] / (1.f + expf(-value[t]))) * up[t];
-                    } else if constexpr (pass == Pass::Residual) {
-                        F32 gate = residual.table[residual.ids[row] * residual.stride + col];
-                        F32 skip = residual.skip[at];
-#pragma unroll
-                        for (int t = 0; t < outputs; ++t)
-                            value[t] = __fadd_rn(skip[t], __fmul_rn(value[t], gate[t]));
-                    }
-                    dst[at] = value;
-                }
+                const int col = col0 / (glu ? 2 * outputs : outputs) + lane / fragment;
+                store<pass>(sums[i], ws, dst, row, col, n, xs[row], residual);
             }
 #elif defined(__HIP_DEVICE_COMPILE__)
             __builtin_trap();
@@ -178,7 +154,7 @@ namespace sd_hip {
                 return false;
             const auto k = op.k(), n = mat->ne[0], m = ggml_nrows(mat);
             // Packing must fit within the original padded INT32 accumulator.
-            return k % pack_depth == 0 && n % (waves_x * tile) == 0 && k <= INT_MAX / max_product &&
+            return k % pack_depth == 0 && n % block_cols == 0 && k <= INT_MAX / max_product &&
                    k * n <= INT_MAX && packed_rows(m) * k <= INT_MAX && m * n <= INT_MAX &&
                    (packed_rows(m) + n) * k <= size_t(sd_convrot::padded_rows(m)) * n * sizeof(int32_t);
         }
@@ -220,6 +196,7 @@ namespace sd_hip {
             return GGML_STATUS_SUCCESS;
         }
 
+        template <bool wide>
         static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void*, void*) {
             ggml_ext_gpu_context context;
             SDI8Operation op;
@@ -233,22 +210,25 @@ namespace sd_hip {
             auto* w        = x + packed_rows(m) * (k / vector_bytes);
             const auto* xs = reinterpret_cast<const float*>(static_cast<const int8_t*>(op.input->data) + size_t(sd_convrot::padded_rows(m)) * k);
             const auto* ws = static_cast<const F32*>(op.weight_scale->data);
-            pack<false><<<dim3(k / pack_depth, packed_rows(m) / tile), pack_threads, 0, stream>>>(static_cast<const Vec*>(op.input->data), x, m, k);
-            auto pack_w = glu ? pack<true, true> : pack<true>;
+            pack<wide, false><<<dim3(k / pack_depth, packed_rows(m) / tile), pack_threads, 0, stream>>>(static_cast<const Vec*>(op.input->data), x, m, k);
+            auto pack_w = glu ? pack<wide, true, true> : pack<wide, true>;
             pack_w<<<dim3(k / pack_depth, n / tile), pack_threads, 0, stream>>>(static_cast<const Vec*>(op.weight->data), w, n, k);
             if (cuda_last_error() != cuda_success)
                 return GGML_STATUS_FAILED;
             Residual r{};
             if (count == 2 && !glu) {
-                r.table  = static_cast<const F32*>(dst->src[1]->data);
-                r.stride = dst->src[1]->nb[1] / sizeof(F32);
-                r.skip   = static_cast<const F32*>(dst->src[2]->data);
-                r.ids    = static_cast<const int32_t*>(dst->src[3]->data);
+                r.table        = dst->src[1]->data;
+                r.stride_bytes = dst->src[1]->nb[1];
+                r.skip         = dst->src[2]->data;
+                r.ids          = static_cast<const int32_t*>(dst->src[3]->data);
             }
-            const dim3 grid(n / (waves_x * tile), (m + waves_y * tile - 1) / (waves_y * tile));
+            if constexpr (wide) {
+                const Pass pass = glu ? Pass::Swiglu : count == 2 ? Pass::Residual : Pass::Dense;
+                return wave64::launch(stream, pass, x, w, xs, ws, dst->data, m, n, k, r);
+            }
             auto kernel = glu ? project<Pass::Swiglu> : count == 2 ? project<Pass::Residual>
                                                                    : project<Pass::Dense>;
-            kernel<<<grid, threads, 0, stream>>>(x, w, xs, ws, static_cast<F32*>(dst->data), m, n, k, r);
+            kernel<<<project_grid(m, n), threads, 0, stream>>>(x, w, xs, ws, static_cast<F32*>(dst->data), m, n, k, r);
             return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
     }
@@ -262,7 +242,8 @@ namespace sd_hip {
             hipGetDevice(&previous) != hipSuccess || hipSetDevice(info.device) != hipSuccess)
             return;
         hipFuncAttributes attributes{};
-        const auto status   = hipFuncGetAttributes(&attributes, reinterpret_cast<const void*>(pack<false>));
+        const auto status   = hipFuncGetAttributes(&attributes, reinterpret_cast<const void*>(pack<false, false>));
+        const bool wide     = wmma_i8::wave64::supported();
         const auto restored = hipSetDevice(previous);
         if (status != hipSuccess || restored != hipSuccess || !attributes.sharedSizeBytes || attributes.maxThreadsPerBlock < pack_threads)
             return;
@@ -274,7 +255,7 @@ namespace sd_hip {
         desc.priority             = 200;
         desc.supports             = supports;
         desc.prepare              = prepare;
-        desc.execute              = execute;
+        desc.execute              = wide ? execute<true> : execute<false>;
         desc.destroy              = [](void*, void*) {};
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
         desc.name     = "sd.wmma_i8.epilogue.hip.v1";

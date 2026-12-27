@@ -20,6 +20,8 @@ namespace sd_cuda {
         int cc;
         int compiled_cc;
         bool fp4;
+        int l2_bytes;
+        int sm_count;
     };
 
     static ggml_sage_attn_mode sage_mode(const SageDevice& device, ggml_sage_attn_mode requested) {
@@ -121,12 +123,81 @@ namespace sd_cuda {
         return padded * GGML_PAD(k->ne[1], tile) * k->ne[2] * k->ne[3] <= INT_MAX && padded * GGML_PAD(q->ne[1], 128) * q->ne[2] * q->ne[3] <= INT_MAX;
     }
 
-    static bool sage_query_supported(ggml_backend_dev_t device, const ggml_tensor* attn, void* user_data) {
+    static bool sage_fp8_supported(ggml_backend_dev_t device, const ggml_tensor* attn, void* user_data) {
         SDSageAttentionParams params;
-        if (attn->ne[0] != 128 || attn->ne[3] != 1 || !sd_ggml_sage_attn_describe(attn, &params))
+        if (attn->ne[3] != 1 || !sd_ggml_sage_attn_describe(attn, &params))
             return false;
         const auto kernel = sage_kernel(sage_mode(*static_cast<const SageDevice*>(user_data), params.mode));
         return (kernel == sage::Kernel::Fp8 || kernel == sage::Kernel::Fp8PlusPlus) && sage_supports(device, attn, user_data);
+    }
+
+    static bool sage_query_supported(ggml_backend_dev_t device, const ggml_tensor* attn, void* user_data) {
+        return attn->ne[0] == 128 && sage_fp8_supported(device, attn, user_data);
+    }
+
+    // RMSNorm, affine multiply, reshape, RoPE, then one or more views into the attention layout.
+    constexpr int hidden_rope_ops = 4;
+    constexpr int hidden_pair_min = 2 * (hidden_rope_ops + 1) + 1;
+
+    static int hidden_chain_size(ggml_tensor* const* nodes, int available) {
+        int count = hidden_rope_ops;
+        while (count < available && hidden_rope_view_of(nodes[count], nodes[count - 1]))
+            ++count;
+        return count;
+    }
+
+    static bool hidden_pair_candidate(const ggml_tensor* attn) {
+        const auto* q = attn->src[0];
+        const auto* k = attn->src[1];
+        // K temporarily occupies the fresh FP32 output until Sage finishes quantizing it.
+        return !attn->view_src && !attn->data && !attn->buffer && ggml_are_same_shape(q, k) &&
+               q->view_src && k->view_src && ggml_ext_op_get(q->view_src) == sd_ggml_rope_op() &&
+               ggml_ext_op_get(k->view_src) == sd_ggml_rope_op() && q->view_src->src[1] == k->view_src->src[1] &&
+               q->view_src->src[0]->op == GGML_OP_RESHAPE && k->view_src->src[0]->op == GGML_OP_RESHAPE;
+    }
+
+    static void delay_hidden_pair(ggml_cgraph* graph, int before, const ggml_tensor* attn) {
+        auto** nodes = ggml_graph_nodes(graph);
+        for (int input = 1; input >= 0; --input) {
+            const auto* view = attn->src[input];
+            int end          = before;
+            while (end > hidden_rope_ops && nodes[end - 1] != view)
+                --end;
+            if (end <= hidden_rope_ops)
+                return;
+            int rope = end - 1;
+            while (rope >= hidden_rope_ops && hidden_rope_view_of(nodes[rope], nodes[rope - 1]))
+                --rope;
+            const int start = rope - (hidden_rope_ops - 1);
+            if (nodes[rope] != view->view_src ||
+                !sage_hidden_rope_supports(nodes[start], nodes[start + 1], nodes[start + 2], nodes[rope], view) ||
+                !ggml_ext_graph_delay(graph, start, end - start, before))
+                return;
+            before -= end - start;
+        }
+    }
+
+    static int hidden_pair_match(ggml_backend_dev_t device, ggml_tensor* const* nodes, int available, void* user_data) {
+        if (available < hidden_pair_min || nodes[2]->op != GGML_OP_RESHAPE)
+            return 0;
+        const int nq = hidden_chain_size(nodes, available);
+        if (available - nq < hidden_rope_ops + 2 || nodes[nq]->op != GGML_OP_RMS_NORM)
+            return 0;
+        auto* key    = nodes + nq;
+        const int nk = hidden_chain_size(key, available - nq);
+        if (nq + nk >= available)
+            return 0;
+        const auto* attn = key[nk];
+        if (attn->op != GGML_OP_CUSTOM || attn->src[0] != nodes[nq - 1] || attn->src[1] != key[nk - 1] ||
+            !sage_fp8_supported(device, attn, user_data) || !hidden_pair_candidate(attn) ||
+            !sage_hidden_rope_supports(nodes[0], nodes[1], nodes[2], nodes[3], attn->src[0]) ||
+            !sage_hidden_rope_supports(key[0], key[1], key[2], key[3], attn->src[1]))
+            return 0;
+        // Both projections, weights, positions and V must survive elimination of the intermediate nodes.
+        for (auto* src : {nodes[0]->src[0], nodes[1]->src[1], nodes[3]->src[1], key[0]->src[0], key[1]->src[1], attn->src[2]})
+            if (std::find(nodes, nodes + nq + nk, src) != nodes + nq + nk)
+                return 0;
+        return nq + nk + 1;
     }
 
     static bool sage_query_chain(ggml_cgraph* graph, int first, const ggml_tensor* query) {
@@ -140,7 +211,13 @@ namespace sd_cuda {
     static void sage_optimize(ggml_backend_dev_t device, ggml_cgraph* graph, void* user_data) {
         for (int i = 4; i < ggml_graph_n_nodes(graph); ++i) {
             const auto* attn = ggml_graph_node(graph, i);
-            if (attn->op != GGML_OP_CUSTOM || !sage_query_supported(device, attn, user_data))
+            if (attn->op != GGML_OP_CUSTOM || !sage_fp8_supported(device, attn, user_data))
+                continue;
+            if (hidden_pair_candidate(attn)) {
+                delay_hidden_pair(graph, i, attn);
+                continue;
+            }
+            if (attn->ne[0] != 128)
                 continue;
             int before        = i;
             bool vector_query = false;
@@ -178,7 +255,9 @@ namespace sd_cuda {
             return 0;
         // Fusion only materializes quantized Q (and optionally K). Inputs still
         // read in their original format cannot come from the eliminated chains.
-        auto* nodes     = ggml_graph_nodes(g) + first;
+        auto* nodes = ggml_graph_nodes(g) + first;
+        if (const int count = hidden_pair_match(device, nodes, ggml_graph_n_nodes(g) - first, user_data))
+            return count;
         auto eliminated = [nodes](const ggml_tensor* input, int count) {
             return std::find(nodes, nodes + count, input) != nodes + count;
         };
@@ -217,13 +296,21 @@ namespace sd_cuda {
         SDSageAttentionParams params;
         if (!sd_ggml_sage_attn_describe(nodes[count - 1], &params))
             return GGML_STATUS_FAILED;
-        const auto mode   = sage_mode(*static_cast<const SageDevice*>(user_data), params.mode);
-        const auto kernel = sage_kernel(mode);
-        auto* data        = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
-        auto stream       = static_cast<cudaStream_t>(context.stream);
-        const bool rotate = kernel == sage::Kernel::Int8 && sage::int8_attention_rotation;
-        auto problem      = sage_problem(nodes[count - 1], params);
-        if (count == 5 || count == 9) {
+        const auto& device = *static_cast<const SageDevice*>(user_data);
+        const auto mode    = sage_mode(device, params.mode);
+        const auto kernel  = sage_kernel(mode);
+        auto* data         = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
+        auto stream        = static_cast<cudaStream_t>(context.stream);
+        const bool rotate  = kernel == sage::Kernel::Int8 && sage::int8_attention_rotation;
+        auto problem       = sage_problem(nodes[count - 1], params);
+        if (count >= hidden_pair_min) {
+            const sage::Workspace work(problem, kernel);
+            const sage::Buffers buffers(data, work);
+            if (sage_hidden_qk_launch(stream, nodes, nodes + hidden_chain_size(nodes, count), buffers.q, buffers.q_scale, problem.out) != cudaSuccess)
+                return GGML_STATUS_FAILED;
+            problem.query_quantized = true;
+            problem.k.data          = problem.out;
+        } else if (count == 5 || count == 9) {
             const sage::Workspace work(problem, kernel);
             const sage::Buffers buffers(data, work);
             const bool vector_query = count == 9 && nodes[3] == nodes[8]->src[0];
@@ -235,6 +322,7 @@ namespace sd_cuda {
                                          reinterpret_cast<float*>(data + work.stats), sage::Workspace::stat_chunks(problem)) != cudaSuccess)
                     return GGML_STATUS_FAILED;
                 problem.key_quantized = true;
+                problem.value_groups  = sage::fp8_value_groups(problem, device.l2_bytes, device.sm_count);
             }
         }
         if (!sage::launch(stream, problem, kernel, rotate, data))
@@ -286,7 +374,7 @@ namespace sd_cuda {
         // PTX compiled for an older target retains that target's instruction guards after JIT.
         static std::map<int, SageDevice> devices;
         auto& data                = devices[info.device];
-        data                      = {properties.major * 10 + properties.minor, std::min(attributes.binaryVersion, attributes.ptxVersion), fp4};
+        data                      = {properties.major * 10 + properties.minor, std::min(attributes.binaryVersion, attributes.ptxVersion), fp4, properties.l2CacheSize, properties.multiProcessorCount};
         ggml_ext_kernel_desc desc = {};
         desc.abi_version          = GGML_EXT_ABI_VERSION;
         desc.name                 = "sd.sage_attn.cuda.v3";
