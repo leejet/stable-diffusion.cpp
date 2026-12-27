@@ -1,3 +1,4 @@
+#include "core/cpu/int8_gemm.h"
 #include "core/cpu/registration.h"
 #include "core/ggml_extensions.h"
 
@@ -22,20 +23,8 @@ namespace sd_cpu {
         const int64_t k   = e.op.input->ne[0];
         const int group   = e.op.group_size;
         const auto* input = static_cast<const float*>(e.op.input->data);
-        for (int64_t row = ith; row < e.rows; row += nth) {
-            const float* src = input + row * k;
-            int8_t* dst      = e.quant + row * k;
-            float amax       = 0.f, values[256];
-            auto visit       = [&](auto fn) { if (!group) { for (int64_t i = 0; i < k; ++i) fn(i, src[i]); }
-            else for (int64_t base = 0; base < k; base += group) { std::memcpy(values, src + base, group * sizeof(float)); sd_ggml_rotate_convrot(values, group, group); for (int j = 0; j < group; ++j) fn(base + j, values[j]); } };
-            visit([&](int64_t, float value) { amax = std::max(amax, std::fabs(value)); });
-            const float scale = amax / 127.f, inverse = scale == 0.f ? 0.f : 1.f / scale;
-            e.scales[row] = scale;
-            if (scale == 0.f)
-                std::memset(dst, 0, k);
-            else
-                visit([&](int64_t i, float value) { dst[i] = static_cast<int8_t>(std::max(-127L, std::min(127L, std::lrintf(value * inverse)))); });
-        }
+        for (int64_t row = ith; row < e.rows; row += nth)
+            i8_quantize_row(input + row * k, k, group, e.quant + row * k, e.scales + row);
     }
     static void decode_w4a8(ggml_tensor*, int ith, int nth, void* data) {
         const auto& e        = *static_cast<I8Execution*>(data);
@@ -57,26 +46,19 @@ namespace sd_cpu {
     }
 
     static void multiply(ggml_tensor*, int ith, int nth, void* data) {
-        auto& e         = *static_cast<I8Execution*>(data);
-        const auto& op  = e.op;
-        const int64_t k = op.k(), n = op.weight->ne[1];
-        const auto* w    = e.decoded ? e.decoded : static_cast<const int8_t*>(op.weight->data);
-        const auto* ws   = op.weight_scale ? static_cast<const float*>(op.weight_scale->data) : nullptr;
-        const auto* bias = op.bias ? static_cast<const float*>(op.bias->data) : nullptr;
-        for (int64_t index = ith; index < e.rows * n; index += nth) {
-            const int64_t row = index / n, column = index % n;
-            uint32_t sum = 0;
-            for (int64_t i = 0; i < k; ++i)
-                sum += uint32_t(int32_t(w[column * k + i]) * int32_t(e.quant[row * k + i]));
-            int32_t signed_sum;
-            std::memcpy(&signed_sum, &sum, sizeof(sum));
-            float value = float(signed_sum) * e.scales[row];
-            if (ws)
-                value *= ws[column];
-            if (bias)
-                value += bias[column];
-            e.output[index] = value;
-        }
+        const auto& e     = *static_cast<I8Execution*>(data);
+        const auto& op    = e.op;
+        I8GemmArgs args   = {};
+        args.input        = e.quant;
+        args.input_scale  = e.scales;
+        args.weight       = e.decoded ? e.decoded : op.weight->data;
+        args.weight_scale = op.weight_scale ? static_cast<const float*>(op.weight_scale->data) : nullptr;
+        args.bias         = op.bias ? static_cast<const float*>(op.bias->data) : nullptr;
+        args.rows         = e.rows;
+        args.n            = op.weight->ne[1];
+        args.k            = op.k();
+        args.output       = e.output;
+        i8_gemm(args, ith, nth);
     }
     static bool overlaps(const ggml_tensor* dst, const ggml_tensor* src) {
         if (!src)
