@@ -105,15 +105,41 @@ template <typename Fn>
 inline sd::Tensor<float> process_vae_temporal_tiles(const sd::Tensor<float>& input,
                                                     const VAETemporalTilePlan& plan,
                                                     Fn&& on_processing) {
-    sd::Tensor<float> output;
+    // Collect the tiles and assemble the output once. Concatenating onto the growing output
+    // re-allocated and copied everything decoded so far for every tile (quadratic in video length).
+    std::vector<sd::Tensor<float>> tiles;
+    tiles.reserve(plan.tiles.size());
     for (const auto& tile : plan.tiles) {
         auto input_tile  = sd::ops::slice(input, 2, tile.start, tile.end);
         auto output_tile = on_processing(input_tile, tile);
         if (output_tile.empty()) {
             return {};
         }
-        output = output.empty() ? std::move(output_tile)
-                                : sd::ops::concat(output, output_tile, 2);
+        tiles.push_back(std::move(output_tile));
+    }
+    if (tiles.empty()) {
+        return {};
+    }
+    if (tiles.size() == 1) {
+        return std::move(tiles[0]);
+    }
+    // Allocate the output once and write each tile at its running frame offset.
+    // slice_assign validates rank and shape and throws std::invalid_argument on mismatch.
+    std::vector<int64_t> shape = tiles[0].shape();
+    int64_t frames             = 0;
+    for (const auto& t : tiles) {
+        if (t.dim() < 3) {
+            sd::tensor_throw_invalid_argument("VAE temporal tiles require rank >= 3: tile_shape=" +
+                                              sd::tensor_shape_to_string(t.shape()));
+        }
+        frames += t.shape()[2];
+    }
+    shape[2] = frames;
+    sd::Tensor<float> output(shape);
+    int64_t offset = 0;
+    for (const auto& t : tiles) {
+        sd::ops::slice_assign(&output, 2, offset, offset + t.shape()[2], t);
+        offset += t.shape()[2];
     }
     return output;
 }
