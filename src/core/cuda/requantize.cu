@@ -162,16 +162,16 @@ namespace SD_CUDA_NAMESPACE {
         static __device__ __forceinline__ void load_rotated_group(const WeightBlock<type>* blocks, int lane, float (&values)[8]) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                if constexpr (cuda_kind == GGML_EXT_GPU_CUDA && block_size == group_size) {
+                if constexpr (cuda_kind == GGML_EXT_GPU_CUDA) {
                     const int i      = lane * 8 + j;
                     const int source = ((i & 0x55) << 1) | ((i & 0xAA) >> 1);
-                    values[j]        = h256_signed(blocks[0].decode(source) * (1.0f / 16.0f), i);
+                    values[j]        = h256_signed(blocks[source / block_size].decode(source % block_size) * (1.0f / 16.0f), i);
                 } else {
                     const int i = j * lanes + lane;
                     values[j]   = blocks[i / block_size].decode(i % block_size) * (1.0f / 16.0f);
                 }
             }
-            if constexpr (cuda_kind == GGML_EXT_GPU_CUDA && block_size == group_size) {
+            if constexpr (cuda_kind == GGML_EXT_GPU_CUDA) {
                 rotate_k_group(values, lane);
             } else {
                 sd_convrot::rotate_h256(values, lane);
@@ -239,7 +239,7 @@ namespace SD_CUDA_NAMESPACE {
                 if constexpr (cached_groups == 0)
                     load_rotated_group<type>(blocks + block, lane, values);
                 const float* rotated = cached_groups > 0 ? retained[slot] : values;
-                if constexpr (cuda_kind == GGML_EXT_GPU_CUDA && block_size == group_size) {
+                if constexpr (cuda_kind == GGML_EXT_GPU_CUDA) {
                     uint2 packed = {};
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
@@ -262,7 +262,7 @@ namespace SD_CUDA_NAMESPACE {
             const int64_t k = weight->ne[0], n = weight->ne[1];
             const auto info        = cuda_device_info(device);
             const size_t alignment = weight->type == GGML_TYPE_Q8_K ? alignof(float) : alignof(uint16_t);
-            const bool packed      = cuda_kind == GGML_EXT_GPU_CUDA && sd_ggml_requantize_i8_block(weight->type).size == group_size;
+            const bool packed      = cuda_kind == GGML_EXT_GPU_CUDA;
             return info.device >= 0 && k <= INT_MAX / 16384 && n <= INT_MAX && aligned(weight, alignment) &&
                    (!packed || aligned(node, alignof(uint2))) &&
                    (cuda_kind != GGML_EXT_GPU_CUDA || blas_supported(device, info, n));
