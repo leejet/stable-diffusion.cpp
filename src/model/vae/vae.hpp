@@ -217,23 +217,8 @@ public:
         return supports_temporal_tiling(VAETemporalDirection::DECODE);
     }
 
-    // Smallest latent tile size (per axis) a decode retry may shrink to;
-    // 0 lets the retry shrink tiles without a floor.
-    virtual int get_min_decode_tile_size() const {
-        return 0;
-    }
-
     virtual sd::TilingConfig resolve_tiling_params(sd::TilingConfig params) const {
         return params;
-    }
-
-    // Decode-only canonicalization, applied before tile sizes are computed
-    // so retries and logs see the sizes the decoder will actually use.
-    virtual sd::TilingConfig resolve_decode_tiling_params(sd::TilingConfig params, int64_t latent_w, int64_t latent_h, bool silent) const {
-        SD_UNUSED(latent_w);
-        SD_UNUSED(latent_h);
-        SD_UNUSED(silent);
-        return resolve_tiling_params(params);
     }
 
     bool get_tile_sizes(int& tile_size_w,

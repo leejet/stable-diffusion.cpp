@@ -633,12 +633,6 @@ namespace MiniMaxH3VAE {
     };
 
     struct MiniMaxH3VideoVAERunner : public VAE {
-        // The original decoder normalizes RoPE positions to each tile, so it
-        // only supports the released 256-pixel decode tiles (16 latent tokens
-        // at this VAE's 16x spatial scale).
-        static constexpr int decode_tile_size_px = 256;
-        static constexpr int decode_tile_tokens  = 16;
-
         MiniMaxH3VAEConfig config;
         MiniMaxH3VideoVAE model;
         sd::Tensor<float> pixel_mean;
@@ -737,66 +731,15 @@ namespace MiniMaxH3VAE {
             return config.sol ? params : resolve_original_tiling_params(params);
         }
 
-        sd::TilingConfig resolve_decode_tiling_params(sd::TilingConfig params, int64_t latent_w, int64_t latent_h, bool silent) const override {
-            auto tiling = resolve_tiling_params(params);
-            if (config.sol) {
-                return tiling;
-            }
-            const int scale_factor = sd::vae::spatial_scale(version);
-            bool warn              = false;
-            if (!std::isfinite(tiling.target_overlap)) {
-                warn                    = true;
-                tiling.target_overlap = 0.25f;
-            }
-            const double overlap = std::max(0.0, std::min(static_cast<double>(tiling.target_overlap), 0.5));
-            // Mirrors get_tile_sizes() without its error logging: the forced
-            // sizes below replace rejected requests instead of failing them.
-            auto requested_tile = [&](int requested_size, float rel_size, int64_t latent_size) {
-                if (requested_size < 0 || !std::isfinite(rel_size) || rel_size < 0.f) {
-                    return int64_t(-1);
-                }
-                double size = (requested_size > 0 ? requested_size : decode_tile_size_px) / static_cast<double>(scale_factor);
-                if (rel_size > 0.f) {
-                    const double factor = rel_size > 1.f ? 1.0 / (static_cast<double>(rel_size) * (1.0 - overlap) + overlap) : rel_size;
-                    size                = std::floor(static_cast<double>(latent_size) * factor);
-                }
-                const int64_t min_tile = std::min(latent_size, int64_t(4));
-                if (size < static_cast<double>(min_tile) && (requested_size > 0 || rel_size > 0.f)) {
-                    return int64_t(-1);
-                }
-                return std::min(latent_size, std::max(min_tile, static_cast<int64_t>(size)));
-            };
-            if (latent_w > 0 && latent_h > 0) {
-                const int64_t tile_w = requested_tile(tiling.tile_size_w, tiling.rel_size_w, latent_w);
-                const int64_t tile_h = requested_tile(tiling.tile_size_h, tiling.rel_size_h, latent_h);
-                warn                 = warn || tile_w < 0 || tile_h < 0 ||
-                                       tile_w != std::min(latent_w, static_cast<int64_t>(decode_tile_tokens)) ||
-                                       tile_h != std::min(latent_h, static_cast<int64_t>(decode_tile_tokens));
-            }
-            if (warn && !silent) {
-                LOG_WARN("MiniMax-H3 VAE decoding requires %dx%d pixel tiles (%d latent tokens per axis); overriding the requested decode tile size",
-                         decode_tile_size_px, decode_tile_size_px, decode_tile_tokens);
-            }
-            tiling.tile_size_w = decode_tile_size_px;
-            tiling.tile_size_h = decode_tile_size_px;
-            tiling.rel_size_w  = 0.f;
-            tiling.rel_size_h  = 0.f;
-            return tiling;
-        }
-
-        int get_min_decode_tile_size() const override {
-            return config.sol ? 0 : decode_tile_tokens;
-        }
-
         static sd::TilingConfig resolve_original_tiling_params(sd::TilingConfig params) {
             if (!params.enabled) {
                 params.target_overlap = 0.25f;
             }
             if (params.tile_size_w == 0 && params.rel_size_w == 0.f) {
-                params.tile_size_w = decode_tile_size_px;
+                params.tile_size_w = 256;
             }
             if (params.tile_size_h == 0 && params.rel_size_h == 0.f) {
-                params.tile_size_h = decode_tile_size_px;
+                params.tile_size_h = 256;
             }
             params.enabled         = true;
             params.temporal_tiling = false;
@@ -930,11 +873,11 @@ namespace MiniMaxH3VAE {
                 }
                 return VAE::decode(n_threads, input, tiling_params, decode_video, circular_x, circular_y, silent);
             }
+            auto tiling = resolve_tiling_params(tiling_params);
             if (config.patch_size_t == 1 && input.shape()[2] != 1) {
                 LOG_ERROR("H3 image VAE decodes single-frame latents only");
                 return {};
             }
-            auto tiling = resolve_decode_tiling_params(tiling_params, input.shape()[0], input.shape()[1], silent);
             sd::Tensor<float> result;
             if (input.shape()[2] == 1) {
                 const DecodeWindows windows{make_vae_temporal_tile_plan(1, {1, 0}), 1, config.patch_size_t - 1, 1, 0};

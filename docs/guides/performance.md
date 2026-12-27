@@ -178,15 +178,14 @@ must reduce the effective tile size. Execution failures are not retried.
 `--temporal-tiling` remains independent of spatial tiling. The original MiniMax-H3
 video and image VAEs use spatial tiling (256x256 pixels and 25% overlap by default) and
 their own temporal windows. With `--vae-tiling`, their overlap follows
-`--vae-tile-overlap`, but decode tile sizes are fixed at 256x256 pixels (16 latent
-tokens per axis): the decoder normalizes its RoPE positions to each tile, so any other
-decode tile size changes the token spacing it was released with and leaves a visible
-16-pixel block grid. Explicit and relative decode sizes are therefore overridden (with
-a warning); an axis shorter than 256 pixels still decodes as a single tile. Original H3
-decode has no spatial retry at that size, so a decode that does not fit fails instead
-of shrinking tiles: use `--offload-to-cpu`, or a smaller canvas when an axis drops to
-256 pixels or below. Encoding is unaffected and honors explicit tile sizes, as is
-Sol-H3-VAE decoding.
+`--vae-tile-overlap` and explicit spatial sizes are honored for both encoding and
+decoding. For decoding, keep the 256x256-pixel default (16 latent tokens per axis)
+unless a different size is needed to fit in memory: the decoder normalizes its RoPE
+positions to each tile, so any other decode tile size changes the token spacing it was
+released with and can leave a visible 16-pixel block grid. This also applies to the
+smaller tiles used by allocation-failure retries, which are still preferable to
+failing the decode outright. An axis shorter than 256 pixels decodes as a single
+tile. Encoding and Sol-H3-VAE decoding are not affected by this grid.
 
 With the bundled ggml, CUDA, HIP, MUSA and Vulkan can split and blend spatial
 tiles on the GPU during VAE decoding. This applies to AutoEncoderKL (including

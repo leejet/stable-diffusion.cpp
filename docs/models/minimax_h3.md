@@ -600,11 +600,11 @@ They already include video flow shift 12, so keep the default flow shift.
 
 - Width and height are aligned upward to a multiple of 32.
 - Frame count is aligned upward to the `17k + 5` grid, with a minimum of 5.
-- The original H3 video and image VAEs always decode in 256x256 pixel tiles (16 latent
-  tokens per axis, or a single smaller tile on an axis shorter than 256 pixels); other
-  decode tile sizes are overridden because the decoder normalizes its RoPE positions
-  to each tile and produces a 16-pixel block grid at any other size. Sol-H3-VAE
-  decoding is not affected. See
+- The original H3 video and image VAEs should decode with the default 256x256 pixel
+  tiles (16 latent tokens per axis); other decode tile sizes are honored but can
+  produce a visible 16-pixel block grid because the decoder normalizes its RoPE
+  positions to each tile. This includes smaller tiles from allocation-failure retries.
+  Sol-H3-VAE decoding is not affected by this grid. See
   [VAE tiling](../guides/performance.md#use-vae-tiling-to-reduce-encode-and-decode-memory-usage).
 - MiniMax-H3 runs at 24 fps; another requested value is overridden.
 - Feed-forward layers use the backend's default matrix multiplication
