@@ -16,10 +16,10 @@ namespace sd_i8_cutlass {
         using Base::Base;
 
         CUTLASS_DEVICE cutlass::gemm::GemmCoord get_tile_offset(int index) const {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
             const auto shape = tiled_shape();
             if (problem_size.m() >= 4096 && problem_size.n() >= 16384 && shape.m() >= shape.n()) {
-                // Column bands retain weight tiles in Ada's L2 across successive row tiles.
+                // Column bands retain weight tiles in large L2 caches (Ada/Hopper/Blackwell) across successive row tiles.
                 constexpr int band_width = 16;
                 if (index >= shape.m() * shape.n()) {
                     return {shape.m(), shape.n(), get_batch_idx()};
