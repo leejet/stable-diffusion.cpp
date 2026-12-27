@@ -83,7 +83,7 @@ namespace sd_hip::wmma_i8::wave64 {
 
     ggml_status launch(CUDAStream stream, Pass pass, const Vec* x, const Vec* w, const float* xs, const void* ws, void* dst, int m, int n, int k, Residual residual) {
         auto kernel = pass == Pass::Swiglu ? project<Pass::Swiglu> : pass == Pass::Residual ? project<Pass::Residual>
-                                                                                           : project<Pass::Dense>;
+                                                                                            : project<Pass::Dense>;
         kernel<<<project_grid(m, n), threads, 0, stream>>>(x, w, xs, static_cast<const F32*>(ws), static_cast<F32*>(dst), m, n, k, residual);
         return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }

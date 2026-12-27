@@ -123,7 +123,7 @@ namespace WAN {
             ggml_tensor* w        = params["gamma"];
             w                     = ggml_reshape_1d(ctx->ggml_ctx, w, ggml_nelements(w));
             auto h                = ggml_reshape_2d(ctx->ggml_ctx, ggml_ext_cont(ctx, x), spatial, x->ne[3]);
-            h                     = ggml_ext_cont(ctx, ggml_transpose(ctx->ggml_ctx, h));                      // [ID*IH*IW, N*IC]
+            h                     = ggml_ext_cont(ctx, ggml_transpose(ctx->ggml_ctx, h));                       // [ID*IH*IW, N*IC]
             h                     = ggml_reshape_4d(ctx->ggml_ctx, h, x->ne[3], x->ne[0], x->ne[1], x->ne[2]);  // [ID, IH, IW, N*IC]
             h                     = ggml_rms_norm(ctx->ggml_ctx, h, 1e-12f);
             h                     = ggml_mul(ctx->ggml_ctx, h, w);
