@@ -37,6 +37,7 @@ namespace sd {
         RunnerCache& operator=(const RunnerCache&) = delete;
 
         ggml_tensor* get(const std::string& name) const;
+        ggml_tensor* allocate_state(const std::string& name, const ggml_tensor* shape);
         void stage(const std::string& name, ggml_tensor* tensor);
         const std::map<std::string, ggml_tensor*>& outputs() const { return outputs_; }
         size_t pending_bytes(ggml_cgraph* graph) const;

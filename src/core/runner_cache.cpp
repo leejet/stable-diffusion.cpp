@@ -24,12 +24,9 @@ namespace sd {
         ggml_free(context);
     }
 
-    std::unique_ptr<CachedTensor> CachedTensor::copy(ggml_backend_t backend,
-                                                     const std::string& name,
-                                                     ggml_tensor* source) {
-        if (ggml_graph_cut::tensor_buffer(source) == nullptr) {
-            return nullptr;
-        }
+    static std::unique_ptr<CachedTensor> allocate_tensor(ggml_backend_t backend,
+                                                         const std::string& name,
+                                                         const ggml_tensor* source) {
         auto entry     = std::make_unique<CachedTensor>();
         entry->context = ggml_init({2 * ggml_tensor_overhead(), nullptr, true});
         if (entry->context == nullptr) {
@@ -41,6 +38,29 @@ namespace sd {
         ggml_set_name(entry->tensor, name.c_str());
         entry->buffer = ggml_backend_alloc_ctx_tensors(entry->context, backend);
         if (entry->buffer == nullptr) {
+            return nullptr;
+        }
+        return entry;
+    }
+
+    ggml_tensor* RunnerCache::allocate_state(const std::string& name, const ggml_tensor* shape) {
+        auto entry = allocate_tensor(backend_, name, shape);
+        if (!entry) {
+            return nullptr;
+        }
+        ggml_backend_buffer_clear(entry->buffer, 0);
+        committed_[name] = std::move(entry);
+        return committed_[name]->tensor;
+    }
+
+    std::unique_ptr<CachedTensor> CachedTensor::copy(ggml_backend_t backend,
+                                                     const std::string& name,
+                                                     ggml_tensor* source) {
+        if (ggml_graph_cut::tensor_buffer(source) == nullptr) {
+            return nullptr;
+        }
+        auto entry = allocate_tensor(backend, name, source);
+        if (!entry) {
             return nullptr;
         }
         if (source->view_src != nullptr || !ggml_is_contiguous(source) || source->buffer == nullptr) {

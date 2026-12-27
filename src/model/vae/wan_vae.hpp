@@ -77,20 +77,26 @@ namespace WAN {
             int rp2 = 0;
 
             const int64_t kd = std::get<0>(kernel_size);
-            if (ctx->backend != nullptr && cache_x == nullptr && x->ne[2] == 1 &&
-                x->ne[3] == in_channels && std::get<0>(stride) == 1 &&
-                std::get<0>(dilation) == 1 && lp2 == kd - 1 &&
+            if (ctx->backend && x->ne[3] == in_channels && std::get<0>(dilation) == 1 &&
+                (lp2 == kd - 1 || lp2 == 0) &&
                 !ctx->circular_x_enabled && !ctx->circular_y_enabled) {
-                ggml_tensor* out = ggml_conv_3d_causal(
-                    ctx->ggml_ctx, w, x, b, (int) in_channels,
+                ggml_tensor* out = ggml_conv_3d_causal_ext(
+                    ctx->ggml_ctx, w, x, b, (int)in_channels,
                     std::get<2>(stride), std::get<1>(stride),
                     std::get<2>(padding), std::get<1>(padding),
-                    std::get<2>(dilation), std::get<1>(dilation));
+                    std::get<2>(dilation), std::get<1>(dilation),
+                    lp2 > 0 ? cache_x : nullptr, std::get<0>(stride), lp2, GGML_TYPE_F32);
                 if (ggml_backend_supports_op(ctx->backend, out)) {
                     return out;
                 }
             }
 
+            if (x->type == GGML_TYPE_F16) {
+                x = ggml_cast(ctx->ggml_ctx, x, GGML_TYPE_F32);
+                if (cache_x) {
+                    cache_x = ggml_cast(ctx->ggml_ctx, cache_x, GGML_TYPE_F32);
+                }
+            }
             if (cache_x != nullptr && lp2 > 0) {
                 x = ggml_concat(ctx->ggml_ctx, cache_x, x, 2);
                 lp2 -= (int)cache_x->ne[2];
@@ -136,10 +142,12 @@ namespace WAN {
             return h;
         }
 
-        ggml_tensor* forward_silu(GGMLRunnerContext* ctx, ggml_tensor* x) {
+        ggml_tensor* forward_silu(GGMLRunnerContext* ctx, ggml_tensor* x, bool conv3d) {
             ggml_tensor* w = params["gamma"];
             if (ctx->backend != nullptr) {
-                ggml_tensor* out = ggml_rms_norm_mul_silu(ctx->ggml_ctx, x, w, 3, 1e-12f);
+                // Keep the temporal cache at the precision consumed by HMX.
+                ggml_tensor* out = ggml_rms_norm_mul_silu_ext(ctx->ggml_ctx, x, w, 3, 1e-12f,
+                                                              conv3d ? GGML_TYPE_F16 : x->type);
                 if (ggml_backend_supports_op(ctx->backend, out)) {
                     return out;
                 }
@@ -212,7 +220,10 @@ namespace WAN {
                              int64_t b,
                              std::vector<ggml_tensor*>& feat_cache,
                              int& feat_idx,
-                             int chunk_idx) {
+                             int chunk_idx,
+                             ggml_tensor* residual = nullptr,
+                             int residual_factor_t = 0,
+                             bool* fused           = nullptr) {
             // x: [b*c, t, h, w]
             GGML_ASSERT(b == 1);
             int64_t c = x->ne[3] / b;
@@ -258,7 +269,21 @@ namespace WAN {
             if (mode != "none") {
                 auto resample_1 = std::dynamic_pointer_cast<Conv2d>(blocks["resample.1"]);
 
-                x = ggml_ext_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, x, 0, 1, 3, 2));  // (t, c, h, w)
+                auto* frames = x;
+                x            = ggml_ext_torch_permute(ctx->ggml_ctx, x, 0, 1, 3, 2);
+                if (residual) {
+                    auto* input = x;
+                    if (mode == "upsample2d" && t > 1) {
+                        auto* packed = ggml_cast(ctx->ggml_ctx, frames, GGML_TYPE_F16);
+                        input        = ggml_permute(ctx->ggml_ctx, packed, 0, 1, 3, 2);
+                    }
+                    auto* sum = resample_1->try_forward_upscale_add(ctx, input, residual, residual_factor_t, 2);
+                    if (sum) {
+                        *fused = true;
+                        return ggml_ext_cont(ctx->ggml_ctx, ggml_ext_torch_permute(ctx->ggml_ctx, sum, 0, 1, 3, 2));
+                    }
+                }
+                x = ggml_ext_cont(ctx->ggml_ctx, x);
                 if (mode == "upsample2d" || mode == "upsample3d") {
                     x = resample_1->forward_upscale(ctx, x, 2);
                 } else if (mode == "downsample2d") {
@@ -293,35 +318,6 @@ namespace WAN {
             }
 
             return x;
-        }
-
-        ggml_tensor* try_forward_upscale_add(GGMLRunnerContext* ctx,
-                                             ggml_tensor* x,
-                                             ggml_tensor* residual,
-                                             int residual_factor_t,
-                                             std::vector<ggml_tensor*>& feat_cache,
-                                             int& feat_idx,
-                                             int chunk_idx) {
-            if ((mode != "upsample2d" && mode != "upsample3d") ||
-                chunk_idx != 0 || x->ne[2] != 1 || residual->ne[2] != 1) {
-                return nullptr;
-            }
-
-            auto conv = std::dynamic_pointer_cast<Conv2d>(blocks["resample.1"]);
-            auto conv_input = ggml_ext_cont(
-                ctx->ggml_ctx,
-                ggml_ext_torch_permute(ctx->ggml_ctx, x, 0, 1, 3, 2));
-            auto out = conv->try_forward_upscale_add(
-                ctx, conv_input, residual, residual_factor_t, 2);
-            if (out == nullptr) {
-                return nullptr;
-            }
-            if (mode == "upsample3d" && !feat_cache.empty()) {
-                ++feat_idx;
-            }
-            return ggml_ext_cont(
-                ctx->ggml_ctx,
-                ggml_ext_torch_permute(ctx->ggml_ctx, out, 0, 1, 3, 2));
         }
     };
 
@@ -479,7 +475,7 @@ namespace WAN {
             for (int i = 0; i < 7; i++) {
                 if (i == 0 || i == 3) {  // RMS_norm
                     auto layer = std::dynamic_pointer_cast<RMS_norm>(blocks["residual." + std::to_string(i)]);
-                    x          = layer->forward_silu(ctx, x);
+                    x          = layer->forward_silu(ctx, x, !is_2D);
                 } else if (i == 2 || i == 6) {  // CausalConv3d
                     auto layer = std::dynamic_pointer_cast<CausalConv3d>(blocks["residual." + std::to_string(i)]);
 
@@ -628,14 +624,10 @@ namespace WAN {
             if (up_flag) {
                 std::string block_name = "upsamples." + std::to_string(i);
                 auto block             = std::dynamic_pointer_cast<Resample>(blocks[block_name]);
-                auto fused = block->try_forward_upscale_add(
-                    ctx, x, x_copy, residual_factor_t,
-                    feat_cache, feat_idx, chunk_idx);
-                if (fused != nullptr) {
-                    x = fused;
-                } else {
-                    x = block->forward(ctx, x, b, feat_cache, feat_idx, chunk_idx);
-
+                bool fused             = false;
+                x                      = block->forward(ctx, x, b, feat_cache, feat_idx, chunk_idx,
+                                                        x_copy, residual_factor_t, &fused);
+                if (!fused) {
                     auto avg_shortcut = std::dynamic_pointer_cast<DupUp3D>(blocks["avg_shortcut"]);
                     auto shortcut     = avg_shortcut->forward(ctx, x_copy, chunk_idx == 0, b);
 
@@ -864,7 +856,7 @@ namespace WAN {
             // sd::ggml_graph_cut::mark_graph_cut(x, "wan_vae.encoder.mid", "x");
 
             // head
-            x = head_0->forward_silu(ctx, x);
+            x = head_0->forward_silu(ctx, x, !is_2D);
             if (is_2D) {
                 auto head_2 = std::dynamic_pointer_cast<Conv2dBut3d>(blocks["head.2"]);
                 x           = head_2->forward(ctx, x);
@@ -1053,7 +1045,7 @@ namespace WAN {
             }
 
             // head
-            x = head_0->forward_silu(ctx, x);
+            x = head_0->forward_silu(ctx, x, !is_2D);
             if (is_2D) {
                 auto head_2 = std::dynamic_pointer_cast<Conv2dBut3d>(blocks["head.2"]);
                 x           = head_2->forward(ctx, x);
@@ -1458,7 +1450,7 @@ namespace WAN {
             return ((latents - mean_tensor) * scale_factor) / std_tensor;
         }
 
-        int get_encoder_output_channels(int input_channels) {
+        int get_encoder_output_channels(int input_channels) override {
             return static_cast<int>(ae.z_dim);
         }
 
@@ -1491,16 +1483,53 @@ namespace WAN {
 
             ggml_tensor* out = ae.decode_tiled_chunk(&runner_ctx, z, chunk_idx);
 
+            // Once the temporal cache is full the same storage can be
+            // updated on-device immediately after its last convolution.
+            auto* order = z_tensor.shape()[2] == 1 ? new_graph_custom(ggml_graph_size(gf)) : nullptr;
+            if (order) {
+                ggml_build_forward_expand(order, out);
+            }
             for (size_t feat_idx = 0; feat_idx < ae._feat_map.size(); feat_idx++) {
-                ggml_tensor* feat_cache = ae._feat_map[feat_idx];
-                if (feat_cache != nullptr) {
-                    cache("feat_idx:" + std::to_string(feat_idx), feat_cache);
-                    ggml_build_forward_expand(gf, feat_cache);
+                ggml_tensor* next = ae._feat_map[feat_idx];
+                if (!next) {
+                    continue;
                 }
+                std::string name = "feat_idx:" + std::to_string(feat_idx);
+                auto* prev       = get_cache_tensor_by_name(name);
+                const bool init  = !prev && chunk_idx == 0 && next->ne[2] == 1;
+                if (order && (init || (prev && ggml_are_same_shape(prev, next)))) {
+                    ggml_tensor* last = nullptr;
+                    for (int j = 0; j < ggml_graph_n_nodes(order); ++j) {
+                        auto* node = ggml_graph_node(order, j);
+                        if (node->op == GGML_OP_CONV_3D_CAUSAL && node->src[0]->ne[2] == 3 &&
+                            (init ? node->src[1] == next : node->src[3] == prev)) {
+                            last = node;
+                        }
+                    }
+                    if (last) {
+                        if (init) {
+                            auto* shape = ggml_new_tensor_4d(compute_ctx, next->type, next->ne[0], next->ne[1], CACHE_T, next->ne[3]);
+                            auto* state = cache_.allocate_state(name, shape);
+                            if (!state) {
+                                return nullptr;
+                            }
+                            prev = ggml_view_4d(compute_ctx, state, next->ne[0], next->ne[1], 1, next->ne[3],
+                                                state->nb[1], state->nb[2], state->nb[3], state->nb[2]);
+                        }
+                        ggml_build_forward_expand(gf, last);
+                        auto* src = next->op == GGML_OP_CONT ? next->src[0] : next;
+                        ggml_build_forward_expand(gf, ggml_cpy(compute_ctx, src, prev));
+                        continue;
+                    }
+                }
+                cache(name, next);
+                ggml_build_forward_expand(gf, next);
             }
 
             ggml_build_forward_expand(gf, out);
-
+            if (ggml_graph_node(gf, -1) != out) {
+                ggml_build_forward_expand(gf, ggml_view_tensor(compute_ctx, out));
+            }
             return gf;
         }
 
@@ -1521,7 +1550,11 @@ namespace WAN {
             free_cache_ctx_and_buffer();
             ae.clear_cache();
 
-            auto output = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& input_tile, const VAETemporalTile& tile) {
+            sd::Tensor<float> output;
+            const auto frames = (input.shape()[2] - 1) * get_temporal_tile_output_scale(direction) + 1;
+            int64_t cursor    = 0;
+            for (const auto& tile : plan.tiles) {
+                auto input_tile = sd::ops::slice(input, 2, tile.start, tile.end);
                 LOG_VERBOSE("Wan VAE temporal tile %d/%d: latent frames [%lld, %lld)",
                             tile.index + 1,
                             (int)plan.tiles.size(),
@@ -1530,10 +1563,24 @@ namespace WAN {
                 auto get_graph = [&]() -> ggml_cgraph* {
                     return build_temporal_tile_graph(input_tile, static_cast<int>(tile.start));
                 };
-                return restore_trailing_singleton_dims(
-                    GGMLRunner::compute(get_graph, n_threads, false),
-                    static_cast<size_t>(input.dim()));
-            });
+                auto part = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), input.dim());
+                if (part.empty()) {
+                    output = {};
+                    break;
+                }
+                if (output.empty()) {
+                    auto shape = part.shape();
+                    shape[2]   = frames;
+                    output     = sd::Tensor<float>(shape);
+                }
+                const int64_t plane = part.shape()[0] * part.shape()[1];
+                const int64_t count = part.shape()[2] * plane;
+                GGML_ASSERT(cursor + part.shape()[2] <= frames);
+                for (int64_t ch = 0; ch < part.numel() / count; ++ch) {
+                    std::copy_n(part.data() + ch * count, count, output.data() + (ch * frames + cursor) * plane);
+                }
+                cursor += part.shape()[2];
+            }
 
             free_cache_ctx_and_buffer();
             ae.clear_cache();
