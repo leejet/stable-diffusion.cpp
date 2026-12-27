@@ -60,7 +60,31 @@ static bool build_openai_generation_request(const httplib::Request& req,
         return false;
     }
 
-    json j                    = json::parse(req.body);
+    json j = json::parse(req.body);
+    if (!j.is_object()) {
+        error_message = "invalid body";
+        return false;
+    }
+    if (j.contains("prompt") && !j["prompt"].is_string()) {
+        error_message = "invalid prompt";
+        return false;
+    }
+    if (j.contains("n") && !j["n"].is_number_integer() && !j["n"].is_number_unsigned()) {
+        error_message = "invalid n";
+        return false;
+    }
+    if (j.contains("size") && !j["size"].is_string()) {
+        error_message = "invalid size";
+        return false;
+    }
+    if (j.contains("output_format") && !j["output_format"].is_string()) {
+        error_message = "invalid output_format";
+        return false;
+    }
+    if (j.contains("output_compression") && !j["output_compression"].is_number_integer() && !j["output_compression"].is_number_unsigned()) {
+        error_message = "invalid output_compression";
+        return false;
+    }
     std::string prompt        = j.value("prompt", "");
     int n                     = std::max(1, j.value("n", 1));
     std::string size          = j.value("size", "");
