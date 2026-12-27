@@ -835,6 +835,13 @@ jobs:
         run: |
           mkdir build
           cd build
+          # --offload-compress keeps the multi-arch HIP device code inside the
+          # Windows PE loader ceiling (~2 GiB); without it stable-diffusion.dll
+          # is not loadable at all (0xC000007B / WinError 193). On Windows the
+          # HIP sources are compiled as CXX (cmake/hip.cmake skips
+          # enable_language(HIP) there), so the flag has to go to CMAKE_CXX_FLAGS.
+          # CXX-only files warn that the flag is unused, and bundled deps such as
+          # BoringSSL build with -Werror, hence the -Wno-.
           cmake .. `
             -G "Unix Makefiles" `
             -DCMAKE_PREFIX_PATH="${env:HIP_PATH}" `
@@ -844,6 +851,7 @@ jobs:
             -DCMAKE_C_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
             -DCMAKE_CXX_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang++.exe" `
             -DCMAKE_HIP_COMPILER="${env:HIP_PATH}\lib\llvm\bin\clang.exe" `
+            -DCMAKE_CXX_FLAGS="--offload-compress -Wno-unused-command-line-argument" `
             -DHIP_PATH="${env:HIP_PATH}" `
             -DSD_OPENSSL=ON -DSD_BUILD_BORINGSSL=ON `
             -DCMAKE_BUILD_TYPE=Release `
@@ -868,6 +876,12 @@ jobs:
             if (-not $f) { throw "no match for $dll in $binPath" }
             Copy-Item $f.FullName -Destination .\build\bin\ -Force
           }
+
+      - name: Verify Windows ROCm artifact loads
+        shell: pwsh
+        run: |
+          python scripts/check_windows_artifact.py --dir .\build\bin
+          if ($LASTEXITCODE -ne 0) { throw "the Windows ROCm artifact cannot be loaded on Windows" }
 
       - name: Pack artifacts
         if: ${{ ( github.event_name == 'push' && github.ref == 'refs/heads/master' ) || github.event.inputs.create_release == 'true' }}
