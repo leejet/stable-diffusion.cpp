@@ -85,8 +85,9 @@ struct ParamSpec {
 };
 
 static sd_cache_mode_t parse_cache(const char* text) {
-    static const char* names[] = {"disabled", "easycache", "ucache", "dbcache", "taylorseer", "cache_dit", "spectrum"};
-    for (int i = 0; i < 7; ++i)
+    static const char* names[] = {"disabled", "easycache", "ucache", "dbcache", "taylorseer", "cache_dit", "spectrum", "liteca"};
+    static_assert(sizeof(names) / sizeof(names[0]) == SD_CACHE_MODE_COUNT);
+    for (int i = 0; i < SD_CACHE_MODE_COUNT; ++i)
         if (strcmp(text, names[i]) == 0)
             return static_cast<sd_cache_mode_t>(i);
     return SD_CACHE_MODE_COUNT;
@@ -434,6 +435,12 @@ static void add_cache_specs(std::vector<ParamSpec>& specs) {
     cache.number("cache.end_percent", &sd::CacheConfig::end_percent, 0, 1);
     cache.number("cache.error_decay_rate", &sd::CacheConfig::error_decay_rate, 0, 1);
     cache.integer("cache.fn_compute_blocks", &sd::CacheConfig::Fn_compute_blocks, 0, INT32_MAX);
+    cache.integer("cache.liteca_rank", &sd::CacheConfig::liteca_rank, 0, 3);
+    cache.integer("cache.liteca_warmup", &sd::CacheConfig::liteca_warmup, 1, INT32_MAX);
+    cache.integer("cache.liteca_interval", &sd::CacheConfig::liteca_interval, 1, INT32_MAX);
+    cache.integer("cache.liteca_order", &sd::CacheConfig::liteca_order, 0, 2);
+    cache.boolean("cache.liteca_ttc", &sd::CacheConfig::liteca_ttc);
+    cache.boolean("cache.liteca_fp16", &sd::CacheConfig::liteca_fp16);
     cache.integer("cache.max_cached_steps", &sd::CacheConfig::max_cached_steps, INT32_MIN, INT32_MAX);
     cache.integer("cache.max_continuous_cached_steps", &sd::CacheConfig::max_continuous_cached_steps, INT32_MIN, INT32_MAX);
     cache.integer("cache.max_warmup_steps", &sd::CacheConfig::max_warmup_steps, 0, INT32_MAX);

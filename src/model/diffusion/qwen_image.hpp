@@ -320,7 +320,8 @@ namespace Qwen {
                                                               ggml_tensor* txt,
                                                               ggml_tensor* t_emb,
                                                               ggml_tensor* pe,
-                                                              ggml_tensor* modulate_index = nullptr) {
+                                                              ggml_tensor* modulate_index = nullptr,
+                                                              sd::LiteCaGraph* lc         = nullptr) {
             // img: [N, n_img_token, hidden_size]
             // txt: [N, n_txt_token, hidden_size]
             // pe: [n_img_token + n_txt_token, d_head/2, 2, 2]
@@ -341,6 +342,11 @@ namespace Qwen {
             auto img_mod_params    = ggml_silu(ctx->ggml_ctx, t_emb);
             img_mod_params         = img_mod_1->forward(ctx, img_mod_params);
             auto img_mod_param_vec = get_mod_params_vec(ctx, img_mod_params, modulate_index);
+            if (lc && lc->probing()) {
+                lc->gate(img_mod_param_vec[2]);
+                lc->gate(img_mod_param_vec[5]);
+                return {img, txt};
+            }
 
             if (zero_cond_t) {
                 t_emb = ggml_ext_chunk(ctx, t_emb, 2, 1)[0];
@@ -360,6 +366,8 @@ namespace Qwen {
 
             auto [img_attn_output, txt_attn_output] = attn->forward(ctx, img_modulated, txt_modulated, pe);
 
+            if (lc)
+                lc->add(img_attn_output);
             img = ggml_add(ctx->ggml_ctx, img, ggml_mul(ctx->ggml_ctx, img_attn_output, img_gate1));
             txt = ggml_add(ctx->ggml_ctx, txt, ggml_mul(ctx->ggml_ctx, txt_attn_output, txt_gate1));
 
@@ -374,6 +382,8 @@ namespace Qwen {
             auto img_mlp_out = img_mlp->forward(ctx, img_modulated2);
             auto txt_mlp_out = txt_mlp->forward(ctx, txt_modulated2);
 
+            if (lc)
+                lc->add(img_mlp_out);
             img = ggml_add(ctx->ggml_ctx, img, ggml_mul(ctx->ggml_ctx, img_mlp_out, img_gate2));
             txt = ggml_add(ctx->ggml_ctx, txt, ggml_mul(ctx->ggml_ctx, txt_mlp_out, txt_gate2));
 
@@ -394,7 +404,9 @@ namespace Qwen {
 
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
-                             ggml_tensor* c) {
+                             ggml_tensor* c,
+                             sd::LiteCaGraph* lc = nullptr,
+                             Linear* projection  = nullptr) {
             // x: [N, n_token, hidden_size]
             // c: [N, hidden_size]
             // return: [N, n_token, patch_size * patch_size * out_channels]
@@ -407,6 +419,8 @@ namespace Qwen {
             auto scale = mods[0];
             auto shift = mods[1];
 
+            if (lc)
+                lc->readout(x, scale, *norm, *projection);
             x = norm->forward(ctx, x);
             x = Flux::modulate(ctx, x, shift, scale);
 
@@ -452,7 +466,8 @@ namespace Qwen {
                                   ggml_tensor* addition_t_cond,
                                   ggml_tensor* context,
                                   ggml_tensor* pe,
-                                  ggml_tensor* modulate_index = nullptr) {
+                                  ggml_tensor* modulate_index = nullptr,
+                                  sd::LiteCaGraph* lc         = nullptr) {
             auto time_text_embed = std::dynamic_pointer_cast<QwenTimestepProjEmbeddings>(blocks["time_text_embed"]);
             auto txt_norm        = std::dynamic_pointer_cast<RMSNorm>(blocks["txt_norm"]);
             auto img_in          = std::dynamic_pointer_cast<Linear>(blocks["img_in"]);
@@ -461,11 +476,13 @@ namespace Qwen {
             auto proj_out        = std::dynamic_pointer_cast<Linear>(blocks["proj_out"]);
 
             auto t_emb = time_text_embed->forward(ctx, timestep, addition_t_cond);
-            if (config.zero_cond_t) {
+            if (config.zero_cond_t && !lc) {
                 auto t_emb_0 = time_text_embed->forward(ctx, ggml_ext_zeros_like(ctx, timestep), addition_t_cond);
                 t_emb        = ggml_concat(ctx->ggml_ctx, t_emb, t_emb_0, 1);
             }
             auto img = img_in->forward(ctx, x);
+            if (lc && lc->begin(img))
+                return proj_out->forward(ctx, norm_out->forward(ctx, img, t_emb));
             auto txt = txt_norm->forward(ctx, context);
             txt      = txt_in->forward(ctx, txt);
             sd::ggml_graph_cut::mark_graph_cut(img, "qwen_image.prelude", "img");
@@ -475,18 +492,24 @@ namespace Qwen {
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<QwenImageTransformerBlock>(blocks["transformer_blocks." + std::to_string(i)]);
 
-                auto result = block->forward(ctx, img, txt, t_emb, pe, modulate_index);
+                auto result = block->forward(ctx, img, txt, t_emb, pe, lc ? nullptr : modulate_index, lc);
                 img         = result.first;
                 txt         = result.second;
+                if (lc)
+                    lc->cut("qwen_image.transformer_blocks." + std::to_string(i));
                 sd::ggml_graph_cut::mark_graph_cut(img, "qwen_image.transformer_blocks." + std::to_string(i), "img");
                 sd::ggml_graph_cut::mark_graph_cut(txt, "qwen_image.transformer_blocks." + std::to_string(i), "txt");
             }
 
-            if (config.zero_cond_t) {
+            if (lc && lc->probing())
+                return lc->table();
+            if (lc)
+                lc->finish(img);
+            if (config.zero_cond_t && !lc) {
                 t_emb = ggml_ext_chunk(ctx, t_emb, 2, 1)[0];
             }
 
-            img = norm_out->forward(ctx, img, t_emb);
+            img = norm_out->forward(ctx, img, t_emb, lc, proj_out.get());
             img = proj_out->forward(ctx, img);
 
             return img;
@@ -499,7 +522,8 @@ namespace Qwen {
                              ggml_tensor* context,
                              ggml_tensor* pe,
                              std::vector<ggml_tensor*> ref_latents = {},
-                             ggml_tensor* modulate_index           = nullptr) {
+                             ggml_tensor* modulate_index           = nullptr,
+                             sd::LiteCaGraph* lc                   = nullptr) {
             // Forward pass of DiT.
             // x: [N, C, H, W] or [N*C, T, H, W]
             // timestep: [N,]
@@ -538,7 +562,9 @@ namespace Qwen {
                 }
             }
 
-            auto out = forward_orig(ctx, img, timestep, addition_t_cond, context, pe, modulate_index);  // [N, h_len*w_len, ph*pw*C]
+            auto out = forward_orig(ctx, img, timestep, addition_t_cond, context, pe, modulate_index, lc);  // [N, h_len*w_len, ph*pw*C]
+            if (lc && lc->probing())
+                return out;
 
             if (out->ne[1] > img_tokens) {
                 out = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, out, 0, 2, 1, 3));  // [num_tokens, N, C * patch_size * patch_size]
@@ -596,6 +622,10 @@ namespace Qwen {
             }
             qwen_image = QwenImageModel(config);
             qwen_image.init(params_ctx, tensor_storage_map, prefix);
+        }
+
+        bool supports_liteca() const override {
+            return version == VERSION_QWEN_IMAGE && config.num_layers > 0;
         }
 
         std::string get_desc() override {
@@ -682,7 +712,8 @@ namespace Qwen {
                 set_backend_tensor_data(modulate_index, modulate_index_vec.data());
             }
 
-            auto runner_ctx = get_context();
+            auto runner_ctx = get_context(liteca_state ? gf : nullptr);
+            sd::LiteCaGraph cache(&runner_ctx, liteca_state);
 
             ggml_tensor* out = qwen_image.forward(&runner_ctx,
                                                   x,
@@ -691,7 +722,7 @@ namespace Qwen {
                                                   context,
                                                   pe,
                                                   ref_latents,
-                                                  modulate_index);
+                                                  modulate_index, cache.active());
 
             ggml_build_forward_expand(gf, out);
 

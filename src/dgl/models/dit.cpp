@@ -445,7 +445,8 @@ namespace sd::dgl::models {
             params.extra = ZImageDiffusionExtra{nullptr, 1.f, &z_image_controls};
         }
         diffusion_model->clear_device_memory_error();
-        auto result = diffusion_model->compute(n_threads, params);
+        auto result = step.liteca ? diffusion_model->compute_liteca(n_threads, params, *step.liteca)
+                                  : diffusion_model->compute(n_threads, params);
         if (result.empty()) {
             const auto& error = diffusion_model->device_memory_error();
             if (!error.empty()) {

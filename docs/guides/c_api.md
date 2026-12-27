@@ -423,7 +423,7 @@ plus `auto`. VAE formats are `auto`, `flux`, `sd3`,
 The deprecated names `immediately` (use `merge`) and `at_runtime` (use
 `forward`) are still accepted and will be removed in a future release.
 Cache modes are `disabled`, `easycache`, `ucache`, `dbcache`, `taylorseer`,
-`cache_dit`, `spectrum`. Control types are `none`, `openpose`, `depth`, `scribble`, `canny`, `normal`,
+`cache_dit`, `spectrum`, [`liteca`](caching.md#liteca). Control types are `none`, `openpose`, `depth`, `scribble`, `canny`, `normal`,
 `segment`, `tile`, `repaint`, with the existing aliases such as `hed` and `lineart`.
 
 Integers must fit the underlying field (32 bits except `seed`, which is signed
@@ -452,6 +452,12 @@ For SDXL's bundled VAE (no `vae_path`), generation emits
 | `cache.end_percent` | `float` | image, video |
 | `cache.error_decay_rate` | `float` | image, video |
 | `cache.fn_compute_blocks` | `int` | image, video |
+| `cache.liteca_fp16` | `bool` | image, video |
+| `cache.liteca_interval` | `int` | image, video |
+| `cache.liteca_order` | `int` | image, video |
+| `cache.liteca_rank` | `int` | image, video |
+| `cache.liteca_ttc` | `bool` | image, video |
+| `cache.liteca_warmup` | `int` | image, video |
 | `cache.max_cached_steps` | `int` | image, video. Negative values mean no limit. |
 | `cache.max_continuous_cached_steps` | `int` | image, video. Negative values mean no limit. |
 | `cache.max_warmup_steps` | `int` | image, video |

@@ -26,6 +26,7 @@ This cache is independent of the diffusion-step `--cache-mode` options below.
 | `taylorseer` | DiT models | Taylor series approximation |
 | `cache-dit` | DiT models | Combined DBCache + TaylorSeer |
 | `spectrum` | UNET and DiT models | Chebyshev + Taylor output forecasting |
+| [`liteca`](#liteca) | Selected DiT models with Euler | Taylor forecasting of block residuals and gate-weighted features |
 
 ### UCache (UNET Models)
 
@@ -130,6 +131,60 @@ and available history.
 ```bash
 --scm-policy dynamic
 ```
+
+### LiteCa
+
+[LiteCa](https://github.com/samynhn/LiteCa) caches the residual across the
+transformer blocks and a small number of weighted feature sums. At skipped
+steps it runs the input and output layers with the current timestep, using
+Taylor extrapolation to replace the intervening blocks. This approximation
+can change details, motion and prompt adherence.
+
+Add these options to the [FLUX.1-dev example](../models/flux.md).
+
+```sh
+--sampling-method euler --steps 50 --cfg-scale 1 --cache-mode liteca
+```
+
+The default schedule for FLUX runs all blocks on steps 1, 2, 3, 9, 15 and
+every sixth step thereafter. To refresh more often, use
+`--cache-option "rank=1,warmup=3,interval=3,order=2,ttc=1,fp16=1"`.
+Use the same seed and step count with caching disabled to compare results.
+
+| Model | rank | warmup | interval | order |
+|---|---:|---:|---:|---:|
+| FLUX.1 | 1 | 3 | 6 | 2 |
+| Qwen-Image, including 2512 | 1 | 5 | 6 | 2 |
+| Wan 2.1 T2V | 1 | 8 | 5 | 1 |
+| HunyuanVideo 1.0 | 1 | 5 | 5 | 1 |
+| MiniMax-H3 audio and video | 3 | 8 | 5 | 1 |
+| Z-Image (experimental) | 1 | 3 | 6 | 2 |
+
+The first five rows follow the [upstream presets](https://github.com/samynhn/LiteCa/tree/main/src/liteca/models).
+Z-Image uses the FLUX schedule and caches the joint layers after the refiners.
+
+| CLI option | Meaning |
+|---|---|
+| `rank` | Number of feature sums per anchor, from 0 to 3. Zero caches only the residual and skips gate decomposition. |
+| `warmup` | Positive number of initial full steps. A run that ends during warmup uses full inference. |
+| `interval` | Positive distance between full steps, counted from the last warmup step. Use 1 for full inference. |
+| `order` | Taylor order from 0 to 2. Zero reuses the latest anchor. |
+| `ttc` | Set to 1 (default) to fit correction coefficients at full steps using the output layer. Set to 0 for unit coefficients. |
+| `fp16` | Set to 1 (default) for half-precision history, or 0 for FP32. Accumulation and prediction use FP32. |
+
+Allow up to `(order + 1) × (rank + 1)` hidden tensors per active prediction
+branch, plus temporary workspace and gate data. For example, 4096 image tokens
+at width 3072 need 144 MiB of FP16 history with the FLUX defaults. CFG keeps
+separate positive and negative histories. MiniMax-H3 uses a shared basis across
+target audio and video and runs untiled blocks during caching.
+
+Use plain text-to-image or text-to-video generation with Euler. Other samplers,
+unsupported models, reference images, masked or concatenated conditioning,
+ControlNet, PuLID, IP-Adapter, skipped layers and custom prediction transforms
+fall back to full evaluation for the affected predictor. A discontinued
+sequence of Euler evaluations also disables caching for that branch. When
+cache allocation fails, the runner releases the cache and retries the step
+without LiteCa.
 
 ### Spectrum (UNET and DiT Models)
 

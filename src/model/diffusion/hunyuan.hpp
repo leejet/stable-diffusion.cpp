@@ -417,7 +417,8 @@ namespace Hunyuan {
                                   ggml_tensor* txt_byt5   = nullptr,
                                   ggml_tensor* clip_fea   = nullptr,
                                   ggml_tensor* timestep_r = nullptr,
-                                  int64_t N               = 1) {
+                                  int64_t N               = 1,
+                                  sd::LiteCaGraph* lc     = nullptr) {
             // img: [N*C, T, H, W], C => in_dim
             // txt: [N, L, text_dim]
             // timestep: [N,] or [T]
@@ -431,7 +432,6 @@ namespace Hunyuan {
             auto final_layer = std::dynamic_pointer_cast<Flux::LastLayer>(blocks["final_layer"]);
 
             img      = img_in->forward(ctx, img);                     // [N*C, t_len*h_len*w_len, hidden_size]
-            txt      = txt_in->forward(ctx, txt, timestep, nullptr);  // [N, n_txt_token, hidden_size]
             auto vec = time_in->forward(ctx, ggml_ext_timestep_embedding(ctx, timestep, 256, 10000, 1.f));
             if (config.use_meanflow && timestep_r != nullptr) {
                 auto time_r_in = std::dynamic_pointer_cast<Flux::MLPEmbedder>(blocks["time_r_in"]);
@@ -451,6 +451,9 @@ namespace Hunyuan {
                 vec               = ggml_add(ctx->ggml_ctx, vec, guidance_in->forward(ctx, guidance_emb));
             }
 
+            if (lc && lc->begin(img))
+                return final_layer->forward(ctx, img, vec, lc);
+            txt = lc && lc->probing() ? img : txt_in->forward(ctx, txt, timestep, nullptr);
             txt = add_condition_type(ctx, txt, 0);
             if (config.use_byt5 && txt_byt5 != nullptr) {
                 auto byt5_in = std::dynamic_pointer_cast<ByT5Mapper>(blocks["byt5_in"]);
@@ -467,7 +470,7 @@ namespace Hunyuan {
             for (int i = 0; i < config.depth; i++) {
                 auto block = std::dynamic_pointer_cast<Flux::DoubleStreamBlock>(blocks["double_blocks." + std::to_string(i)]);
 
-                auto img_txt = block->forward(ctx, img, txt, vec, pe, nullptr);
+                auto img_txt = block->forward(ctx, img, txt, vec, pe, nullptr, {}, {}, lc);
                 img          = img_txt.first;   // [N, n_img_token, hidden_size]
                 txt          = img_txt.second;  // [N, n_txt_token, hidden_size]
             }
@@ -476,7 +479,7 @@ namespace Hunyuan {
                 auto txt_img = ggml_concat(ctx->ggml_ctx, txt, img, 1);  // [N, n_txt_token + n_img_token, hidden_size]
                 for (int i = 0; i < config.depth_single_blocks; i++) {
                     auto block = std::dynamic_pointer_cast<Flux::SingleStreamBlock>(blocks["single_blocks." + std::to_string(i)]);
-                    txt_img    = block->forward(ctx, txt_img, vec, pe, nullptr);
+                    txt_img    = block->forward(ctx, txt_img, vec, pe, nullptr, {}, lc);
                 }
 
                 txt_img = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, txt_img, 0, 2, 1, 3));
@@ -491,7 +494,11 @@ namespace Hunyuan {
                 img     = ggml_cont(ctx->ggml_ctx, ggml_permute(ctx->ggml_ctx, img, 0, 2, 1, 3));
             }
 
-            img = final_layer->forward(ctx, img, vec);  // (N, t_len*h_len*w_len, out_channels * patch_size ** 3)
+            if (lc && lc->probing())
+                return lc->table();
+            if (lc)
+                lc->finish(img);
+            img = final_layer->forward(ctx, img, vec, lc);  // (N, t_len*h_len*w_len, out_channels * patch_size ** 3)
 
             return img;
         }
@@ -506,7 +513,8 @@ namespace Hunyuan {
                              ggml_tensor* txt_byt5   = nullptr,
                              ggml_tensor* clip_fea   = nullptr,
                              ggml_tensor* timestep_r = nullptr,
-                             int64_t N               = 1) {
+                             int64_t N               = 1,
+                             sd::LiteCaGraph* lc     = nullptr) {
             // Forward pass of DiT.
             // x: [N*C, T, H, W]
             // timestep: [N,]
@@ -528,7 +536,9 @@ namespace Hunyuan {
             int64_t h_len = (H + ph - 1) / ph;
             int64_t w_len = (W + pw - 1) / pw;
 
-            auto out = forward_orig(ctx, x, context, timestep, pe, guidance, y, txt_byt5, clip_fea, timestep_r, N);
+            auto out = forward_orig(ctx, x, context, timestep, pe, guidance, y, txt_byt5, clip_fea, timestep_r, N, lc);
+            if (lc && lc->probing())
+                return out;
 
             out = unpatchify(ctx, out, t_len, h_len, w_len);  // [N*C, (T+pad_t) + (T2+pad_t2), H + pad_h, W + pad_w]
 
@@ -561,6 +571,10 @@ namespace Hunyuan {
 
             hunyuan_video = HunyuanVideoModel(config);
             hunyuan_video.init(params_ctx, tensor_storage_map, prefix);
+        }
+
+        bool supports_liteca() const override {
+            return !config.use_meanflow && config.depth + config.depth_single_blocks > 0;
         }
 
         std::string get_desc() override {
@@ -627,7 +641,8 @@ namespace Hunyuan {
                 return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, pos_len}, std::move(pe_vec));
             }));
 
-            auto runner_ctx = get_context();
+            auto runner_ctx = get_context(liteca_state ? gf : nullptr);
+            sd::LiteCaGraph cache(&runner_ctx, liteca_state);
 
             ggml_tensor* out = hunyuan_video.forward(&runner_ctx,
                                                      x,
@@ -638,7 +653,7 @@ namespace Hunyuan {
                                                      y,
                                                      byt5,
                                                      vision,
-                                                     timestep_r);
+                                                     timestep_r, 1, cache.active());
 
             ggml_build_forward_expand(gf, out);
 

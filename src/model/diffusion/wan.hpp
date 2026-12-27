@@ -352,7 +352,8 @@ namespace WAN {
                                      ggml_tensor* e,
                                      ggml_tensor* pe,
                                      ggml_tensor* context,
-                                     int64_t context_img_len = 257) {
+                                     int64_t context_img_len = 257,
+                                     sd::LiteCaGraph* lc     = nullptr) {
             // x: [N, n_token, dim]
             // e: [N, 6, dim] or [N, T, 6, dim]
             // context: [N, context_img_len + context_txt_len, dim]
@@ -361,6 +362,11 @@ namespace WAN {
             auto modulation = params["modulation"];
             e               = ggml_add(ctx->ggml_ctx, e, modulation);  // [N, 6, dim] or [N, T, 6, dim]
             auto es         = ggml_ext_chunk(ctx, e, 6, 1);            // ([N, 1, dim], ...) or [N, T, 1, dim]
+            if (lc && lc->probing()) {
+                lc->gate(es[2]);
+                lc->gate(es[5]);
+                return x;
+            }
 
             auto norm1      = std::dynamic_pointer_cast<LayerNorm>(blocks["norm1"]);
             auto self_attn  = std::dynamic_pointer_cast<WanSelfAttention>(blocks["self_attn"]);
@@ -374,6 +380,8 @@ namespace WAN {
             auto y = modulate_time(ctx, norm1->forward(ctx, x), es[0], es[1]);
             y      = self_attn->forward(ctx, y, pe);
 
+            if (lc)
+                lc->add(y);
             x = ggml_add(ctx->ggml_ctx, x, modulate_mul(ctx->ggml_ctx, y, es[2]));
 
             // cross-attention
@@ -389,6 +397,8 @@ namespace WAN {
             y = ggml_ext_gelu(ctx, y);
             y = ffn_2->forward(ctx, y);
 
+            if (lc)
+                lc->add(y);
             x = ggml_add(ctx->ggml_ctx, x, modulate_mul(ctx->ggml_ctx, y, es[5]));
 
             return x;
@@ -469,7 +479,8 @@ namespace WAN {
 
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
-                             ggml_tensor* e) {
+                             ggml_tensor* e,
+                             sd::LiteCaGraph* lc = nullptr) {
             // x: [N, n_token, dim]
             // e: [N, dim] or [N, T, dim]
             // return [N, n_token, out_dim]
@@ -484,6 +495,8 @@ namespace WAN {
             auto norm = std::dynamic_pointer_cast<LayerNorm>(blocks["norm"]);
             auto head = std::dynamic_pointer_cast<Linear>(blocks["head"]);
 
+            if (lc)
+                lc->readout(x, es[1], *norm, *head);
             x = modulate_time(ctx, norm->forward(ctx, x), es[0], es[1]);
             x = head->forward(ctx, x);
             return x;
@@ -674,7 +687,8 @@ namespace WAN {
                                   float vace_strength           = 1.f,
                                   int64_t N                     = 1,
                                   ggml_tensor* audio_embed      = nullptr,
-                                  ggml_tensor* reference_latent = nullptr) {
+                                  ggml_tensor* reference_latent = nullptr,
+                                  sd::LiteCaGraph* lc           = nullptr) {
             // x: [N*C, T, H, W], C => in_dim
             // vace_context: [N*vace_in_dim, T, H, W]
             // timestep: [N,] or [T]
@@ -748,6 +762,8 @@ namespace WAN {
             e0      = time_projection_1->forward(ctx, e0);
             sd::ggml_graph_cut::mark_graph_cut(e0, "wan.prelude", "e0");
             e0 = ggml_reshape_4d(ctx->ggml_ctx, e0, e0->ne[0] / 6, 6, e0->ne[1], e0->ne[2]);  //  [N, 6, dim] or [N, T, 6, dim]
+            if (lc && lc->begin(x))
+                return head->forward(ctx, x, e, lc);
 
             context = text_embedding_0->forward(ctx, context);
             context = ggml_ext_gelu(ctx, context);
@@ -789,7 +805,7 @@ namespace WAN {
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<WanAttentionBlock>(blocks["blocks." + std::to_string(i)]);
 
-                x = block->forward(ctx, x, e0, pe, context, context_img_len);
+                x = block->forward(ctx, x, e0, pe, context, context_img_len, lc);
 
                 auto iter = config.vace_layers_mapping.find(i);
                 if (iter != config.vace_layers_mapping.end()) {
@@ -810,13 +826,19 @@ namespace WAN {
                         x = audio_injector->forward(ctx, x, seq_len, T, inject_iter->second, audio_local, audio_global);
                     }
                 }
+                if (lc)
+                    lc->cut("wan.blocks." + std::to_string(i));
                 sd::ggml_graph_cut::mark_graph_cut(x, "wan.blocks." + std::to_string(i), "x");
                 if (c != nullptr) {
                     sd::ggml_graph_cut::mark_graph_cut(c, "wan.blocks." + std::to_string(i), "c");
                 }
             }
 
-            x = head->forward(ctx, x, e);  // [N, t_len*h_len*w_len, pt*ph*pw*out_dim]
+            if (lc && lc->probing())
+                return lc->table();
+            if (lc)
+                lc->finish(x);
+            x = head->forward(ctx, x, e, lc);  // [N, t_len*h_len*w_len, pt*ph*pw*out_dim]
 
             return x;
         }
@@ -832,7 +854,8 @@ namespace WAN {
                              float vace_strength           = 1.f,
                              int64_t N                     = 1,
                              ggml_tensor* audio_embed      = nullptr,
-                             ggml_tensor* reference_latent = nullptr) {
+                             ggml_tensor* reference_latent = nullptr,
+                             sd::LiteCaGraph* lc           = nullptr) {
             // Forward pass of DiT.
             // x: [N*C, T, H, W]
             // timestep: [N,]
@@ -860,7 +883,9 @@ namespace WAN {
                 t_len           = ((x->ne[2] + (std::get<0>(config.patch_size) / 2)) / std::get<0>(config.patch_size));
             }
 
-            auto out = forward_orig(ctx, x, timestep, context, pe, clip_fea, vace_context, vace_strength, N, audio_embed, reference_latent);  // [N, (t_len [+t_ref]) *h_len*w_len, pt*ph*pw*C]
+            auto out = forward_orig(ctx, x, timestep, context, pe, clip_fea, vace_context, vace_strength, N, audio_embed, reference_latent, lc);  // [N, (t_len [+t_ref]) *h_len*w_len, pt*ph*pw*C]
+            if (lc && lc->probing())
+                return out;
 
             if (reference_latent != nullptr) {
                 // Exclude reference tokens from the generated video.
@@ -894,7 +919,8 @@ namespace WAN {
                   SDVersion version                                   = VERSION_WAN2,
                   std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
             : DiffusionModelRunner(backend, prefix, weight_manager),
-              config(WanConfig::detect_from_weights(tensor_storage_map, prefix)) {
+              config(WanConfig::detect_from_weights(tensor_storage_map, prefix)),
+              version(version) {
             if (config.num_layers == 30) {
                 if (version == VERSION_WAN2_2_TI2V) {
                     desc             = "Wan2.2-TI2V-5B";
@@ -966,6 +992,10 @@ namespace WAN {
             wan.init(params_ctx, tensor_storage_map, prefix);
         }
 
+        bool supports_liteca() const override {
+            return version == VERSION_WAN2 && config.model_type == "t2v" && config.vace_layers == 0;
+        }
+
         std::string get_desc() override {
             return desc;
         }
@@ -1031,7 +1061,8 @@ namespace WAN {
                 x = ggml_concat(compute_ctx, x, c_concat, 3);
             }
 
-            auto runner_ctx = get_context();
+            auto runner_ctx = get_context(liteca_state ? gf : nullptr);
+            sd::LiteCaGraph cache(&runner_ctx, liteca_state);
 
             ggml_tensor* out = wan.forward(&runner_ctx,
                                            x,
@@ -1044,7 +1075,7 @@ namespace WAN {
                                            vace_strength,
                                            1,
                                            audio_embed,
-                                           ref_latent);
+                                           ref_latent, cache.active());
 
             ggml_build_forward_expand(gf, out);
 

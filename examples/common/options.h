@@ -117,6 +117,12 @@ struct SDCacheParams {
     std::optional<float> spectrum_lam;
     std::optional<int> spectrum_window_size;
     std::optional<float> spectrum_flex_window;
+    std::optional<int> liteca_rank;
+    std::optional<int> liteca_warmup;
+    std::optional<int> liteca_interval;
+    std::optional<int> liteca_order;
+    std::optional<bool> liteca_ttc;
+    std::optional<bool> liteca_fp16;
     std::optional<int> spectrum_warmup_steps;
     std::optional<float> spectrum_stop_percent;
 };

@@ -58,6 +58,12 @@ namespace sd {
         int taylorseer_skip_interval;
         const char* scm_mask;
         bool scm_policy_dynamic;
+        int liteca_rank     = -1;
+        int liteca_warmup   = -1;
+        int liteca_interval = -1;
+        int liteca_order    = -1;
+        bool liteca_ttc     = true;
+        bool liteca_fp16    = true;
         float spectrum_w;
         int spectrum_m;
         float spectrum_lam;

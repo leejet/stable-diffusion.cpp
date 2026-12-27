@@ -13,6 +13,10 @@ struct FluxImageBlockProcessor;
 struct UNetBlockProcessor;
 struct SDCondition;
 
+namespace sd {
+    struct LiteCaState;
+}
+
 namespace sd_sample {
     struct SampleStepCacheDispatcher;
 }
@@ -60,6 +64,7 @@ namespace sd::dgl::models {
         float semantic_sigma                        = std::numeric_limits<float>::quiet_NaN();
         bool mask_input                             = false;
         sd_sample::SampleStepCacheDispatcher* cache = nullptr;
+        LiteCaState* liteca                         = nullptr;
         std::vector<const ControlBinding*> controls;
         std::function<UNetControls(const Tensor<float>&, const Tensor<float>&, const SDCondition&)> compute_controls;
         const AttentionProcessor* attn2_processor           = nullptr;

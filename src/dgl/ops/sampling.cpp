@@ -45,7 +45,12 @@ namespace sd::dgl::ops {
         if (method == SAMPLE_METHOD_COUNT)
             throw std::runtime_error("unknown sampler '" + options.method + "'");
         const bool need_unconditional = method == EULER_CFG_PP_SAMPLE_METHOD || method == EULER_A_CFG_PP_SAMPLE_METHOD;
-        PredictionExecution execution(predictor, sigmas, {options.cache ? &*options.cache : nullptr, need_unconditional, false, options.batched_cfg});
+        const auto* cache             = options.cache ? &*options.cache : nullptr;
+        if (cache && cache->mode == SD_CACHE_LITECA && method != EULER_SAMPLE_METHOD) {
+            LOG_WARN("LiteCa requires Euler, using full inference");
+            cache = nullptr;
+        }
+        PredictionExecution execution(predictor, sigmas, {cache, need_unconditional, false, options.batched_cfg});
         const auto& parameterization = execution.parameterization();
         SamplingSolver solver;
         solver.execute = [&](const Tensor<float>& start, const SamplePrediction& evaluate) {

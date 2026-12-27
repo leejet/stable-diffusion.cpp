@@ -334,7 +334,8 @@ namespace ZImage {
                              ggml_tensor* x,
                              ggml_tensor* pe,
                              ggml_tensor* mask        = nullptr,
-                             ggml_tensor* adaln_input = nullptr) {
+                             ggml_tensor* adaln_input = nullptr,
+                             sd::LiteCaGraph* lc      = nullptr) {
             auto attention       = std::dynamic_pointer_cast<JointAttention>(blocks["attention"]);
             auto feed_forward    = std::dynamic_pointer_cast<FeedForward>(blocks["feed_forward"]);
             auto attention_norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["attention_norm1"]);
@@ -352,11 +353,18 @@ namespace ZImage {
                 auto gate_msa  = mods[1];
                 auto scale_mlp = mods[2];
                 auto gate_mlp  = mods[3];
+                if (lc && lc->probing()) {
+                    lc->gate(ggml_tanh(ctx->ggml_ctx, gate_msa));
+                    lc->gate(ggml_tanh(ctx->ggml_ctx, gate_mlp));
+                    return x;
+                }
 
                 auto residual = x;
                 x             = modulate(ctx, attention_norm1->forward(ctx, x), scale_msa);
                 x             = attention->forward(ctx, x, pe, mask);
                 x             = attention_norm2->forward(ctx, x);
+                if (lc)
+                    lc->add(x);
                 x             = ggml_mul(ctx->ggml_ctx, x, ggml_tanh(ctx->ggml_ctx, gate_msa));
                 x             = ggml_add(ctx->ggml_ctx, x, residual);
 
@@ -364,6 +372,8 @@ namespace ZImage {
                 x        = modulate(ctx, ffn_norm1->forward(ctx, x), scale_mlp);
                 x        = feed_forward->forward(ctx, x);
                 x        = ffn_norm2->forward(ctx, x);
+                if (lc)
+                    lc->add(x);
                 x        = ggml_mul(ctx->ggml_ctx, x, ggml_tanh(ctx->ggml_ctx, gate_mlp));
                 x        = ggml_add(ctx->ggml_ctx, x, residual);
             } else {
@@ -525,7 +535,8 @@ namespace ZImage {
 
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
-                             ggml_tensor* c) {
+                             ggml_tensor* c,
+                             sd::LiteCaGraph* lc = nullptr) {
             // x: [N, n_token, hidden_size]
             // c: [N, hidden_size]
             // return: [N, n_token, patch_size * patch_size * out_channels]
@@ -534,6 +545,8 @@ namespace ZImage {
             auto adaLN_modulation_1 = std::dynamic_pointer_cast<Linear>(blocks["adaLN_modulation.1"]);
 
             auto scale = adaLN_modulation_1->forward(ctx, ggml_silu(ctx->ggml_ctx, c));  // [N, hidden_size]
+            if (lc)
+                lc->readout(x, scale, *norm_final, *linear);
             x          = norm_final->forward(ctx, x);
             x          = modulate(ctx, x, scale);
             x          = linear->forward(ctx, x);
@@ -829,7 +842,8 @@ namespace ZImage {
                                   ggml_tensor* timestep,
                                   ggml_tensor* context,
                                   ggml_tensor* pe,
-                                  const std::vector<GraphControl>& controls) {
+                                  const std::vector<GraphControl>& controls,
+                                  sd::LiteCaGraph* lc = nullptr) {
             auto x_embedder     = std::dynamic_pointer_cast<Linear>(blocks["x_embedder"]);
             auto t_embedder     = std::dynamic_pointer_cast<TimestepEmbedder>(blocks["t_embedder"]);
             auto cap_embedder_0 = std::dynamic_pointer_cast<RMSNorm>(blocks["cap_embedder.0"]);
@@ -845,6 +859,13 @@ namespace ZImage {
             int64_t n_txt_token = context->ne[1];
 
             auto t_emb = t_embedder->forward(ctx, timestep);
+            if (lc && lc->probing()) {
+                for (int i = 0; i < config.num_layers; ++i) {
+                    auto block = std::dynamic_pointer_cast<JointTransformerBlock>(blocks["layers." + std::to_string(i)]);
+                    block->forward(ctx, x, nullptr, nullptr, t_emb, lc);
+                }
+                return lc->table();
+            }
 
             auto txt = cap_embedder_1->forward(ctx, cap_embedder_0->forward(ctx, context));  // [N, n_txt_token, hidden_size]
             auto img = x_embedder->forward(ctx, x);                                          // [N, n_img_token, hidden_size]
@@ -902,6 +923,11 @@ namespace ZImage {
                 sd::ggml_graph_cut::mark_graph_cut(img, "z_image.noise_refiner." + std::to_string(i), "img");
             }
 
+            if (lc && lc->begin(img)) {
+                img = final_layer->forward(ctx, img, t_emb, lc);
+                return ggml_ext_slice(ctx, img, 1, 0, n_img_token);
+            }
+
             auto txt_img = ggml_concat(ctx->ggml_ctx, txt, img, 1);  // [N, n_txt_token + n_txt_pad_token + n_img_token + n_img_pad_token, hidden_size]
             sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.prelude", "txt_img");
 
@@ -924,11 +950,20 @@ namespace ZImage {
             for (int i = 0; i < config.num_layers; i++) {
                 auto block = std::dynamic_pointer_cast<JointTransformerBlock>(blocks["layers." + std::to_string(i)]);
 
-                txt_img = block->forward(ctx, txt_img, pe, nullptr, t_emb);
+                txt_img = block->forward(ctx, txt_img, pe, nullptr, t_emb, lc);
                 if (i % 2 == 0 && (i / 2) < static_cast<int>(main_hints.size())) {
                     txt_img = ggml_add(ctx->ggml_ctx, txt_img, main_hints[i / 2]);
                 }
+                if (lc)
+                    lc->cut("z_image.layers." + std::to_string(i));
                 sd::ggml_graph_cut::mark_graph_cut(txt_img, "z_image.layers." + std::to_string(i), "txt_img");
+            }
+
+            if (lc) {
+                img = ggml_ext_slice(ctx, txt_img, 1, txt->ne[1], txt_img->ne[1]);
+                lc->finish(img);
+                img = final_layer->forward(ctx, img, t_emb, lc);
+                return ggml_ext_slice(ctx, img, 1, 0, n_img_token);
             }
 
             txt_img = final_layer->forward(ctx, txt_img, t_emb);  // [N, n_txt_token + n_txt_pad_token + n_img_token + n_img_pad_token, ph*pw*C]
@@ -946,7 +981,8 @@ namespace ZImage {
                              std::vector<ggml_tensor*> ref_latents = {},
                              ggml_tensor* control_latent           = nullptr,
                              float control_strength                = 0.f,
-                             std::vector<GraphControl> controls    = {}) {
+                             std::vector<GraphControl> controls    = {},
+                             sd::LiteCaGraph* lc                   = nullptr) {
             // Forward pass of DiT.
             // x: [N, C, H, W]
             // timestep: [N,]
@@ -984,7 +1020,9 @@ namespace ZImage {
                 control.hint = DiT::pad_and_patchify(ctx, control.hint, patch_size, patch_size, false);
             }
 
-            auto out = forward_core(ctx, img, timestep, context, pe, controls);
+            auto out = forward_core(ctx, img, timestep, context, pe, controls, lc);
+            if (lc && lc->probing())
+                return out;
 
             out = ggml_ext_slice(ctx, out, 1, 0, n_img_token);                              // [N, n_img_token, ph*pw*C]
             out = DiT::unpatchify_and_crop(ctx, out, H, W, patch_size, patch_size, false);  // [N, C, H, W]
@@ -1010,9 +1048,14 @@ namespace ZImage {
                      SDVersion version                                   = VERSION_Z_IMAGE,
                      std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
             : DiffusionModelRunner(backend, prefix, weight_manager),
-              config(ZImageConfig::detect_from_weights(tensor_storage_map, prefix)) {
+              config(ZImageConfig::detect_from_weights(tensor_storage_map, prefix)),
+              version(version) {
             z_image = ZImageModel(config, tensor_storage_map);
             z_image.init(params_ctx, tensor_storage_map, prefix);
+        }
+
+        bool supports_liteca() const override {
+            return version == VERSION_Z_IMAGE && config.num_layers > 0;
         }
 
         std::string get_desc() override {
@@ -1085,7 +1128,8 @@ namespace ZImage {
                 int pos_len = static_cast<int>(pe_vec.size() / config.axes_dim_sum / 2);
                 return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, pos_len}, std::move(pe_vec));
             }));
-            auto runner_ctx = get_context();
+            auto runner_ctx = get_context(liteca_state ? gf : nullptr);
+            sd::LiteCaGraph cache(&runner_ctx, liteca_state);
 
             ggml_tensor* out = z_image.forward(&runner_ctx,
                                                x,
@@ -1095,7 +1139,7 @@ namespace ZImage {
                                                ref_latents,
                                                control_latent,
                                                control_strength,
-                                               std::move(controls));
+                                               std::move(controls), cache.active());
 
             ggml_build_forward_expand(gf, out);
 
