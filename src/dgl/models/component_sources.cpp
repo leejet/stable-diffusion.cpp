@@ -93,6 +93,15 @@ namespace sd::dgl::models {
         store(path, {family, loader.dependencies()});
     }
 
+    std::string diffusion_file_prefix(const String2TensorStorage& weights) {
+        for (const char* prefix : {"model.diffusion_model.", "diffusion_model.", "transformer.", "unet."}) {
+            if (std::any_of(weights.begin(), weights.end(), [prefix](const auto& entry) { return starts_with(entry.first, prefix); })) {
+                return "";
+            }
+        }
+        return "model.diffusion_model.";
+    }
+
     bool init_component_loader(ModelLoader& loader, const ModelLoadParams& params, ModelComponent component, SDVersion& family, const WeightSources& sources, FamilyProbeCache* family_probes) {
         const std::string path = params.path;
         ModelLoader::FileId file;
@@ -111,10 +120,7 @@ namespace sd::dgl::models {
         std::string prefix;
         switch (component) {
             case ModelComponent::Diffusion:
-                if (!has_prefix("model.diffusion_model.") &&
-                    !has_prefix("diffusion_model.") && !has_prefix("transformer.") && !has_prefix("unet.")) {
-                    prefix = "model.diffusion_model.";
-                }
+                prefix = diffusion_file_prefix(weights);
                 break;
             case ModelComponent::VAE:
                 if (detected == VERSION_COUNT && !has_prefix("first_stage_model.") && !has_prefix("vae.")) {
