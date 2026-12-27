@@ -223,7 +223,8 @@ namespace sd_hip {
                 r.ids          = static_cast<const int32_t*>(dst->src[3]->data);
             }
             if constexpr (wide) {
-                const Pass pass = glu ? Pass::Swiglu : count == 2 ? Pass::Residual : Pass::Dense;
+                const Pass pass = glu ? Pass::Swiglu : count == 2 ? Pass::Residual
+                                                                  : Pass::Dense;
                 return wave64::launch(stream, pass, x, w, xs, ws, dst->data, m, n, k, r);
             }
             auto kernel = glu ? project<Pass::Swiglu> : count == 2 ? project<Pass::Residual>
