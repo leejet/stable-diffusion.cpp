@@ -50,6 +50,17 @@ namespace sd::dgl::ops {
         return {a, -b, scale * dx - a * sx + b * sy, b, a, scale * dy - b * sx - a * sy};
     }
 
+    std::array<float, 10> centered_landmarks(int width, int height) {
+        const double side = std::min(width, height);
+        const double left = (width - side) / 2, top = (height - side) / 2;
+        std::array<float, 10> landmarks;
+        for (int i = 0; i < 5; i++) {
+            landmarks[2 * i]     = float(left + face_template[2 * i] / template_size * side);
+            landmarks[2 * i + 1] = float(top + face_template[2 * i + 1] / template_size * side);
+        }
+        return landmarks;
+    }
+
     std::shared_ptr<sd_tensor_t> align_face(const sd::Image& image, const sd::AffineMatrix& matrix, int size) {
         auto result        = allocate_image(size, size, 3);
         auto output        = image_view(*result);

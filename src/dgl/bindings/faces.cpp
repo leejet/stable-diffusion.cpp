@@ -41,6 +41,16 @@ namespace sd::dgl {
         return matrix;
     }
 
+    // One entry of the list returned by faces::detect.
+    static Value face_value(const models::FaceDetection& face) {
+        const std::array<float, 4> box{face.box.x1, face.box.y1, face.box.x2, face.box.y2};
+        return Value::dict({
+            {"box", Value::object(make_tensor(SD_TENSOR_F32, std::vector<int64_t>{4}, box.data(), sizeof(box)))},
+            {"landmarks", Value::object(make_tensor(SD_TENSOR_F32, std::vector<int64_t>{2, 5}, face.landmarks.data(), sizeof(face.landmarks)))},
+            {"score", Value::literal(double(face.box.confidence))},
+        });
+    }
+
     Value detect_faces(Values& args, RunState&) {
         const auto image = face_image(args.at("image"));
         models::DetectionOptions options;
@@ -67,16 +77,23 @@ namespace sd::dgl {
             indices.resize(1);
 
         std::vector<Value> result;
-        for (const auto index : indices) {
-            const auto& face = faces[size_t(index)];
-            const std::array<float, 4> box{face.box.x1, face.box.y1, face.box.x2, face.box.y2};
-            result.push_back(Value::dict({
-                {"box", Value::object(make_tensor(SD_TENSOR_F32, std::vector<int64_t>{4}, box.data(), sizeof(box)))},
-                {"landmarks", Value::object(make_tensor(SD_TENSOR_F32, std::vector<int64_t>{2, 5}, face.landmarks.data(), sizeof(face.landmarks)))},
-                {"score", Value::literal(double(face.box.confidence))},
-            }));
-        }
+        for (const auto index : indices)
+            result.push_back(face_value(faces[size_t(index)]));
         return Value::list(std::move(result), Kind::Dict);
+    }
+
+    Value dry_run_detect_faces(Values& args, RunState& state) {
+        // Run the detector for its memory estimate. Its output reads as zeros, which gives
+        // either no face or faces whose landmarks coincide, so the result is not usable.
+        detect_faces(args, state);
+        // Return one plausible face instead, so that the models that process it are measured too.
+        const auto image = face_image(args.at("image"));
+        models::FaceDetection face;
+        face.box.x2         = float(image.width);
+        face.box.y2         = float(image.height);
+        face.box.confidence = 1.f;
+        face.landmarks      = ops::centered_landmarks(int(image.width), int(image.height));
+        return Value::list({face_value(face)}, Kind::Dict);
     }
 
     Value align_face(Values& args, RunState&) {

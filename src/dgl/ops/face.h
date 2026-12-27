@@ -10,6 +10,8 @@
 namespace sd::dgl::ops {
     // Maps image coordinates to the aligned square crop used by FFHQ-trained models.
     sd::AffineMatrix face_alignment(const std::array<float, 10>& landmarks, int size);
+    // Landmarks of an upright face that fills the largest centered square of an image.
+    std::array<float, 10> centered_landmarks(int width, int height);
     // Cuts out the face as an upright square of the given size.
     std::shared_ptr<sd_tensor_t> align_face(const sd::Image& image, const sd::AffineMatrix& matrix, int size);
     // Returns a copy of the canvas with the face blended in. `matrix` is the one used

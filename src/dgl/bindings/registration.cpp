@@ -796,6 +796,7 @@ namespace sd::dgl {
             },
             {{Kind::List, Kind::Dict}, {{"box", {Kind::Tensor}}, {"landmarks", {Kind::Tensor}}, {"score", {Kind::Number}}}},
             detect_faces);
+        registry.at("faces::detect").dry_run = dry_run_detect_faces;
         registry["faces::align"] = make_operation(
             {required("image", Kind::Tensor), required("landmarks", Kind::Tensor), integer("size", 64, 4096, 512)},
             {{Kind::Dict}, {{"image", {Kind::Tensor}}, {"matrix", {Kind::Tensor}}}},
