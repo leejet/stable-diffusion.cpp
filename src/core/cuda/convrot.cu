@@ -35,6 +35,7 @@ namespace SD_CUDA_NAMESPACE {
                     SWIGLU,
                     SITU,
                     GELU,
+                    HEAD_GATE,
                     SILU,
                     SIGMOID };
         struct Operation {
@@ -54,7 +55,9 @@ namespace SD_CUDA_NAMESPACE {
         }
 
         static bool vector_rms_input(const ggml_tensor* input, int64_t width) {
-            if (width != 1024 && width != 2048 && width != 4096) {
+            // Match ggml's single-float4-per-thread RMSNorm reduction, including zero lanes.
+            constexpr int vector_width = sizeof(float4) / sizeof(float);
+            if (width <= 0 || width % (logical_warp * vector_width) || width > reduction_threads * vector_width) {
                 return false;
             }
             size_t offset = 0;
@@ -62,7 +65,7 @@ namespace SD_CUDA_NAMESPACE {
                 offset += input->view_offs;
                 input = input->view_src;
             }
-            return (reinterpret_cast<uintptr_t>(input->data) + offset) % 16 == 0;
+            return (reinterpret_cast<uintptr_t>(input->data) + offset) % alignof(float4) == 0;
         }
 
         static bool describe(ggml_tensor* const* nodes, int count, Operation& op) {
@@ -78,7 +81,18 @@ namespace SD_CUDA_NAMESPACE {
                 return false;
             op.stride    = op.input->ne[0];
             op.up_stride = op.k;
-            if (count == 2 && first->op == GGML_OP_SCALE && value == first) {
+            if (count == 3 && first->op == GGML_OP_MUL && value == nodes[1] &&
+                value->op == GGML_OP_RESHAPE && value->src[0] == first && !value->view_offs) {
+                const auto* gates = first->src[1];
+                if (!f32(gates) || !ggml_are_same_shape(first, op.input) || gates->ne[0] != 1 ||
+                    gates->ne[1] != first->ne[1] || gates->ne[2] != first->ne[2] || gates->ne[3] != first->ne[3] ||
+                    op.k != first->ne[0] * first->ne[1] || op.rows != first->ne[2] * first->ne[3])
+                    return false;
+                op.kind      = HEAD_GATE;
+                op.up        = gates;
+                op.stride    = op.k;
+                op.up_stride = gates->ne[1];
+            } else if (count == 2 && first->op == GGML_OP_SCALE && value == first) {
                 op.kind  = SCALE;
                 op.scale = param_f32(first, 0);
                 op.bias  = param_f32(first, 1);
@@ -151,7 +165,7 @@ namespace SD_CUDA_NAMESPACE {
             if (op.group == 1 && (op.kind == SCALE || op.kind == NORM || op.kind == NORM_MOD))
                 return false;
             for (int i = 0; i < count - 1; ++i) {
-                if (!f32(nodes[i]) || !ggml_are_same_shape(nodes[i], value))
+                if (!f32(nodes[i]) || (op.kind != HEAD_GATE && !ggml_are_same_shape(nodes[i], value)))
                     return false;
                 for (const auto* input : {op.input, op.up, op.modulation, op.weight, op.shift, op.indices})
                     if (input == nodes[i])
@@ -172,8 +186,9 @@ namespace SD_CUDA_NAMESPACE {
             const bool unary_mul  = node->op == GGML_OP_UNARY && ggml_get_unary_op(node) != GGML_UNARY_OP_GELU;
             const bool affine_rms = node->op == GGML_OP_RMS_NORM && available >= 2 &&
                                     ggml_graph_node(g, first + 1)->op == GGML_OP_MUL;
-            const int count       = affine_rms ? 4 : node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_NORM || unary_mul ? 3
-                                                                                                                           : 2;
+            const bool three      = node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_NORM || node->op == GGML_OP_MUL || unary_mul;
+            const int count       = affine_rms ? 4 : three ? 3
+                                                           : 2;
             if (available < count)
                 return 0;
             ggml_tensor* nodes[4];
@@ -271,55 +286,62 @@ namespace SD_CUDA_NAMESPACE {
             const auto x = reinterpret_cast<uintptr_t>(a->data), y = reinterpret_cast<uintptr_t>(b->data);
             return x <= y ? y - x < ggml_nbytes(a) : x - y < ggml_nbytes(b);
         }
-        template <bool Rotate, bool Swiglu, bool Normalize, bool Scaled, bool Sigmoid, bool RMS, bool Modulate, bool Situ, bool Gelu, bool RMSVec>
+        template <Kind kind, bool rotate>
         static CUDAError launch_quantize(Plan& p, const Operation& op, int8_t* output, CUDAStream stream) {
-            constexpr bool warp = Scaled || RMS || (Modulate && !Normalize) || Gelu;
-            constexpr int extra = scratch_bytes(Normalize, RMS);
+            constexpr bool normalize = kind == NORM || kind == NORM_MOD;
+            constexpr bool modulate  = kind == MOD || kind == NORM_MOD;
+            constexpr bool rms       = kind == RMS_MOD || kind == RMS_MOD_VEC;
+            constexpr bool glu       = kind == SWIGLU || kind == SITU || kind == SILU || kind == SIGMOID;
+            constexpr bool warp      = kind == SCALE || rms || kind == MOD || kind == GELU || kind == HEAD_GATE;
+            constexpr int extra      = scratch_bytes(normalize, rms);
+            auto kernel              = quantize<glu, false, normalize, kind == SCALE, warp, float, kind == SIGMOID, rms,
+                                                modulate, kind == SITU, kind == GELU, kind == RMS_MOD_VEC, rotate, kind == HEAD_GATE>;
             if (!p.configured) {
-                auto status = cuda_set_shared_memory(quantize<Swiglu, false, Normalize, Scaled, warp, float, Sigmoid, RMS, Modulate, Situ, Gelu, RMSVec, Rotate>,
-                                                     int(p.device.shared_memory - extra));
+                auto status = cuda_set_shared_memory(kernel, int(p.device.shared_memory - extra));
                 if (status != cuda_success)
                     return status;
                 p.configured = true;
             }
             constexpr int medium_threads = 256;
             constexpr int large_threads  = 512;
-            constexpr int max_threads    = 1024;
+            constexpr int max_threads    = reduction_threads;
             int threads                  = medium_threads;
-            if constexpr (Normalize) {
+            if constexpr (normalize) {
                 threads = max_threads;
-            } else if constexpr (RMS) {
+            } else if constexpr (rms) {
                 if (op.k <= 1024)
                     threads = 128;
                 else if (op.k > 6144)
                     threads = op.k <= 8192 ? large_threads : max_threads;
 #if defined(SD_CUDA_VENDOR_HIP)
                 // Keep at most two H256 groups per wave before moving to the next block size.
-                if constexpr (Rotate && !RMSVec) {
+                if constexpr (rotate && kind != RMS_MOD_VEC) {
                     constexpr int groups_per_wave = 2;
                     constexpr int capacity        = groups_per_wave * (medium_threads / logical_warp) * rotation_group;
                     if (p.device.warp_size == logical_warp && threads == medium_threads && op.k > capacity)
                         threads = large_threads;
                 }
 #endif
-            } else if (Situ ? op.k >= 8192 : (Gelu || (Swiglu && !Sigmoid)) && op.k >= 16384) {
+            } else if constexpr (kind == GELU) {
+                threads = gelu_threads(op.k);
+            } else if (kind == SITU ? op.k >= 8192 : glu && kind != SIGMOID && op.k >= 16384) {
                 threads = large_threads;
             }
             const int64_t padded = padded_rows(op.rows);
             auto data            = [](const ggml_tensor* t) { return t ? static_cast<const float*>(t->data) : nullptr; };
-            quantize<Swiglu, false, Normalize, Scaled, warp, float, Sigmoid, RMS, Modulate, Situ, Gelu, RMSVec, Rotate><<<unsigned(op.rows), threads, size_t(op.k) * sizeof(float), stream>>>(
+            kernel<<<unsigned(op.rows), threads, size_t(op.k) * sizeof(float), stream>>>(
                 data(op.input) + op.gate_offset, output, reinterpret_cast<float*>(output + op.k * padded), op.k, op.rows, op.k,
                 op.up ? data(op.up) + op.up_offset : nullptr, op.stride, op.up_stride, nullptr, nullptr, data(op.modulation), op.eps, op.scale, op.bias, data(op.weight), data(op.shift),
                 op.indices ? static_cast<const int32_t*>(op.indices->data) : nullptr, op.indices ? op.modulation->nb[1] / sizeof(float) : 0);
             return cuda_last_error();
         }
-        template <bool Swiglu = false, bool Normalize = false, bool Scaled = false, bool Sigmoid = false, bool RMS = false, bool Modulate = false, bool Situ = false, bool Gelu = false, bool RMSVec = false>
+        template <Kind kind>
         static CUDAError launch(Plan& p, const Operation& op, int8_t* output, CUDAStream stream) {
-            if constexpr (Swiglu || RMS || (Modulate && !Normalize) || Gelu) {
+            if constexpr (kind != SCALE && kind != NORM && kind != NORM_MOD) {
                 if (op.group == 1)
-                    return launch_quantize<false, Swiglu, Normalize, Scaled, Sigmoid, RMS, Modulate, Situ, Gelu, RMSVec>(p, op, output, stream);
+                    return launch_quantize<kind, false>(p, op, output, stream);
             }
-            return launch_quantize<true, Swiglu, Normalize, Scaled, Sigmoid, RMS, Modulate, Situ, Gelu, RMSVec>(p, op, output, stream);
+            return launch_quantize<kind, true>(p, op, output, stream);
         }
         static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*) {
             auto& plan     = *static_cast<Plan*>(state);
@@ -339,35 +361,40 @@ namespace SD_CUDA_NAMESPACE {
             CUDAError error;
             switch (op.kind) {
                 case SCALE:
-                    error = launch<false, false, true>(plan, op, output, stream);
+                    error = launch<SCALE>(plan, op, output, stream);
                     break;
                 case NORM:
-                    error = launch<false, true>(plan, op, output, stream);
+                    error = launch<NORM>(plan, op, output, stream);
                     break;
                 case NORM_MOD:
-                    error = launch<false, true, false, false, false, true>(plan, op, output, stream);
+                    error = launch<NORM_MOD>(plan, op, output, stream);
                     break;
                 case RMS_MOD:
-                    error = launch<false, false, false, false, true>(plan, op, output, stream);
+                    error = launch<RMS_MOD>(plan, op, output, stream);
                     break;
                 case RMS_MOD_VEC:
-                    error = launch<false, false, false, false, true, false, false, false, true>(plan, op, output, stream);
+                    error = launch<RMS_MOD_VEC>(plan, op, output, stream);
                     break;
                 case MOD:
-                    error = launch<false, false, false, false, false, true>(plan, op, output, stream);
+                    error = launch<MOD>(plan, op, output, stream);
                     break;
                 case SWIGLU:
+                    error = launch<SWIGLU>(plan, op, output, stream);
+                    break;
                 case SILU:
-                    error = launch<true>(plan, op, output, stream);
+                    error = launch<SILU>(plan, op, output, stream);
                     break;
                 case SITU:
-                    error = launch<true, false, false, false, false, false, true>(plan, op, output, stream);
+                    error = launch<SITU>(plan, op, output, stream);
                     break;
                 case GELU:
-                    error = launch<false, false, false, false, false, false, false, true>(plan, op, output, stream);
+                    error = launch<GELU>(plan, op, output, stream);
+                    break;
+                case HEAD_GATE:
+                    error = launch<HEAD_GATE>(plan, op, output, stream);
                     break;
                 case SIGMOID:
-                    error = launch<true, false, false, true>(plan, op, output, stream);
+                    error = launch<SIGMOID>(plan, op, output, stream);
                     break;
                 default:
                     return GGML_STATUS_FAILED;
@@ -379,7 +406,7 @@ namespace SD_CUDA_NAMESPACE {
     }
 
     void register_convrot(ggml_backend_dev_t device) {
-        for (auto op : {GGML_OP_SCALE, GGML_OP_NORM, GGML_OP_RMS_NORM, GGML_OP_GLU, GGML_OP_UNARY, GGML_OP_CUSTOM}) {
+        for (auto op : {GGML_OP_SCALE, GGML_OP_NORM, GGML_OP_RMS_NORM, GGML_OP_GLU, GGML_OP_UNARY, GGML_OP_CUSTOM, GGML_OP_MUL}) {
             ggml_ext_kernel_desc desc = {};
             desc.abi_version          = GGML_EXT_ABI_VERSION;
             const std::string name    = std::string("sd.convrot_fusion.") + ggml_op_name(op) + "." SD_CUDA_NAME ".v1";
