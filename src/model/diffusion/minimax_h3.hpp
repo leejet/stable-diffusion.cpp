@@ -39,6 +39,7 @@ namespace MiniMaxH3 {
         int patch_t                      = 1;
         int patch_h                      = 2;
         int patch_w                      = 2;
+        bool has_vsa                     = false;
         float norm_eps                   = 1e-5f;
         float qk_norm_eps                = 1e-5f;
         float final_norm_eps             = 1e-5f;
@@ -80,6 +81,7 @@ namespace MiniMaxH3 {
             }
             config.num_layers               = count_blocks(tensors, prefix + ".blocks.");
             config.token_refiner_num_layers = count_blocks(tensors, prefix + ".token_refiner.blocks.");
+            config.has_vsa                  = find("blocks.0.attn.to_gate_compress.weight") != nullptr;
             if (const auto* weight = find("blocks.0.attn.q_norm.weight")) {
                 config.attention_head_dim = weight->ne[0];
             }
@@ -176,6 +178,12 @@ namespace MiniMaxH3 {
         return ggml_concat(ctx, rotated, tail, 0);
     }
 
+    struct VSALayout {
+        ggml_tensor* order = nullptr;
+        int prefix_tiles   = 0;
+        int keep           = 0;
+    };
+
     struct Attention : public GGMLBlock {
         int64_t heads;
         int64_t head_dim;
@@ -183,18 +191,23 @@ namespace MiniMaxH3 {
         Attention(int64_t hidden_size,
                   int64_t heads,
                   int64_t head_dim,
-                  float eps)
+                  float eps,
+                  bool has_vsa = false)
             : heads(heads), head_dim(head_dim) {
             int64_t inner      = heads * head_dim;
             blocks["qkv_proj"] = std::make_shared<Linear>(hidden_size, inner * 3, false);
             blocks["q_norm"]   = std::make_shared<RMSNorm>(head_dim, eps);
             blocks["k_norm"]   = std::make_shared<RMSNorm>(head_dim, eps);
             blocks["out_proj"] = std::make_shared<Linear>(inner, hidden_size, false);
+            if (has_vsa) {
+                blocks["to_gate_compress"] = std::make_shared<Linear>(hidden_size, inner, false);
+            }
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
-                             ggml_tensor* pe = nullptr) {
+                             ggml_tensor* pe = nullptr,
+                             VSALayout vsa   = {}) {
             auto qkv_proj = std::dynamic_pointer_cast<Linear>(blocks["qkv_proj"]);
             auto q_norm   = std::dynamic_pointer_cast<RMSNorm>(blocks["q_norm"]);
             auto k_norm   = std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"]);
@@ -214,6 +227,17 @@ namespace MiniMaxH3 {
             } else {
                 q = attention_layout(ctx->ggml_ctx, q);
                 k = attention_layout(ctx->ggml_ctx, k);
+            }
+            if (vsa.order) {
+                auto gate_proj = std::dynamic_pointer_cast<Linear>(blocks.at("to_gate_compress"));
+                auto gate      = ggml_reshape_3d(ctx->ggml_ctx, gate_proj->forward(ctx, x), head_dim, heads, sequence);
+                auto sparse    = ggml_vsa(ctx->ggml_ctx, q, k,
+                                          ggml_permute(ctx->ggml_ctx, v, 0, 2, 1, 3),
+                                          ggml_permute(ctx->ggml_ctx, gate, 0, 2, 1, 3),
+                                          vsa.order, vsa.prefix_tiles, vsa.keep);
+                if (ggml_backend_supports_op(ctx->backend, sparse)) {
+                    return out_proj->forward(ctx, ggml_reshape_2d(ctx->ggml_ctx, sparse, heads * head_dim, sequence));
+                }
             }
             auto out = ggml_ext_attention_ext(ctx->ggml_ctx,
                                               ctx->backend,
@@ -390,7 +414,7 @@ namespace MiniMaxH3 {
             blocks["attn"]       = std::make_shared<Attention>(config.hidden_size,
                                                          config.num_attention_heads,
                                                          config.attention_head_dim,
-                                                         config.qk_norm_eps);
+                                                         config.qk_norm_eps, config.has_vsa);
             blocks["mlp"]        = std::make_shared<MLP>(config.hidden_size,
                                                   config.ffn_hidden_size);
             blocks["adaln_proj"] = std::make_shared<AdaLayerNormModulation>(config.time_embed_dim,
@@ -405,7 +429,8 @@ namespace MiniMaxH3 {
                              ggml_tensor* x,
                              ggml_tensor* t_emb,
                              const std::vector<TokenModulationSpan>& segments,
-                             ggml_tensor* pe) {
+                             ggml_tensor* pe,
+                             VSALayout vsa) {
             auto norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
             auto norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
             auto attn  = std::dynamic_pointer_cast<Attention>(blocks["attn"]);
@@ -424,7 +449,7 @@ namespace MiniMaxH3 {
                                        1);
             x      = gated_residual_segments(ctx->ggml_ctx,
                                              x,
-                                             attn->forward(ctx, h, pe),
+                                             attn->forward(ctx, h, pe, vsa),
                                              mods,
                                              segments,
                                              config.hidden_size,
@@ -589,7 +614,8 @@ namespace MiniMaxH3 {
                                                       const std::vector<TokenModulationSpan>& segments,
                                                       const std::vector<SequenceSegment>& sequence_segments,
                                                       const TokenModulationSpan& video_segment,
-                                                      const TokenModulationSpan& audio_segment) {
+                                                      const TokenModulationSpan& audio_segment,
+                                                      VSALayout vsa) {
             auto video_proj = std::dynamic_pointer_cast<Linear>(blocks["video_patch_proj"]);
             auto audio_proj = std::dynamic_pointer_cast<Linear>(blocks["audio_patch_proj"]);
 
@@ -684,7 +710,7 @@ namespace MiniMaxH3 {
             auto pe    = build_rope(ctx, position_ids);
             for (int64_t i = 0; i < config.num_layers; ++i) {
                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
-                h          = block->forward(ctx, h, t_emb, segments, pe);
+                h          = block->forward(ctx, h, t_emb, segments, pe, vsa);
                 sd::ggml_graph_cut::mark_graph_cut(h,
                                                    "minimax_h3.blocks." + std::to_string(i),
                                                    "hidden_states");
@@ -788,7 +814,7 @@ namespace MiniMaxH3 {
         int64_t run_start = 0;
         int current_tag   = text_tags.empty() ? 1 : text_tags[0];
         for (int64_t i = 1; i <= text_len; ++i) {
-            int tag = i < text_len && !text_tags.empty() ? text_tags[i] : -1;
+            int tag = i < text_len && !text_tags.empty() ? text_tags[i] : current_tag;
             if (i == text_len || tag != current_tag) {
                 layout.segments.push_back({run_start,
                                            i,
@@ -951,6 +977,7 @@ namespace MiniMaxH3 {
         sd::Tensor<float> video_input_cache;
         sd::Tensor<float> audio_input_cache;
         sd::Tensor<float> position_input_cache;
+        sd::Tensor<int32_t> vsa_order;
         sd::Tensor<float> timestep_feature_input_cache;
         sd::Tensor<int32_t> curve_index_input_cache;
         sd::Tensor<int32_t> curve_upper_index_input_cache;
@@ -968,6 +995,42 @@ namespace MiniMaxH3 {
 
         std::string get_desc() override {
             return "minimax_h3";
+        }
+
+        VSALayout make_vsa_layout(const PackedSequenceLayout& layout, int width, int height, int frames) {
+            // Keep the modalities in separate dense prefix tiles. The generated
+            // video follows them in 4x4x4 tiles, with padding only at tile ends.
+            constexpr int side = 4;
+            constexpr int tile = side * side * side;
+            std::vector<int32_t> order;
+            for (const auto& seg : layout.sequence_segments) {
+                if (seg.kind == SequenceKind::TARGET_VIDEO) {
+                    break;
+                }
+                for (int64_t i = seg.start; i < seg.end; ++i) {
+                    order.push_back(i);
+                }
+                order.resize(GGML_PAD(order.size(), tile), -1);
+            }
+            const int prefix = order.size() / tile;
+            for (int t = 0; t < frames; t += side) {
+                for (int y = 0; y < height; y += side) {
+                    for (int x = 0; x < width; x += side) {
+                        for (int f = t; f < std::min(t + side, frames); ++f) {
+                            for (int r = y; r < std::min(y + side, height); ++r) {
+                                for (int col = x; col < std::min(x + side, width); ++col) {
+                                    order.push_back(layout.video_segment.start + (f * height + r) * width + col);
+                                }
+                            }
+                        }
+                        order.resize(GGML_PAD(order.size(), tile), -1);
+                    }
+                }
+            }
+            const int tiles = order.size() / tile;
+            vsa_order       = sd::Tensor<int32_t>({tile, tiles}, std::move(order));
+            // FastH3 DataFree retains 10% of video tiles in addition to the prefix.
+            return {make_input(vsa_order), prefix, (tiles - prefix + 9) / 10};
         }
 
         void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors,
@@ -1113,6 +1176,11 @@ namespace MiniMaxH3 {
                 timestep_features = make_input(timestep_feature_input_cache);
             }
 
+            VSALayout vsa;
+            if (config.has_vsa && flash_attn_enabled) {
+                vsa = make_vsa_layout(layout, video->ne[0] / config.patch_w,
+                                      video->ne[1] / config.patch_h, video->ne[2] / config.patch_t);
+            }
             auto runner_ctx = get_context();
             auto output     = model.forward(&runner_ctx,
                                             video,
@@ -1128,7 +1196,8 @@ namespace MiniMaxH3 {
                                             layout.segments,
                                             layout.sequence_segments,
                                             layout.video_segment,
-                                            layout.audio_segment);
+                                            layout.audio_segment,
+                                            vsa);
             // Convert the model's audio velocity to d(c_a) / d(sigma_v).
             output.second = ggml_add(compute_ctx,
                                      ggml_ext_scale(compute_ctx, audio, 1.f - audio_scale),
