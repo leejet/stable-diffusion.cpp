@@ -1,7 +1,9 @@
 #include "routes.h"
 
 #include <algorithm>
+#include <charconv>
 #include <ctime>
+#include <optional>
 #include <regex>
 
 #include "common/common.h"
@@ -18,6 +20,35 @@ static std::string extract_and_remove_sd_cpp_extra_args(std::string& text) {
         text      = std::regex_replace(text, re, "");
     }
     return extracted;
+}
+
+static bool parse_int_strict(const std::string& text, int& value) {
+    const char* end   = text.data() + text.size();
+    int parsed        = 0;
+    const auto result = std::from_chars(text.data(), end, parsed);
+    if (result.ec != std::errc{} || result.ptr != end) {
+        return false;
+    }
+    value = parsed;
+    return true;
+}
+
+static bool parse_size_field(const std::string& size, std::optional<int>& width, std::optional<int>& height) {
+    if (size.empty() || size == "auto") {
+        return true;
+    }
+    const auto pos    = size.find('x');
+    int parsed_width  = 0;
+    int parsed_height = 0;
+    if (pos == std::string::npos ||
+        !parse_int_strict(size.substr(0, pos), parsed_width) ||
+        !parse_int_strict(size.substr(pos + 1), parsed_height) ||
+        parsed_width <= 0 || parsed_height <= 0) {
+        return false;
+    }
+    width  = parsed_width;
+    height = parsed_height;
+    return true;
 }
 
 static bool build_openai_generation_request(const httplib::Request& req,
@@ -37,15 +68,9 @@ static bool build_openai_generation_request(const httplib::Request& req,
     int output_compression    = j.value("output_compression", 100);
     auto width                = runtime.default_gen_params->width;
     auto height               = runtime.default_gen_params->height;
-    if (!size.empty()) {
-        auto pos = size.find('x');
-        if (pos != std::string::npos) {
-            try {
-                width  = std::stoi(size.substr(0, pos));
-                height = std::stoi(size.substr(pos + 1));
-            } catch (...) {
-            }
-        }
+    if (!parse_size_field(size, width, height)) {
+        error_message = "invalid size";
+        return false;
     }
 
     if (prompt.empty()) {
@@ -111,36 +136,30 @@ static bool build_openai_edit_request(const httplib::Request& req,
         mask_bytes.assign(file.content.begin(), file.content.end());
     }
 
-    int n = 1;
-    if (req.form.has_field("n")) {
-        try {
-            n = std::stoi(req.form.get_field("n"));
-        } catch (...) {
-        }
+    int n                     = 1;
+    const std::string n_field = req.form.get_field("n");
+    if (!n_field.empty() && !parse_int_strict(n_field, n)) {
+        error_message = "invalid n";
+        return false;
     }
 
     std::string size = req.form.get_field("size");
     auto width       = runtime.default_gen_params->width;
     auto height      = runtime.default_gen_params->height;
-    if (!size.empty()) {
-        auto pos = size.find('x');
-        if (pos != std::string::npos) {
-            try {
-                width  = std::stoi(size.substr(0, pos));
-                height = std::stoi(size.substr(pos + 1));
-            } catch (...) {
-            }
-        }
+    if (!parse_size_field(size, width, height)) {
+        error_message = "invalid size";
+        return false;
     }
 
     std::string output_format = req.form.has_field("output_format")
                                     ? req.form.get_field("output_format")
                                     : "png";
 
-    int output_compression = 100;
-    try {
-        output_compression = std::stoi(req.form.get_field("output_compression"));
-    } catch (...) {
+    int output_compression                     = 100;
+    const std::string output_compression_field = req.form.get_field("output_compression");
+    if (!output_compression_field.empty() && !parse_int_strict(output_compression_field, output_compression)) {
+        error_message = "invalid output_compression";
+        return false;
     }
 
     request.gen_params = *runtime.default_gen_params;
