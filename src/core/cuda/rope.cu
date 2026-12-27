@@ -1,6 +1,7 @@
 #include "core/cuda/rope.h"
 #include "core/ggml_extensions.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -40,76 +41,75 @@ namespace SD_CUDA_NAMESPACE {
         }
     }
 
-    template <int D, bool interleaved, typename T, bool affine = true, int HiddenDim = 0, bool vector_norm = false>
-    static __global__ __launch_bounds__(HiddenDim > 4096 ? 256 : HiddenDim ? HiddenDim / 4
-                                                                           : 128) void rms_norm_mul_rope_apply_fused(const float* x,
-                                                                                                                     const float* weight,
-                                                                                                                     const float* pe,
-                                                                                                                     T* dst,
-                                                                                                                     int64_t heads,
-                                                                                                                     int64_t tokens,
-                                                                                                                     int64_t rows,
-                                                                                                                     int64_t nb1,
-                                                                                                                     int64_t nb2,
-                                                                                                                     int64_t nb3,
-                                                                                                                     int rot_half,
-                                                                                                                     float eps,
-                                                                                                                     float output_scale,
-                                                                                                                     float* query_scales = nullptr) {
-        constexpr bool quantize_query   = std::is_same<T, int8_t>::value;
-        const int lane                  = threadIdx.x;
-        const int64_t head_count        = HiddenDim > 0 ? HiddenDim / D : heads;
-        constexpr bool shared_positions = HiddenDim == 5120;
-        constexpr int physical_warps    = shared_positions ? 8 : HiddenDim / 128;
-        int64_t first                   = int64_t(blockIdx.x) * blockDim.y + threadIdx.y;
-        int64_t end                     = first + 1;
-        float scale                     = 1.0f;
+    // Native vector RMSNorm reduces a float4 per thread, then at most one warp of partial sums.
+    constexpr int norm_warp        = 32;
+    constexpr int norm_vector      = sizeof(float4) / sizeof(float);
+    constexpr int norm_warp_width  = norm_warp * norm_vector;
+    constexpr int norm_threads     = norm_warp * norm_warp;
+    constexpr int norm_block_width = norm_threads * norm_vector;
+
+    template <int D, bool interleaved, typename T, bool affine = true, bool hidden = false, bool vector_norm = false>
+    static __global__ __launch_bounds__(hidden ? norm_threads : 128) void rms_norm_mul_rope_apply_fused(const float* x,
+                                                                                                        const float* weight,
+                                                                                                        const float* pe,
+                                                                                                        T* dst,
+                                                                                                        int64_t heads,
+                                                                                                        int64_t tokens,
+                                                                                                        int64_t rows,
+                                                                                                        int64_t nb1,
+                                                                                                        int64_t nb2,
+                                                                                                        int64_t nb3,
+                                                                                                        int rot_half,
+                                                                                                        float eps,
+                                                                                                        float output_scale,
+                                                                                                        float* query_scales   = nullptr,
+                                                                                                        bool shared_positions = false) {
+        constexpr bool quantize_query = std::is_same<T, int8_t>::value;
+        const int lane                = threadIdx.x;
+        int64_t first                 = int64_t(blockIdx.x) * blockDim.y + threadIdx.y;
+        int64_t end                   = first + 1;
+        float scale                   = 1.0f;
         if constexpr (quantize_query) {
             // Sage's per-thread Q scale covers tokens g, g+8, g+16, g+24 in each tile.
             const int token = blockIdx.x / 8 * 32 + blockIdx.x % 8 + threadIdx.y * 8;
             first           = int64_t(token) * heads + blockIdx.y;
             end             = first + (token < tokens);
-        } else if constexpr (HiddenDim > 0) {
-            constexpr int threads = HiddenDim > 4096 ? 1024 : HiddenDim / 4;
-            constexpr int warps   = threads / 32;
-            __shared__ float warp_sums[warps];
-            const auto* row = reinterpret_cast<const float4*>(x) + int64_t(blockIdx.x) * (HiddenDim / 4);
-            // Match the native vectorized RMSNorm reduction, even when several virtual warps share one physical warp.
-            for (int warp = threadIdx.y; warp < warps; warp += physical_warps) {
-                const int tid  = warp * 32 + lane;
-                const float4 v = row[tid];
-                float sum      = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-                if constexpr (HiddenDim > 4096) {
-                    if (tid + threads < HiddenDim / 4) {
-                        const float4 tail = row[tid + threads];
-                        sum += tail.x * tail.x + tail.y * tail.y + tail.z * tail.z + tail.w * tail.w;
-                    }
-                }
+        } else if constexpr (hidden) {
+            __shared__ float warp_sums[norm_warp];
+            const int width = int(heads) * D;
+            const int warps = width > norm_block_width ? norm_warp : width / norm_warp_width;
+            const auto* row = reinterpret_cast<const float4*>(x + int64_t(blockIdx.x) * width);
+            // Keep the native reduction tree when one physical warp handles several partial sums.
+            for (int warp = threadIdx.y; warp < warps; warp += blockDim.y) {
+                const int tid = warp * norm_warp + lane;
+                float sum     = sum_squares(row[tid]);
+                if (tid + norm_threads < width / norm_vector)
+                    sum += sum_squares(row[tid + norm_threads]);
                 sum = sd_warp_sum(sum);
-                if (lane == 0) {
+                if (lane == 0)
                     warp_sums[warp] = sum;
-                }
             }
             __syncthreads();
-            scale = rsqrtf(sd_warp_sum(lane < warps ? warp_sums[lane] : 0.f) / HiddenDim + eps);
-            first = int64_t(blockIdx.x) * head_count + threadIdx.y;
-            end   = (int64_t(blockIdx.x) + 1) * head_count;
+            scale = rsqrtf(sd_warp_sum(lane < warps ? warp_sums[lane] : 0.f) / float(width) + eps);
+            first = threadIdx.y;
+            end   = heads;
         } else if (first >= rows) {
             return;
         }
         [[maybe_unused]] float query[D / 32] = {};
-        for (int64_t row = first; row < end; row += HiddenDim > 0 ? physical_warps : 1) {
-            const int64_t head      = row % head_count;
-            const int64_t token     = HiddenDim > 0 ? int64_t(blockIdx.x) : (row / heads) % tokens;
-            const int64_t batch     = HiddenDim > 0 ? 0 : row / (heads * tokens);
+        for (int64_t row = first; row < end; row += hidden ? blockDim.y : 1) {
+            const int64_t head      = hidden ? row : row % heads;
+            const int64_t token     = hidden ? int64_t(blockIdx.x) : (row / heads) % tokens;
+            const int64_t batch     = hidden ? 0 : row / (heads * tokens);
             const float* x_row      = x + head * nb1 + token * nb2 + batch * nb3;
-            const float* weight_row = HiddenDim > 0 ? weight + head * D : weight;
-            const int64_t position  = HiddenDim > 0 && !shared_positions ? row : token;
-            const int64_t out_row   = HiddenDim > 0 && !shared_positions && std::is_same<T, float>::value
-                                          ? row
+            const float* weight_row = hidden ? weight + head * D : weight;
+            const int64_t position  = hidden && !shared_positions ? token * heads + head : token;
+            const int64_t out_row   = hidden && !shared_positions && std::is_same<T, float>::value
+                                          ? position
                                           : (batch * heads + head) * tokens + token;
             [[maybe_unused]] T* out = dst + out_row * D;
-            float v[D / 32], sums[8] = {};
+            float v[D / 32];
+            [[maybe_unused]] float sums[8] = {};
             if constexpr (vector_norm) {
                 // Keep the same four-channel partial sums and warp reduction as native RMSNorm.
                 float sum = 0.f;
@@ -122,11 +122,11 @@ namespace SD_CUDA_NAMESPACE {
 #pragma unroll
             for (int j = 0; j < D / 32; ++j) {
                 v[j] = x_row[j * 32 + lane];
-                if constexpr (HiddenDim == 0 && !vector_norm) {
+                if constexpr (!hidden && !vector_norm) {
                     sums[j] = sd_warp_sum(__fmul_rn(v[j], v[j]));
                 }
             }
-            if constexpr (HiddenDim == 0 && !vector_norm) {
+            if constexpr (!hidden && !vector_norm) {
                 // Preserve the 256-thread RMSNorm kernel's reduction tree, including inactive warps.
                 const float sum = __fadd_rn(
                     __fadd_rn(__fadd_rn(sums[0], sums[4]), __fadd_rn(sums[2], sums[6])),
@@ -332,11 +332,11 @@ namespace SD_CUDA_NAMESPACE {
         const auto* x               = norm->src[0];
         const auto* weight          = mul->src[1];
         const auto* pe              = rope->src[1];
-        const bool shared_positions = x && x->ne[0] == 5120 && reshape->ne[0] == 128 &&
-                                      reshape->ne[1] == 40 && reshape->ne[2] == ggml_nrows(x);
+        const bool shared_positions = x && reshape->ne[1] > 1 && reshape->ne[2] == ggml_nrows(x) &&
+                                      reshape->ne[0] * reshape->ne[1] == x->ne[0];
         return x && weight && weight != norm && x->type == GGML_TYPE_F32 && norm->type == GGML_TYPE_F32 &&
                weight->type == GGML_TYPE_F32 && ggml_nelements(weight) == x->ne[0] && weight->ne[0] == x->ne[0] &&
-               (x->ne[0] == 2048 || x->ne[0] == 4096 || shared_positions) &&
+               x->ne[0] > 0 && x->ne[0] % norm_warp_width == 0 && x->ne[0] <= 2 * norm_block_width &&
                ggml_nrows(x) <= INT_MAX &&
                ggml_are_same_shape(x, norm) && ggml_are_same_shape(x, mul) &&
                (reshape->ne[1] == 1 || shared_positions) && reshape->ne[3] == 1 &&
@@ -344,40 +344,33 @@ namespace SD_CUDA_NAMESPACE {
                pe->ne[2] == reshape->ne[0] / 2 && ggml_is_contiguous(pe) &&
                ggml_is_contiguous(reshape) && ggml_is_contiguous(x) && ggml_is_contiguous(weight) &&
                hidden_rope_aligned(x) && hidden_rope_aligned(weight) &&
-               pe->view_offs % 16 == 0 && reinterpret_cast<uintptr_t>(pe->data) % 16 == 0;
+               hidden_rope_aligned(pe);
     }
 
-    template <int HiddenDim, int HeadDim, typename T>
+    template <int HeadDim, typename T>
     static void hidden_rope_launch(CUDAStream stream, ggml_tensor* const* nodes, T* output, float scale) {
-        const auto* x       = nodes[0]->src[0];
-        const auto* weight  = nodes[1]->src[1];
-        const auto* pe      = nodes[3]->src[1];
-        const auto tokens   = ggml_nrows(x);
-        constexpr int heads = HiddenDim / HeadDim;
-        auto kernel         = rope_interleaved(nodes[3])
-                                  ? rms_norm_mul_rope_apply_fused<HeadDim, true, T, true, HiddenDim>
-                                  : rms_norm_mul_rope_apply_fused<HeadDim, false, T, true, HiddenDim>;
-        constexpr int warps = HiddenDim > 4096 ? 8 : HiddenDim / 128;
-        kernel<<<static_cast<unsigned>(tokens), dim3(32, warps), 0, stream>>>(
+        const auto* x                   = nodes[0]->src[0];
+        const auto* weight              = nodes[1]->src[1];
+        const auto* pe                  = nodes[3]->src[1];
+        const auto tokens               = ggml_nrows(x);
+        const auto heads                = x->ne[0] / HeadDim;
+        auto kernel                     = rope_interleaved(nodes[3]) ? rms_norm_mul_rope_apply_fused<HeadDim, true, T, true, true>
+                                                                     : rms_norm_mul_rope_apply_fused<HeadDim, false, T, true, true>;
+        const bool shared_positions     = nodes[2]->ne[1] > 1;
+        constexpr int shared_half_warps = 8;
+        const int max_warps             = shared_positions && std::is_same<T, half>::value ? shared_half_warps : norm_warp;
+        const int warps                 = std::min(max_warps, int(x->ne[0]) / norm_warp_width);
+        kernel<<<static_cast<unsigned>(tokens), dim3(norm_warp, warps), 0, stream>>>(
             static_cast<const float*>(x->data), static_cast<const float*>(weight->data), static_cast<const float*>(pe->data), output,
-            heads, tokens, tokens * heads, HeadDim, HiddenDim, 0, HeadDim / 2, param_f32(nodes[0], 0), scale, nullptr);
+            heads, tokens, tokens * heads, HeadDim, x->ne[0], 0, HeadDim / 2, param_f32(nodes[0], 0), scale, nullptr, shared_positions);
     }
 
     template <typename T>
     static CUDAError hidden_rope_launch(CUDAStream stream, ggml_tensor* const* nodes, T* output, float scale) {
-        const auto dim      = nodes[0]->ne[0];
-        const auto head_dim = nodes[3]->ne[0];
-        if (dim == 5120) {
-            hidden_rope_launch<5120, 128>(stream, nodes, output, scale);
-        } else if (dim == 4096 && head_dim == 128) {
-            hidden_rope_launch<4096, 128>(stream, nodes, output, scale);
-        } else if (dim == 4096) {
-            hidden_rope_launch<4096, 64>(stream, nodes, output, scale);
-        } else if (head_dim == 128) {
-            hidden_rope_launch<2048, 128>(stream, nodes, output, scale);
-        } else {
-            hidden_rope_launch<2048, 64>(stream, nodes, output, scale);
-        }
+        if (nodes[3]->ne[0] == 128)
+            hidden_rope_launch<128>(stream, nodes, output, scale);
+        else
+            hidden_rope_launch<64>(stream, nodes, output, scale);
         return cuda_last_error();
     }
 
@@ -463,6 +456,148 @@ namespace SD_CUDA_NAMESPACE {
     }
 
 #if defined(SD_CUDA_VENDOR_CUDA)
+    struct HiddenQK {
+        const float* q;
+        const float* k;
+        const float* qw;
+        const float* kw;
+        const float4* pe;
+        float q_eps;
+        float k_eps;
+        int width;
+        int tokens;
+    };
+
+    constexpr int pair_width        = 2 * norm_vector;
+    constexpr int pair_threads      = norm_block_width / pair_width;
+    constexpr int sage_query_groups = 8;
+    constexpr int sage_group_tokens = 4;
+
+    template <int D>
+    static __device__ __forceinline__ float hidden_pair_sum(float4 x, float4 y) {
+        constexpr int lanes = D / pair_width;
+        static_assert(D == norm_warp_width || D * 2 == norm_warp_width);
+        float a = sum_squares(x);
+        float b = sum_squares(y);
+        // Native RMSNorm first pairs channels half a warp apart, across two heads for D=64.
+        if constexpr (D * 2 == norm_warp_width) {
+            a = __fadd_rn(a, cuda_shuffle_xor(a, lanes));
+            b = __fadd_rn(b, cuda_shuffle_xor(b, lanes));
+        }
+        return sd_warp_sum<lanes>(__fadd_rn(a, b));
+    }
+
+    static __device__ __forceinline__ float4 hidden_affine(float4 x, float4 w, float scale) {
+        return make_float4(scale * x.x * w.x, scale * x.y * w.y, scale * x.z * w.z, scale * x.w * w.w);
+    }
+
+    template <int D>
+    static __global__ __launch_bounds__(pair_threads) void sage_hidden_qk(HiddenQK p, int8_t* q, float* scales, float* k) {
+        constexpr int lanes         = D / pair_width;
+        constexpr int partial_lanes = norm_warp_width / pair_width;
+        const int tid               = threadIdx.x;
+        const int head              = tid / lanes;
+        const int lane              = tid % lanes;
+        const int col               = head * D + lane * norm_vector;
+        const int first             = blockIdx.x / sage_query_groups * (sage_query_groups * sage_group_tokens) + blockIdx.x % sage_query_groups;
+        const int count             = p.width / norm_warp_width;
+        const auto qw               = *reinterpret_cast<const float4*>(p.qw + col);
+        const auto qw2              = *reinterpret_cast<const float4*>(p.qw + col + D / 2);
+        const auto kw               = *reinterpret_cast<const float4*>(p.kw + col);
+        const auto kw2              = *reinterpret_cast<const float4*>(p.kw + col + D / 2);
+        float4 qa[sage_group_tokens], qb[sage_group_tokens], ka[sage_group_tokens], kb[sage_group_tokens];
+        __shared__ float qs[sage_group_tokens][norm_warp], ks[sage_group_tokens][norm_warp];
+#pragma unroll
+        for (int j = 0; j < sage_group_tokens; j++) {
+            const int token = first + j * sage_query_groups;
+            const int off   = token * p.width + col;
+            qa[j]           = token < p.tokens ? *reinterpret_cast<const float4*>(p.q + off) : float4{};
+            qb[j]           = token < p.tokens ? *reinterpret_cast<const float4*>(p.q + off + D / 2) : float4{};
+            ka[j]           = token < p.tokens ? *reinterpret_cast<const float4*>(p.k + off) : float4{};
+            kb[j]           = token < p.tokens ? *reinterpret_cast<const float4*>(p.k + off + D / 2) : float4{};
+            const float a   = hidden_pair_sum<D>(qa[j], qb[j]);
+            const float b   = hidden_pair_sum<D>(ka[j], kb[j]);
+            if (tid % partial_lanes == 0) {
+                qs[j][tid / partial_lanes] = a;
+                ks[j][tid / partial_lanes] = b;
+            }
+        }
+        __syncthreads();
+        float query[sage_group_tokens][2][norm_vector];
+        float peak = 0.f;
+#pragma unroll
+        for (int j = 0; j < sage_group_tokens; j++) {
+            const int token = first + j * sage_query_groups;
+            if (token >= p.tokens)
+                continue;
+            const int off  = token * p.width + col;
+            const int l    = tid % norm_warp;
+            const float s  = rsqrtf(sd_warp_sum(l < count ? qs[j][l] : 0.f) / float(p.width) + p.q_eps);
+            const float t  = rsqrtf(sd_warp_sum(l < count ? ks[j][l] : 0.f) / float(p.width) + p.k_eps);
+            const float4 a = hidden_affine(qa[j], qw, s), b = hidden_affine(qb[j], qw2, s);
+            const float4 c = hidden_affine(ka[j], kw, t), d = hidden_affine(kb[j], kw2, t);
+            const float low[][norm_vector]  = {{a.x, a.y, a.z, a.w}, {c.x, c.y, c.z, c.w}};
+            const float high[][norm_vector] = {{b.x, b.y, b.z, b.w}, {d.x, d.y, d.z, d.w}};
+            float u[norm_vector], v[norm_vector];
+            const int pos = (token * p.width + head * D) / 2 + lane * norm_vector;
+#pragma unroll
+            for (int i = 0; i < norm_vector; i++) {
+                const auto m   = p.pe[pos + i];
+                const auto qr  = rotate_pair(low[0][i], high[0][i], m.x, m.z);
+                const auto kr  = rotate_pair(low[1][i], high[1][i], m.x, m.z);
+                query[j][0][i] = qr.x;
+                query[j][1][i] = qr.y;
+                u[i]           = kr.x;
+                v[i]           = kr.y;
+                peak           = fmaxf(peak, fmaxf(fabsf(qr.x), fabsf(qr.y)));
+            }
+            *reinterpret_cast<float4*>(k + off)         = make_float4(u[0], u[1], u[2], u[3]);
+            *reinterpret_cast<float4*>(k + off + D / 2) = make_float4(v[0], v[1], v[2], v[3]);
+        }
+#pragma unroll
+        for (int step = lanes / 2; step; step /= 2)
+            peak = fmaxf(peak, cuda_shuffle_xor(peak, step, lanes));
+        const float scale = peak / 127.f + 1.e-7f;
+        if (lane == 0)
+            scales[head * gridDim.x + blockIdx.x] = scale;
+#pragma unroll
+        for (int g = 0; g < sage_group_tokens; g++) {
+            const int token = first + g * sage_query_groups;
+            if (token >= p.tokens)
+                continue;
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                uint32_t bits = 0;
+#pragma unroll
+                for (int i = 0; i < norm_vector; i++) {
+                    const float a = query[g][j][i] / scale;
+                    bits |= uint32_t(uint8_t(__float2int_rz(a + copysignf(.5f, a)))) << (8 * i);
+                }
+                *reinterpret_cast<uint32_t*>(q + (head * p.tokens + token) * D + lane * norm_vector + j * D / 2) = bits;
+            }
+        }
+    }
+
+    bool sage_hidden_rope_supports(const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* reshape, const ggml_tensor* rope, const ggml_tensor* view) {
+        const auto width = norm->ne[0];
+        return hidden_rope_fusion_supports(norm, mul, reshape, rope) && !rope_interleaved(rope) && reshape->ne[1] == 1 &&
+               width <= norm_block_width && width % (pair_width * norm_warp) == 0 &&
+               view->type == GGML_TYPE_F32 && hidden_rope_head_major(view, norm, rope);
+    }
+
+    CUDAError sage_hidden_qk_launch(CUDAStream stream, ggml_tensor* const* query, ggml_tensor* const* key, int8_t* q, float* scales, float* k) {
+        const auto* x      = query[0]->src[0];
+        const HiddenQK p   = {static_cast<const float*>(x->data), static_cast<const float*>(key[0]->src[0]->data),
+                              static_cast<const float*>(query[1]->src[1]->data), static_cast<const float*>(key[1]->src[1]->data),
+                              static_cast<const float4*>(query[3]->src[1]->data), param_f32(query[0], 0), param_f32(key[0], 0),
+                              int(x->ne[0]), int(ggml_nrows(x))};
+        constexpr int tile = 128;  // Sage FP8 pads its query scales to the attention CTA's token count.
+        const int blocks   = (p.tokens + tile - 1) / tile * (tile / sage_group_tokens);
+        auto kernel        = query[3]->ne[0] == 128 ? sage_hidden_qk<128> : sage_hidden_qk<64>;
+        kernel<<<blocks, p.width / pair_width, 0, stream>>>(p, q, scales, k);
+        return cuda_last_error();
+    }
+
     struct SageKeyInput {
         const float* x;
         const float* weight;
@@ -581,12 +716,12 @@ namespace SD_CUDA_NAMESPACE {
         const dim3 grid(unsigned((x->ne[2] + 127) / 128 * 32), unsigned(x->ne[1]));
         const bool aligned = hidden_rope_aligned(x) && hidden_rope_aligned(nodes[1]->src[1]) &&
                              x->nb[1] % 16 == 0 && x->nb[2] % 16 == 0;
-        auto kernel        = vector_norm && aligned ? rms_norm_mul_rope_apply_fused<128, false, int8_t, true, 0, true>
+        auto kernel        = vector_norm && aligned ? rms_norm_mul_rope_apply_fused<128, false, int8_t, true, false, true>
                                                     : rms_norm_mul_rope_apply_fused<128, false, int8_t>;
         kernel<<<grid, dim3(32, 4), 0, stream>>>(
             static_cast<const float*>(x->data), static_cast<const float*>(nodes[1]->src[1]->data),
             static_cast<const float*>(pe->data), output, x->ne[1], x->ne[2], ggml_nrows(x),
-            x->nb[1] / 4, x->nb[2] / 4, x->nb[3] / 4, int(pe->ne[2]), param_f32(nodes[0], 0), 1.f, scales);
+            x->nb[1] / 4, x->nb[2] / 4, x->nb[3] / 4, int(pe->ne[2]), param_f32(nodes[0], 0), 1.f, scales, false);
         return cuda_last_error();
     }
 #endif
@@ -714,11 +849,11 @@ namespace SD_CUDA_NAMESPACE {
         const auto* pe     = rope->src[1];
         const int64_t rows = ggml_nrows(x);
         const bool aligned = (reinterpret_cast<uintptr_t>(x->data) | x->nb[1] | x->nb[2] | x->nb[3]) % 16 == 0;
-        auto kernel        = aligned ? rms_norm_mul_rope_apply_fused<64, false, T, false, 0, true>
+        auto kernel        = aligned ? rms_norm_mul_rope_apply_fused<64, false, T, false, false, true>
                                      : rms_norm_mul_rope_apply_fused<64, false, T, false>;
         kernel<<<static_cast<unsigned int>((rows + 3) / 4), dim3(32, 4), 0, stream>>>(
             static_cast<const float*>(x->data), nullptr, static_cast<const float*>(pe->data), output,
-            x->ne[1], x->ne[2], rows, x->nb[1] / 4, x->nb[2] / 4, x->nb[3] / 4, int(pe->ne[2]), param_f32(norm, 0), 1.f, nullptr);
+            x->ne[1], x->ne[2], rows, x->nb[1] / 4, x->nb[2] / 4, x->nb[3] / 4, int(pe->ne[2]), param_f32(norm, 0), 1.f, nullptr, false);
         return cuda_last_error();
     }
 
