@@ -37,6 +37,7 @@ out_name = f"{args.output_prefix}___error"
 p = 0
 c = 0
 is_error = False
+is_written = False
 a5 = False
 need_tail = True
 while p < s:
@@ -120,6 +121,7 @@ while p < s:
                 try:
                     with open(out_name, "wb") as o:
                         o.write(array_data)
+                        is_written = True
                 except:
                     print(f"{ERP}error writing \"{out_name}\"\n")
                     f.close()
@@ -146,5 +148,8 @@ elif s == 0:
 elif is_error:
     print(f"{ERP}interrupted or unsupported syntax in {IFL}.\nNote that comments and digraphs aren't supported.\n")
     quit(8)
+elif not is_written:
+    print(f"{ERP}no arrays were written\n")
+    quit(9)
 elif need_tail:
     print()
