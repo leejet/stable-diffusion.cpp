@@ -28,7 +28,28 @@ ggml_backend_t ModelManager::prefetch_backend_for(ggml_backend_t compute_backend
     return transfer_backend;
 }
 
-void ModelManager::synchronize_prefetch_block(PrefetchBlock& block) {
+bool ModelManager::can_prefetch_from_disk(const TensorState& state) const {
+    return state.residency_mode == ResidencyMode::Disk && state.compute_backend == state.params_backend &&
+           sd_backend_is(state.compute_backend, "HTP") && split_buffer_type_for(state) == nullptr;
+}
+
+bool ModelManager::synchronize_prefetch_block(PrefetchBlock& block) {
+    if (block.disk_read.valid()) {
+        const int64_t start = ggml_time_us();
+        if (!block.disk_read.get()) {
+            for (auto* storage : block.disk_buffers) {
+                free_params_storage_block(*storage);
+                erase_params_storage_block(storage);
+            }
+            return false;
+        }
+        for (auto* state : block.states) {
+            state->loaded_to_params_backend = true;
+        }
+        LOG_VERBOSE("disk prefetch: %zu tensors on %s, waited %.2f ms", block.states.size(),
+                    ggml_backend_name(block.compute_backend), (ggml_time_us() - start) / 1000.f);
+        return true;
+    }
     if (block.event != nullptr) {
         ggml_backend_event_synchronize(block.event);
         ggml_backend_event_free(block.event);
@@ -37,6 +58,7 @@ void ModelManager::synchronize_prefetch_block(PrefetchBlock& block) {
         ggml_backend_synchronize(block.transfer_backend);
     }
     block.transfer_backend = nullptr;
+    return true;
 }
 
 void ModelManager::free_prefetch_block(PrefetchBlock& block) {
@@ -229,9 +251,22 @@ WeightPrefetchResult ModelManager::prefetch_params(
         }
         states.push_back(state);
     }
+    if (needs_synchronous_load) {
+        if (!states.empty() || !std::all_of(required_states.begin(), required_states.end(),
+                                            [&](const auto* state) { return state && can_prefetch_from_disk(*state); })) {
+            return WeightPrefetchResult::Unsupported;
+        }
+        clear_prefetched_params(owner_id);
+        auto block             = std::make_unique<PrefetchBlock>();
+        block->compute_backend = required_states.front()->compute_backend;
+        if (!load_tensors_to_params_backend(required_states, block.get())) {
+            return WeightPrefetchResult::Failed;
+        }
+        prefetch_blocks_[owner_id] = std::move(block);
+        return WeightPrefetchResult::Scheduled;
+    }
     if (states.empty()) {
-        return needs_synchronous_load ? WeightPrefetchResult::Unsupported
-                                      : WeightPrefetchResult::AlreadyResident;
+        return WeightPrefetchResult::AlreadyResident;
     }
     if (compute_backend == nullptr || sd_backend_is_cpu(compute_backend)) {
         return WeightPrefetchResult::Unsupported;
@@ -264,6 +299,12 @@ WeightPrefetchResult ModelManager::prefetch_params(
 bool ModelManager::activate_prefetched_params(
     uintptr_t owner_id,
     const std::vector<ggml_tensor*>& tensors) {
+    auto pending = prefetch_blocks_.find(owner_id);
+    if (pending != prefetch_blocks_.end() && pending->second->disk_read.valid()) {
+        bool loaded = synchronize_prefetch_block(*pending->second);
+        prefetch_blocks_.erase(pending);
+        return loaded;
+    }
     std::vector<TensorState*> required_states;
     if (!resolve_required_tensor_states(tensors, required_states)) {
         return false;

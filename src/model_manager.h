@@ -2,6 +2,7 @@
 #define __MODEL_MANAGER_H__
 
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
 #include <set>
@@ -72,6 +73,8 @@ private:
     };
 
     struct PrefetchBlock {
+        std::future<bool> disk_read;
+        std::vector<ParamsStorageBlock*> disk_buffers;
         std::vector<TensorState*> states;
         ggml_backend_t compute_backend  = nullptr;
         ggml_backend_t transfer_backend = nullptr;
@@ -115,7 +118,7 @@ private:
 
     ggml_backend_t prefetch_backend_for(ggml_backend_t compute_backend);
     bool populate_prefetch_block(PrefetchBlock& block);
-    void synchronize_prefetch_block(PrefetchBlock& block);
+    bool synchronize_prefetch_block(PrefetchBlock& block);
     void free_prefetch_block(PrefetchBlock& block);
     void clear_all_prefetched_params();
     void release_prefetch();
@@ -127,7 +130,7 @@ private:
     bool is_optional_missing_tensor(const std::string& name) const;
     bool validate_tensor(const TensorState& state) const;
 
-    bool load_tensors_to_params_backend(const std::vector<TensorState*>& states);
+    bool load_tensors_to_params_backend(const std::vector<TensorState*>& states, PrefetchBlock* prefetch = nullptr);
     bool apply_loras_to_params(const std::vector<TensorState*>& states);
     bool mmap_params(const std::vector<TensorState*>& states,
                      std::vector<ParamsStorageBlock*>& created_storage_blocks);
@@ -135,6 +138,7 @@ private:
     bool alloc_params_buffers(const std::vector<TensorState*>& states,
                               std::vector<ParamsStorageBlock*>& created_storage_blocks);
     bool load_tensors(const std::vector<TensorState*>& states);
+    bool can_prefetch_from_disk(const TensorState& state) const;
     bool stage_tensors_to_compute_backend(const std::vector<TensorState*>& states);
     size_t compute_backend_alloc_size(const std::vector<TensorState*>& states,
                                       bool missing_only) const;

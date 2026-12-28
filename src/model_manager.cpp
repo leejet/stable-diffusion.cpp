@@ -420,7 +420,7 @@ bool ModelManager::validate_registered_tensors() {
     return ok;
 }
 
-bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states) {
+bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states, PrefetchBlock* prefetch) {
     std::vector<TensorState*> need_load;
     need_load.reserve(states.size());
     for (TensorState* state : states) {
@@ -460,8 +460,10 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
         }
     }
 
+    // Allocate and register buffers on the graph thread. Only file I/O and
+    // packing into the next segment's private buffers overlap device execution.
     if (!alloc_params_buffers(need_alloc, created_storage_blocks) ||
-        !load_tensors(need_load)) {
+        (!prefetch && !load_tensors(need_load))) {
         for (ParamsStorageBlock* block : created_storage_blocks) {
             if (block != nullptr) {
                 free_params_storage_block(*block);
@@ -469,6 +471,17 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
             }
         }
         return false;
+    }
+    if (prefetch) {
+        prefetch->states       = std::move(need_load);
+        prefetch->disk_buffers = std::move(created_storage_blocks);
+        prefetch->disk_read    = std::async(std::launch::async, [this, prefetch] {
+            return load_tensors(prefetch->states);
+        });
+        return true;
+    }
+    for (auto* state : need_load) {
+        state->loaded_to_params_backend = true;
     }
     struct PrepareStats {
         size_t bytes   = 0;
@@ -971,7 +984,6 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states) {
                 for (auto* state : entry.second) {
                     if (state->tensor != first)
                         ggml_backend_tensor_copy(first, state->tensor);
-                    state->loaded_to_params_backend = true;
                 }
             }
         }
@@ -1539,7 +1551,7 @@ WeightResidencyInfo ModelManager::inspect_compute_backend_params(
         if (split_buffer_type_for(*state) != nullptr) {
             prefetch_candidate = false;
         }
-        if (state->compute_backend == state->params_backend ||
+        if ((state->compute_backend == state->params_backend && !can_prefetch_from_disk(*state)) ||
             state->compute_backend == nullptr || sd_backend_is_cpu(state->compute_backend)) {
             prefetch_candidate = false;
             continue;

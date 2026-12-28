@@ -682,7 +682,11 @@ namespace sd::ggml_graph_cut {
             }
         }
         for (int node_idx : segment.internal_node_indices) {
-            ggml_graph_add_node(segment_graph, ggml_graph_node(gf, node_idx));
+            auto* node = ggml_graph_node(gf, node_idx);
+            ggml_graph_add_node(segment_graph, node);
+            // Keep the full graph's use counts for backend fusion across offloaded layers.
+            const size_t pos               = ggml_hash_insert(&segment_graph->visited_hash_set, node);
+            segment_graph->use_counts[pos] = ggml_node_get_use_count(gf, node_idx);
         }
         *graph_ctx_out = graph_ctx;
         return segment_graph;

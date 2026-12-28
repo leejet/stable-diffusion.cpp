@@ -67,6 +67,9 @@ namespace sd {
             std::vector<uint8_t> data(ggml_nbytes(source));
             ggml_backend_tensor_get(source, data.data(), 0, data.size());
             ggml_backend_tensor_set(entry->tensor, data.data(), 0, data.size());
+        } else if (ggml_backend_buffer_get_type(source->buffer) == ggml_backend_get_default_buffer_type(backend)) {
+            // The cache capture synchronizes after all outputs have been submitted.
+            ggml_backend_tensor_copy_async(backend, backend, source, entry->tensor);
         } else {
             ggml_backend_tensor_copy(source, entry->tensor);
         }
@@ -211,7 +214,27 @@ namespace sd {
                 !segment.future_cut_names.count(output->name)) {
                 continue;
             }
-            auto entry = CachedTensor::copy(backend_, output->name, ggml_graph_cut::cache_source_tensor(output));
+            auto source = ggml_graph_cut::cache_source_tensor(output);
+            std::unique_ptr<CachedTensor> entry;
+            // A single contiguous cut can reuse the input slot after its last
+            // consumer has been submitted on the same backend.
+            if (segment.output_node_indices.size() == 1 && !source->view_src && ggml_is_contiguous(source) &&
+                source->buffer && ggml_backend_buffer_get_type(source->buffer) == ggml_backend_get_default_buffer_type(backend_)) {
+                for (auto it = tensors_.begin(); it != tensors_.end(); ++it) {
+                    auto cached = it->second->tensor;
+                    if (!segment.future_cut_names.count(it->first) && cached->type == source->type &&
+                        ggml_are_same_shape(cached, source) && ggml_are_same_stride(cached, source)) {
+                        entry = std::move(it->second);
+                        tensors_.erase(it);
+                        ggml_set_name(cached, output->name);
+                        ggml_backend_tensor_copy_async(backend_, backend_, source, cached);
+                        break;
+                    }
+                }
+            }
+            if (!entry) {
+                entry = CachedTensor::copy(backend_, output->name, source);
+            }
             if (entry == nullptr) {
                 LOG_ERROR("%s failed to capture graph cut tensor: %s", log_desc, output->name);
                 return false;
