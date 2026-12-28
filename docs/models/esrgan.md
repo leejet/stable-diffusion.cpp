@@ -30,28 +30,6 @@ prefers `params_ema`, then `params`, then `state_dict`.
 
 ## Usage
 
-### Standalone CLI
-
-Use one of the weights above with an existing PNG or JPEG image. SRVGG learns
-the scaling factor from its weights. The three listed models upscale by 4×.
-
-**Windows (PowerShell)**
-
-```powershell
-.\build\bin\Release\sd-cli.exe -M upscale --upscale-model .\realesr-animevideov3.pth -i .\input.png -o .\upscaled.png
-```
-
-**Linux/macOS**
-
-```sh
-./build/bin/sd-cli -M upscale --upscale-model ./realesr-animevideov3.pth -i ./input.png -o ./upscaled.png
-```
-
-For an equivalent safetensors checkpoint, replace the `.pth` model path above
-with its `.safetensors` path. No conversion is required for the listed PTH files.
-Adjust the executable path to your build output (e.g. `build/bin/sd-cli.exe`
-for a single-config Windows build).
-
 ### DGL
 
 | Example | Description |
@@ -80,6 +58,36 @@ Choose another script from the table to run a different task. Add `--check`
 to validate syntax and types without loading weights. See the
 [shared run instructions](../dgl/README.md#run-an-example) for build paths
 and the server's file-access rules.
+
+### Legacy CLI
+
+Follow the [shared path and shell conventions](README.md#example-conventions).
+Run these commands from the build directory, with the selected weights and input
+image in that directory, or adjust their paths. SRVGG learns the scaling factor
+from its weights. The three listed models upscale by 4×.
+
+**Windows (PowerShell)**
+
+```powershell
+.\bin\Release\sd-cli.exe -M upscale `
+    --upscale-model .\realesr-animevideov3.pth `
+    -i .\input.png `
+    -o .\upscaled.png
+```
+
+**Linux/macOS**
+
+```sh
+./bin/sd-cli -M upscale \
+    --upscale-model ./realesr-animevideov3.pth \
+    -i ./input.png \
+    -o ./upscaled.png
+```
+
+For an equivalent safetensors checkpoint, replace the `.pth` model path above
+with its `.safetensors` path. No conversion is required for the listed PTH files.
+Adjust the executable path to your build output (e.g. `.\bin\sd-cli.exe`
+for a single-config Windows build).
 
 ## Notes and limitations
 
