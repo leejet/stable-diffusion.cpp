@@ -9,6 +9,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -38,6 +39,7 @@ std::regex format_specifier_regex("(?:[^%]|^)(?:%%)*(%\\d{0,3}d)");
 
 struct SDCliParams {
     SDMode mode             = IMG_GEN;
+    std::optional<std::string> requested_output;
     std::string output_path = "output.png";
     int output_begin_idx    = -1;
     int compression_quality = 90;
@@ -72,7 +74,7 @@ struct SDCliParams {
              "--output",
              "path to write result image to. you can use printf-style %d format specifiers for image sequences (default: ./output.png) (eg. output_%03d.png). Single-file video outputs support .avi, .webm, animated .webp, and .mp4 (FFmpeg)",
              0,
-             &output_path},
+             &requested_output},
             {"",
              "--image",
              "path to the image or video to inspect (for metadata mode)",
@@ -148,6 +150,12 @@ struct SDCliParams {
             }
             const char* mode_c_str = argv[index];
             if (mode_c_str != nullptr) {
+                dgl.kandinsky_pro = !strcmp(mode_c_str, "kandinsky-s2v-pro");
+                dgl.kandinsky_s2v = dgl.kandinsky_pro || !strcmp(mode_c_str, "kandinsky-s2v");
+                if (dgl.kandinsky_s2v) {
+                    mode = DGL;
+                    return 1;
+                }
                 int mode_found = -1;
                 for (int i = 0; i < MODE_COUNT; i++) {
                     if (!strcmp(mode_c_str, modes_str[i])) {
@@ -205,7 +213,7 @@ struct SDCliParams {
         options.manual_options = {
             {"-M",
              "--mode",
-             "run mode, one of [" SD_ALL_MODES_STR "], default: img_gen",
+             "run mode, one of [" SD_ALL_MODES_STR ", kandinsky-s2v, kandinsky-s2v-pro], default: img_gen",
              on_mode_arg},
             {"",
              "--preview",
@@ -324,12 +332,45 @@ void parse_args(int argc, const char** argv, SDCliParams& cli_params, SDContextP
         exit(cli_params.normal_exit ? 0 : 1);
     }
 
+    if (cli_params.requested_output)
+        cli_params.output_path = *cli_params.requested_output;
+
     log_level  = cli_params.log_level;
     log_color  = cli_params.color;
     log_stream = cli_params.mode == DGL ? stderr : nullptr;
 
     if (ctx_params.list_devices) {
         exit(ctx_params.print_devices() ? 0 : 1);
+    }
+
+    if (cli_params.dgl.kandinsky_s2v) {
+        auto& dgl = cli_params.dgl;
+        if (!dgl.script_path.empty() || !dgl.script_args.empty() || gen_params.ref_audio_paths.size() > 1) {
+            LOG_ERROR("kandinsky-s2v accepts one --audio and uses a built-in script. Use -M dgl for custom scripts or --dgl-arg.");
+            exit(1);
+        }
+        dgl.script_path = dgl.kandinsky_pro ? "kandinsky_s2v/pro-distill.dgl" : "kandinsky_s2v/lite-distill.dgl";
+        auto set = [&](const char* name, const std::string& value) {
+            if (!value.empty())
+                dgl.script_args.emplace(name, value);
+        };
+        set("dit", ctx_params.diffusion_model_path);
+        set("vae", ctx_params.vae_path);
+        set("omni", ctx_params.llm_path);
+        set("tokenizer", ctx_params.tokenizer);
+        set("clip", ctx_params.clip_l_path);
+        set("image_path", gen_params.init_image_path);
+        if (!gen_params.ref_audio_paths.empty())
+            set("audio_path", gen_params.ref_audio_paths.front());
+        if (cli_params.requested_output)
+            set("output_path", cli_params.output_path);
+        set("prompt", gen_params.prompt);
+        if (gen_params.width)
+            set("width", std::to_string(*gen_params.width));
+        if (gen_params.height)
+            set("height", std::to_string(*gen_params.height));
+        if (gen_params.seed)
+            set("seed", std::to_string(*gen_params.seed));
     }
 
     bool valid = cli_params.resolve_and_validate();

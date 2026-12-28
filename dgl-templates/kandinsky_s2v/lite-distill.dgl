@@ -1,0 +1,36 @@
+# version: 0.0.0
+# docs/models/kandinsky_s2v.md
+
+var {
+    # @input {"type":"model","label":"Lite Distill","category":"diffusion_models"}
+    dit = "models/diffusion_models/kandinsky6lite_s2v_distill_piflow.safetensors"
+    # @input {"type":"model","label":"Video VAE","category":"vae"}
+    vae = "models/vae/diffusion_pytorch_model.safetensors"
+    # @input {"type":"model","label":"Omni Thinker","category":"text_encoders"}
+    omni = "models/text_encoders/qwen_omni/model.safetensors"
+    tokenizer = "models/text_encoders/qwen_omni/tokenizer.json"
+    # @input {"type":"model","label":"CLIP-L","category":"text_encoders"}
+    clip = "models/text_encoders/clip-vit-large-patch14/model.safetensors"
+    # @input {"type":"image","label":"Reference image"}
+    image_path = "input/portrait.png"
+    # @input {"type":"audio","label":"Driving speech"}
+    audio_path = "input/speech.wav"
+    # @output {"label":"Output video"}
+    output_path = "output/kandinsky-s2v_%05d.avi"
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "The video presents a stable medium close-up of a subject facing the camera directly. The subject exhibits natural, lifelike body dynamics: the head and shoulders move fluidly with the rhythm of speech. The lighting is even, maintaining a balanced natural exposure to clearly define facial features without washout. Throughout the sequence, the subject engages in continuous speech marked by precise, high-fidelity articulation. The lips move in a rhythmic, natural pattern: alternating between brief firm closures and relaxed openings. During these openings, the tips of the upper teeth are momentarily and realistically visible, exhibiting natural enamel texture. The upper lip lifts subtly over the teeth during enunciation, while the jaw performs minimal vertical oscillations synchronized with the speech cadence. Facial micro-expressions are active yet restrained; eyebrows rise and lower slightly with minute asymmetry. The eyes maintain a steady, engaged gaze forward, punctuated by smooth, deliberate blinks."
+    # @input {"type":"integer","label":"Seed","min":0}
+    seed = 42
+    # @input {"type":"integer","label":"Width"}
+    width = 512
+    # @input {"type":"integer","label":"Height"}
+    height = 512
+}
+
+fn main() {
+    image = image::load(image_path)
+    speech = audio::load(audio_path)
+    frames = kandinsky_s2v::lite_distill(dit, vae, omni, tokenizer, clip, image, speech.samples, speech.sample_rate, prompt, seed = seed, width = width, height = height)
+    path = video::save(output_path, {frames = frames, fps_num = 25, fps_den = 1}, audio = speech, trim_audio = true)
+    return {output_path = path}
+}

@@ -27,6 +27,8 @@ using DGLScriptInputs = std::map<std::string, DGLScriptInput, std::less<>>;
 void apply_dgl_args(std::string& source, const DGLScriptArgs& args);
 
 struct DGLModeParams {
+    bool kandinsky_s2v = false;
+    bool kandinsky_pro = false;
     std::string script_path;
     std::string write_builtins_path;
     std::string check_builtins_path;

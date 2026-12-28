@@ -1,4 +1,5 @@
 #include "dgl.h"
+#include "kandinsky_s2v_script.h"
 
 #include <algorithm>
 #include <chrono>
@@ -294,13 +295,18 @@ int DGLModeParams::run(const SDContextParams& options,
             return 0;
         }
 
-        const auto path = std::filesystem::u8path(script_path);
-        if (path.extension() != ".dgl")
-            throw std::runtime_error("expected a .dgl file");
-        std::ifstream file(path, std::ios::binary);
-        if (!file)
-            throw std::runtime_error("cannot open program file");
-        std::string source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        std::string source;
+        if (kandinsky_s2v) {
+            source = kandinsky_pro ? kandinsky_pro_source : kandinsky_s2v_source;
+        } else {
+            const auto path = std::filesystem::u8path(script_path);
+            if (path.extension() != ".dgl")
+                throw std::runtime_error("expected a .dgl file");
+            std::ifstream file(path, std::ios::binary);
+            if (!file)
+                throw std::runtime_error("cannot open program file");
+            source.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        }
         if (!script_args.empty())
             apply_dgl_args(source, script_args);
         std::vector<std::string> input_files;
