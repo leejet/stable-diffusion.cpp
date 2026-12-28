@@ -2,6 +2,7 @@
 #include <climits>
 #include <cstring>
 #include <iterator>
+#include "core/ggml_compat.h"
 #include "core/ggml_extensions.h"
 #include "core/indexed_modulation.h"
 #include "ggml-ext-vulkan.h"
@@ -88,13 +89,19 @@ namespace sd_vulkan_rms_affine {
         for (const auto* t : {mul->src[1], add->src[1]})
             if (t == norm || t == mul || !bounded(t, info) || !ggml_is_vector(t) || t->ne[0] != x->ne[0])
                 return 0;
+        if (first + 3 < ggml_graph_n_nodes(g) && x->ne[0] % 2 == 0 && ggml_graph_use_count(g, add) == 1 &&
+            !(add->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            const auto* cast = ggml_graph_node(g, first + 3);
+            if (sd_vulkan_bf16::half_cast(cast, add))
+                return 4;
+        }
         return 3;
     }
 
-    static ggml_status execute_layer_norm(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+    static ggml_status execute_layer_norm(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
         const auto* service                      = api(ggml_backend_get_device(e->backend));
         const auto* x                            = nodes[0]->src[0];
-        const ggml_ext_vulkan_binding bindings[] = {{x}, {nodes[1]->src[1]}, {nodes[2]->src[1]}, {nodes[2]}};
+        const ggml_ext_vulkan_binding bindings[] = {{x}, {nodes[1]->src[1]}, {nodes[2]->src[1]}, {nodes[count - 1]}};
         LayerNormParameters p                    = {};
         p.columns                                = uint32_t(x->ne[0]);
         std::memcpy(&p.eps, nodes[0]->op_params, sizeof(p.eps));
@@ -109,8 +116,9 @@ namespace sd_vulkan_rms_affine {
                 return GGML_STATUS_FAILED;
             p.offsets[i] = buffer.shader_offset / sizeof(float);
         }
+        const uint32_t packed = count == 4;
         const ggml_ext_vulkan_pipeline pipeline{"sd.layer_norm.vulkan", sd_vulkan_shaders::layer_norm,
-                                                sizeof(sd_vulkan_shaders::layer_norm), 4, sizeof(p)};
+                                                sizeof(sd_vulkan_shaders::layer_norm), 4, sizeof(p), &packed, 1};
         return service->dispatch(e->backend, &pipeline, bindings, &p, groups);
     }
 

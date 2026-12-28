@@ -251,6 +251,10 @@ ggml_tensor* ggml_ext_linear(GGMLRunnerContext* runner_ctx,
         auto* result = ggml_mul_mat(ctx, w, input);
         if (force_prec_f32)
             ggml_prec_set_acc(result, GGML_PREC_F32);
+#if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
+        if ((input->op == GGML_OP_ADD || input->op == GGML_OP_RESHAPE) && sd_backend_is(runner_ctx->backend, "Vulkan"))
+            sd_vulkan_bf16::share_projection_input(ctx, runner_ctx->backend, result, runner_ctx->last_f16_projection_input);
+#endif
         return result;
     };
     if (x->ne[2] * x->ne[3] > 1024) {
@@ -723,6 +727,15 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
     if (!supported_type(q) || !supported_type(k) || !supported_type(v)) {
         return nullptr;
     }
+#if defined(GGML_USE_VULKAN)
+    if (!skip_reshape && !sparse && sd_backend_is(runner_ctx->backend, "Vulkan")) {
+        auto* device = ggml_backend_get_device(runner_ctx->backend);
+        for (auto** input : {&q, &k, &v}) {
+            if (sd_vulkan_bf16::half_projection(device, *input))
+                *input = ggml_cast(ctx, *input, GGML_TYPE_F16);
+        }
+    }
+#endif
     // Views [d_head, tokens, heads, N].
     ggml_tensor *q_in, *k_in, *v_in;
     if (!skip_reshape) {
@@ -853,7 +866,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         constexpr size_t flash_alignment = 16;
         const auto query_layout          = reinterpret_cast<uintptr_t>(q->data) | q->view_offs | q->nb[1] | q->nb[2];
 #if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
-        const bool vulkan_rows = N > 1 && backend && sd_vulkan_attention::supports_direct_rows(ggml_backend_get_device(backend));
+        const bool vulkan_rows = N > 1 && backend && sd_vulkan_attention::supports_direct_rows(ggml_backend_get_device(backend), d_head, L_q, L_k);
 #else
         constexpr bool vulkan_rows = false;
 #endif
@@ -870,6 +883,10 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
             auto kv_heads = [&](ggml_tensor* rows) {
                 // Vulkan can transpose and narrow K/V in the same dispatch.
                 if (vulkan_rows) {
+#if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
+                    if (sd_vulkan_bf16::half_projection(ggml_backend_get_device(backend), rows))
+                        return heads(ggml_cast(ctx, rows, GGML_TYPE_F16), n_kv_head);
+#endif
                     auto* packed = ggml_cast(ctx, heads(rows, n_kv_head), GGML_TYPE_F16);
                     if (ggml_backend_supports_op(backend, packed))
                         return packed;

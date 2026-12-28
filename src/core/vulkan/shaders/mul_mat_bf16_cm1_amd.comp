@@ -74,7 +74,7 @@ layout(binding = 5, std430) readonly buffer Indices {
 // Each uvec4 holds eight 16-bit values. Pad the LDS rows by one vector so
 // neighboring rows of a cooperative load hit different banks.
 layout(constant_id = 0) const uint VECTORS      = 4;
-layout(constant_id = 1) const bool SWIGLU       = false;
+layout(constant_id = 1) const bool GLU          = false;
 layout(constant_id = 2) const uint OUT_VECTORS  = 0;
 layout(constant_id = 3) const bool HAS_BIAS     = false;
 layout(constant_id = 5) const uint PANELS       = 1;
@@ -83,6 +83,10 @@ layout(constant_id = 7) const bool RESIDUAL     = false;
 layout(constant_id = 8) const uint TABLE_STRIDE = 0;
 layout(constant_id = 9) const uint TABLE_ROWS   = 0;
 layout(constant_id = 10) const bool SPLIT       = false;
+layout(constant_id = 11) const bool GEGLU       = false;
+layout(constant_id = 12) const bool ADD_SKIP    = false;
+layout(constant_id = 13) const bool POINTWISE   = false;
+layout(constant_id = 14) const bool HALF_OUTPUT = false;
 const uint THREADS                              = gl_WorkGroupSize.x;
 const uint WAVES                                = THREADS / WAVE64;
 const uint TILE                                 = WAVES / GEMM_WAVE_ROWS * GEMM_WAVE_COLS;
@@ -90,8 +94,8 @@ const uint TILE                                 = WAVES / GEMM_WAVE_ROWS * GEMM_
 const uint TILE_ROWS  = TILE < GEMM_TILE ? HALF_SMALL_TILE : GEMM_TILE;
 const uint ROW_TILES  = WAVES * 2;
 const uint ROW_BLOCKS = TILE_ROWS / GEMM_WAVE_ROWS / WMMA_EDGE;
-const uint TILE_COLS  = SWIGLU ? TILE / 2 : TILE;
-const uint WAVE_COLS  = SWIGLU ? GEMM_WAVE_COLS / 2 : GEMM_WAVE_COLS;
+const uint TILE_COLS  = GLU ? TILE / 2 : TILE;
+const uint WAVE_COLS  = GLU ? GEMM_WAVE_COLS / 2 : GEMM_WAVE_COLS;
 const uint PITCH      = VECTORS + LDS_PAD_VECTORS;
 const uint LOADS      = TILE * VECTORS / THREADS;
 const uint A_LOADS    = TILE_ROWS * VECTORS / THREADS;
@@ -122,6 +126,25 @@ void store_panel(uint r, uint c, uvec2 value) {
     packed_result[(c / width * p.rows + r) * width + c % width] = value;
 }
 
+// Match swiglu_bias.comp by keeping the GELU polynomial outside the precise bias arithmetic.
+vec4 geglu_swapped(vec4 first, vec4 second) {
+    const vec4 val = 0.7978845608028654 * second * (1.0 + 0.044715 * second * second);
+    return 0.5 * second * (2.0 - 2.0 / (exp(2.0 * val) + 1.0)) * first;
+}
+
+// In NCHW the image is already a row-major [channels, pixels] matrix.
+const uint IMAGE_WIDTH = TILE / HALF_PER_VECTOR;
+const uint IMAGE_PITCH = IMAGE_WIDTH + LDS_PAD_VECTORS;
+uvec4 load_image(uint offset) {
+#ifdef FP16
+    const f16vec4 a = f16vec4(uintBitsToFloat(weights[2 * offset]));
+    const f16vec4 b = f16vec4(uintBitsToFloat(weights[2 * offset + 1]));
+    return uvec4(packFloat2x16(a.xy), packFloat2x16(a.zw), packFloat2x16(b.xy), packFloat2x16(b.zw));
+#else
+    return uvec4(0);
+#endif
+}
+
 void main() {
     // Reuse a weight tile across neighboring groups of activation rows.
     const uint first    = gl_WorkGroupID.y / ROW_TILES * ROW_TILES;
@@ -145,9 +168,15 @@ void main() {
             offset_a[i] = min(row_base + row, p.rows - 1) * a_stride + vec;
             next_a[i]   = activations[offset_a[i]];
         }
-        const uint col = SWIGLU ? row % (TILE / 2) + (SPLIT ? 0 : row / (TILE / 2) * p.cols) : row;
-        offset_w[i]    = (col_base + col) * stride + vec;
-        next_w[i]      = SPLIT && row >= TILE / 2 ? up_weights[offset_w[i]] : weights[offset_w[i]];
+        const uint col = GLU ? row % (TILE / 2) + (SPLIT ? 0 : row / (TILE / 2) * p.cols) : row;
+        if (POINTWISE) {
+            const uint id = gl_LocalInvocationIndex + i * THREADS;
+            offset_w[i] = ((gl_WorkGroupID.z * p.k + id / IMAGE_WIDTH) * p.cols + col_base) / HALF_PER_VECTOR + id % IMAGE_WIDTH;
+            next_w[i] = load_image(offset_w[i]);
+        } else {
+            offset_w[i] = (col_base + col) * stride + vec;
+            next_w[i]   = SPLIT && row >= TILE / 2 ? up_weights[offset_w[i]] : weights[offset_w[i]];
+        }
     }
 
     ACC(ACC_TYPE)
@@ -164,7 +193,8 @@ void main() {
                 const uint row = line + i * (THREADS / VECTORS);
                 if (i < A_LOADS)
                     tile_a[row * PITCH + vec] = next_a[i];
-                tile_w[row * PITCH + vec] = next_w[i];
+                const uint id = gl_LocalInvocationIndex + i * THREADS;
+                tile_w[POINTWISE ? id / IMAGE_WIDTH * IMAGE_PITCH + id % IMAGE_WIDTH : row * PITCH + vec] = next_w[i];
             }
             if (!OVERLAP)
                 barrier();
@@ -176,7 +206,10 @@ void main() {
                 if (i < A_LOADS)
                     next_a[i] = activations[offset_a[i] + next_panel];
                 const uint row = line + i * (THREADS / VECTORS);
-                next_w[i]      = SPLIT && row >= TILE / 2 ? up_weights[offset_w[i] + next] : weights[offset_w[i] + next];
+                if (POINTWISE)
+                    next_w[i] = load_image(offset_w[i] + next * p.cols);
+                else
+                    next_w[i] = SPLIT && row >= TILE / 2 ? up_weights[offset_w[i] + next] : weights[offset_w[i] + next];
             }
             // Issue independent global reads before waiting for the LDS stores.
             if (OVERLAP)
@@ -189,8 +222,11 @@ void main() {
                 }
                 [[unroll]] for (uint i = 0; i < GEMM_COL_BLOCKS; ++i) {
                     // Pair each wave's gate columns with the same columns in the up projection.
-                    const uint col = SWIGLU ? i % GEMM_GLU_BLOCKS * WMMA_EDGE + i / GEMM_GLU_BLOCKS * (TILE / 2) : i * WMMA_EDGE;
-                    coopMatLoad(b[i], tile_w, (wave_col + col) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
+                    const uint col = GLU ? i % GEMM_GLU_BLOCKS * WMMA_EDGE + i / GEMM_GLU_BLOCKS * (TILE / 2) : i * WMMA_EDGE;
+                    if (POINTWISE)
+                        coopMatLoad(b[i], tile_w, j * HALF_PER_VECTOR * IMAGE_PITCH + (wave_col + col) / HALF_PER_VECTOR, IMAGE_PITCH, gl_CooperativeMatrixLayoutRowMajor);
+                    else
+                        coopMatLoad(b[i], tile_w, (wave_col + col) * PITCH + j, PITCH, gl_CooperativeMatrixLayoutColumnMajor);
                 }
                 // Once every wave has read its last fragment, the next panel's
                 // stores can overlap the remaining matrix operations.
@@ -211,7 +247,7 @@ void main() {
             const uint col = col_base + wave_col + n * WMMA_EDGE;
 #ifndef HALF_ACC
             // Without a bias the FP32 accumulator can apply SwiGLU directly in registers.
-            if (SWIGLU && !HAS_BIAS) {
+            if (GLU && !HAS_BIAS) {
                 [[unroll]] for (int i = 0; i < sums[m * GEMM_COL_BLOCKS + n].length(); ++i) {
                     const float x                    = sums[m * GEMM_COL_BLOCKS + n][i];
                     sums[m * GEMM_COL_BLOCKS + n][i] = x / (1.0 + exp(-x)) * sums[m * GEMM_COL_BLOCKS + n + GEMM_GLU_BLOCKS][i];
@@ -232,7 +268,7 @@ void main() {
 #ifndef HALF_ACC
             // Two FP32 scratch tiles per wave would exceed 64 KiB on the wide path.
             vec4 other;
-            if (SWIGLU && HAS_BIAS) {
+            if (GLU && HAS_BIAS) {
                 coopMatStore(sums[m * GEMM_COL_BLOCKS + n + GEMM_GLU_BLOCKS], tail, base, WMMA_EDGE, gl_CooperativeMatrixLayoutRowMajor);
                 subgroupMemoryBarrierShared();
                 subgroupBarrier();
@@ -242,29 +278,32 @@ void main() {
 #endif
             coopMatStore(sums[m * GEMM_COL_BLOCKS + n], tail, base, WMMA_EDGE, gl_CooperativeMatrixLayoutRowMajor);
 #ifdef HALF_ACC
-            if (SWIGLU)
+            if (GLU)
                 coopMatStore(sums[m * GEMM_COL_BLOCKS + n + GEMM_GLU_BLOCKS], up_tile, base, WMMA_EDGE, gl_CooperativeMatrixLayoutRowMajor);
 #endif
             subgroupMemoryBarrierShared();
             subgroupBarrier();
             if (r < p.rows) {
-                const uint idx = r * (p.cols / 4) + c;
+                const uint idx = (gl_WorkGroupID.z * p.rows + r) * (p.cols / 4) + c;
                 precise vec4 v = vec4(tail[j], tail[j + 1], tail[j + 2], tail[j + 3]);
 #ifdef HALF_ACC
                 // Match the native FP16 accumulator clamp before any FP32 post-processing.
                 const float HALF_MAX = 65504.0;
-                v                    = clamp(v, -HALF_MAX, HALF_MAX);
-                const vec4 other     = SWIGLU ? clamp(vec4(up_tile[j], up_tile[j + 1], up_tile[j + 2], up_tile[j + 3]), -HALF_MAX, HALF_MAX) : vec4(0);
-                const bool apply_glu = SWIGLU;
+                if (!POINTWISE)
+                    v = clamp(v, -HALF_MAX, HALF_MAX);
+                const vec4 other     = GLU ? clamp(vec4(up_tile[j], up_tile[j + 1], up_tile[j + 2], up_tile[j + 3]), -HALF_MAX, HALF_MAX) : vec4(0);
+                const bool apply_glu = GLU;
 #else
-                const bool apply_glu = SWIGLU && HAS_BIAS;
+                const bool apply_glu = GLU && HAS_BIAS;
 #endif
                 if (HAS_BIAS)
                     v += bias[c];
                 if (apply_glu) {
                     precise vec4 up = HAS_BIAS ? other + bias[c + p.cols / 4] : other;
-                    v               = v / (1.0 + exp(-v)) * up;
+                    v               = GEGLU ? geglu_swapped(v, up) : v / (1.0 + exp(-v)) * up;
                 }
+                if (ADD_SKIP)
+                    v += skip[idx];
                 if (RESIDUAL)
                     v = skip[idx] + v * scale[c];
                 if (TABLE_ROWS > 0) {
@@ -272,7 +311,9 @@ void main() {
                     precise vec4 product = v * gate[id * (TABLE_STRIDE / 4) + c];
                     v                    = residual[idx] + product;
                 }
-                if (OUT_VECTORS != 0)
+                if (HALF_OUTPUT)
+                    packed_result[idx] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+                else if (OUT_VECTORS != 0)
                     store_panel(r, c, pack_output(v * p.output_scale));
                 else
                     out4[idx] = v;

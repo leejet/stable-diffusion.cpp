@@ -79,19 +79,6 @@ namespace sd_vulkan_attention {
         return query ? query() : nullptr;
     }
 
-    bool supports_direct_rows(ggml_backend_dev_t device) {
-        auto query = reinterpret_cast<ggml_ext_vulkan_compute_api_fn>(ggml_backend_reg_get_proc_address(
-            ggml_backend_dev_backend_reg(device), "ggml_ext_vulkan_compute_v1"));
-        const auto* compute = query ? query() : nullptr;
-        ggml_ext_vulkan_matrix_properties prop;
-        for (uint32_t i = 0; compute && compute->matrix_properties(device, i, &prop); ++i) {
-            if (prop.flexible && prop.workgroup_scope && prop.a == GGML_TYPE_F16 && prop.b == GGML_TYPE_F16 &&
-                prop.accumulator == GGML_TYPE_F32 && prop.result == GGML_TYPE_F32)
-                return true;
-        }
-        return false;
-    }
-
     static constexpr uint32_t lds_row_bytes(uint32_t tiles) {
         return (VECTORS_PER_ROW * tiles + LDS_PAD_VECTORS) * HALF_PER_VECTOR * sizeof(ggml_fp16_t);
     }
@@ -134,6 +121,28 @@ namespace sd_vulkan_attention {
 
     static std::mutex layouts_mutex;
     static std::map<ggml_backend_dev_t, Layout> registered_layouts;
+
+    static bool cm1_lengths(int64_t queries, int64_t keys) {
+        return queries >= 512 && keys >= 512;
+    }
+
+    bool supports_direct_rows(ggml_backend_dev_t device, int64_t dim, int64_t queries, int64_t keys) {
+        {
+            std::lock_guard<std::mutex> lock(layouts_mutex);
+            if (supported_dim(dim) && cm1_lengths(queries, keys) && registered_layouts.count(device))
+                return true;
+        }
+        auto query = reinterpret_cast<ggml_ext_vulkan_compute_api_fn>(ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(device), "ggml_ext_vulkan_compute_v1"));
+        const auto* compute = query ? query() : nullptr;
+        ggml_ext_vulkan_matrix_properties prop;
+        for (uint32_t i = 0; compute && compute->matrix_properties(device, i, &prop); ++i) {
+            if (prop.flexible && prop.workgroup_scope && prop.a == GGML_TYPE_F16 && prop.b == GGML_TYPE_F16 &&
+                prop.accumulator == GGML_TYPE_F32 && prop.result == GGML_TYPE_F32)
+                return true;
+        }
+        return false;
+    }
 
     static uint32_t probe(ggml_backend_t backend, const ggml_ext_vulkan_pipeline& pipeline) {
         const uint32_t wave = pipeline.required_subgroup_size;
@@ -267,7 +276,7 @@ namespace sd_vulkan_attention {
         if (dst->src[4] || dst->src[5] || !std::isfinite(params[0]) || params[1] != 0.f || params[2] != 0.f ||
             q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || (!cast_v && v->type != GGML_TYPE_F16) ||
             dst->type != GGML_TYPE_F32 || dst->view_src || !supported_dim(q->ne[0]) || k->ne[0] != q->ne[0] ||
-            q->ne[1] < 512 || k->ne[1] < 512 || q->ne[3] <= 0 || q->ne[3] != k->ne[3] ||
+            !cm1_lengths(q->ne[1], k->ne[1]) || q->ne[3] <= 0 || q->ne[3] != k->ne[3] ||
             !ggml_are_same_shape(k, v) || k->ne[2] <= 0 || q->ne[2] <= 0 || q->ne[2] % k->ne[2] != 0)
             return false;
         ggml_ext_vulkan_device_info info;
@@ -313,12 +322,28 @@ namespace sd_vulkan_attention {
         return ggml_nelements(input) * sizeof(ggml_fp16_t);
     }
 
+    static bool reshape_half(const ggml_cgraph* graph, int first) {
+        auto* g = const_cast<ggml_cgraph*>(graph);
+        if (first + 2 >= ggml_graph_n_nodes(g))
+            return false;
+        const auto* dst  = ggml_graph_node(g, first);
+        const auto* view = ggml_graph_node(g, first + 1);
+        const auto* cast = ggml_graph_node(g, first + 2);
+        return view->op == GGML_OP_RESHAPE && view->src[0] == dst && !view->view_offs && sd_vulkan_bf16::half_cast(cast, view);
+    }
+
     static int match_scale(ggml_backend_dev_t dev, const ggml_cgraph* graph, int first, void* user_data) {
         auto* g = const_cast<ggml_cgraph*>(graph);
         if (first + 1 >= ggml_graph_n_nodes(g))
             return 0;
         const auto* attn  = ggml_graph_node(g, first);
         const auto* scale = ggml_graph_node(g, first + 1);
+        if (reshape_half(graph, first)) {
+            ggml_ext_vulkan_device_info info;
+            if (!api(dev)->device_info(dev, &info) || info.fusion_disabled || !supports(dev, attn, user_data))
+                return 0;
+            return direct_fragments(dev, attn, *static_cast<const Layout*>(user_data)) ? 3 : 0;
+        }
         if (scale->op != GGML_OP_SCALE || scale->src[0] != attn || scale->type != GGML_TYPE_F32 ||
             !ggml_are_same_shape(scale, attn) || !ggml_is_contiguous(scale) || scale->view_src || scale->data || scale->buffer ||
             !supports(dev, attn, user_data) || !direct_fragments(dev, attn, *static_cast<const Layout*>(user_data)))
@@ -415,7 +440,8 @@ namespace sd_vulkan_attention {
         Parameters pc    = {uint32_t(q->ne[1]), uint32_t(k->ne[1]), uint32_t(q->ne[2] / k->ne[2]), 0.f,
                             mask ? uint32_t(mask->ne[1]) : 0u, mask ? uint32_t(mask->ne[2]) : 1u, 1.f,
                             mask ? uint32_t(mask->ne[3]) : 1u, strides(q), strides(k)};
-        if (count >= scaled_count)
+        const bool half_output = nodes[count - 1]->op == GGML_OP_CPY;
+        if (!half_output && count >= scaled_count)
             std::memcpy(&pc.output_scale, nodes[1]->op_params, sizeof(float));
         std::memcpy(&pc.scale, dst->op_params, sizeof(pc.scale));
         const auto& layout                            = *static_cast<const Layout*>(user_data);
@@ -424,7 +450,7 @@ namespace sd_vulkan_attention {
         const bool paired                             = direct && q->ne[0] <= layout.wave64_channels;
         const auto tile                               = query_tile(layout, uint32_t(q->ne[0]), direct);
         const bool interleave_v                       = !paired && layout.accumulator == INTERLEAVED_C;
-        const uint32_t output                         = count == projection_count ? (nodes[mat_node]->src[0]->type == GGML_TYPE_F16 ? ATTN_OUTPUT_HALF : ATTN_OUTPUT_BF16) : ATTN_OUTPUT_FLOAT;
+        const uint32_t output                         = count == projection_count ? (nodes[mat_node]->src[0]->type == GGML_TYPE_F16 ? ATTN_OUTPUT_HALF : ATTN_OUTPUT_BF16) : half_output ? ATTN_OUTPUT_HALF : ATTN_OUTPUT_FLOAT;
         const uint32_t constants[]                    = {uint32_t(q->ne[0]), key_tile(q->ne[0]), layout.input, layout.accumulator, mask ? 1u : 0u, uint32_t(direct), output, PARTS32 * tile.rows, tile.staged};
         const uint32_t wave64[]                       = {constants[0], constants[1], output};
         const uint32_t pack_constants[]               = {constants[0], constants[1], uint32_t(tiled), uint32_t(v->type == GGML_TYPE_F32), uint32_t(interleave_v), uint32_t(prefix != 0)};
@@ -441,7 +467,7 @@ namespace sd_vulkan_attention {
             return status;
 
         ggml_ext_vulkan_binding destination = {nodes[count - 1]};
-        if (output)
+        if (count == projection_count)
             destination = {nullptr, e->workspace, packed.size * (tiled ? 2 : 1), projection_bytes(nodes[reshape_node])};
         const ggml_ext_vulkan_binding bindings[] = {{q}, keys, packed, destination, {mask ? mask : k}};
         const ggml_ext_vulkan_pipeline pipeline  = paired && layout.direct_k()
@@ -454,7 +480,7 @@ namespace sd_vulkan_attention {
                                                                                   5, sizeof(pc), constants, std::size(constants), WAVE32, true};
         const uint32_t groups[]                  = {(pc.queries + tile.rows - 1) / tile.rows, uint32_t(q->ne[2]), uint32_t(q->ne[3])};
         status                                   = service->dispatch(e->backend, &pipeline, bindings, &pc, groups);
-        if (status != GGML_STATUS_SUCCESS || !output)
+        if (status != GGML_STATUS_SUCCESS || count != projection_count)
             return status;
         return sd_vulkan_bf16::project_attention(e, nodes + mat_node, destination);
     }
@@ -501,6 +527,14 @@ namespace sd_vulkan_attention {
                 }
             }
         };
+
+        static std::map<ggml_backend_dev_t, Kernel> kernels;
+
+        static bool half_output(const Kernel& kernel, const ggml_tensor* dst) {
+            SDSageAttentionParams params;
+            return kernel.depth == WMMA_EDGE && !kernel.interleaved && padded_dim(dst->ne[0]) == dst->ne[0] &&
+                   sd_ggml_sage_attn_describe(dst, &params) && kernel.select(params.mode) == GGML_SAGE_ATTN_2;
+        }
 
         struct Workspace {
             ggml_ext_vulkan_binding q, k, v, qs, ks, km, vs, correction;
@@ -742,8 +776,20 @@ namespace sd_vulkan_attention {
             return pack_keys(dst, data, true) && rope_chain(dev, nodes, dst->src[1]) && independent(dst->src[0], rope_count) ? single_rope_count : 0;
         }
 
+        static int match_output(ggml_backend_dev_t dev, const ggml_cgraph* graph, int first, void* data) {
+            if (!reshape_half(graph, first))
+                return 0;
+            const auto* dst = ggml_graph_node(const_cast<ggml_cgraph*>(graph), first);
+            ggml_ext_vulkan_device_info info;
+            if (!api(dev)->device_info(dev, &info) || info.fusion_disabled || !supports(dev, dst, data))
+                return 0;
+            return half_output(*static_cast<const Kernel*>(data), dst) ? 3 : 0;
+        }
+
         static ggml_status prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* bytes, void* data) {
             SDSageAttentionParams params;
+            if (nodes[count - 1]->op == GGML_OP_CPY)
+                count -= 2;
             if (!sd_ggml_sage_attn_describe(nodes[count - 1], &params))
                 return GGML_STATUS_FAILED;
             *bytes = Workspace(nodes[count - 1], *static_cast<const Kernel*>(data), params.mode).bytes;
@@ -752,8 +798,12 @@ namespace sd_vulkan_attention {
 
         static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void* data) {
             using namespace sd_vulkan_shaders;
-            const auto* service = api(ggml_backend_get_device(e->backend));
-            const auto* dst     = nodes[count - 1];
+            const auto* service      = api(ggml_backend_get_device(e->backend));
+            const auto* output       = nodes[count - 1];
+            const bool packed_output = output->op == GGML_OP_CPY;
+            if (packed_output)
+                count -= 2;
+            const auto* dst = nodes[count - 1];
             SDSageAttentionParams params;
             if (!e->workspace || !sd_ggml_sage_attn_describe(dst, &params))
                 return GGML_STATUS_FAILED;
@@ -852,9 +902,9 @@ namespace sd_vulkan_attention {
             };
             const AttentionParams pc                 = {dim, uint32_t(q->ne[1]), uint32_t(k->ne[1]), uint32_t(q->ne[2]), uint32_t(q->ne[2] / k->ne[2]),
                                                         params.scale, params.v_scale};
-            const uint32_t constants[]               = {padded, kernel.interleaved, kernel.probability_layout(mode), paired_kv};
-            const uint32_t constant_count            = 2u + uint32_t(native_fp8) + uint32_t(kernel.depth == WMMA_EDGE);
-            const ggml_ext_vulkan_binding bindings[] = {w.q, w.k, w.v, w.qs, w.ks, w.vs, w.correction, {dst}};
+            const uint32_t constants[]               = {padded, kernel.interleaved, kernel.probability_layout(mode), paired_kv, packed_output};
+            const uint32_t constant_count            = packed_output ? uint32_t(std::size(constants)) : 2u + uint32_t(native_fp8) + uint32_t(kernel.depth == WMMA_EDGE);
+            const ggml_ext_vulkan_binding bindings[] = {w.q, w.k, w.v, w.qs, w.ks, w.vs, w.correction, {output}};
             const uint32_t rows                      = direct_kv ? 128 : 64;
             const uint32_t groups[]                  = {(pc.queries + rows - 1) / rows, uint32_t(q->ne[2] * q->ne[3]), 1};
             auto dispatch                            = [&](const char* name, const auto& k16, const auto& k32) {
@@ -937,11 +987,12 @@ namespace sd_vulkan_attention {
                                                            1, 0, nullptr, 0, 32, true};
                 fragments                               = probe(backend, pipeline);
             }
-            static std::map<ggml_backend_dev_t, Kernel> kernels;
+            std::unique_lock<std::mutex> lock(layouts_mutex);
             auto* kernel = &kernels.emplace(dev, Kernel{depth, bits == 4, (fp8 & depth) != 0, (fp8_half & depth) != 0,
                                                         (fragments & 1) != 0, fragments == 3,
                                                         probabilities & layout_mask, (probabilities >> SAGE_LAYOUT_BITS) & layout_mask})
                                 .first->second;
+            lock.unlock();
             if (kernel->register_p)
                 LOG_VERBOSE("%s: SageAttention FP8 register layout matched", ggml_backend_name(backend));
             if (depth == WMMA_EDGE)
@@ -959,6 +1010,7 @@ namespace sd_vulkan_attention {
             desc.priority             = 100;
             desc.user_data            = kernel;
             desc.supports             = supports;
+            desc.match                = match_output;
             desc.prepare              = prepare;
             desc.execute              = execute;
             desc.destroy              = destroy;
@@ -980,6 +1032,19 @@ namespace sd_vulkan_attention {
                 GGML_ASSERT(ggml_ext_register_kernel(dev, &desc));
             }
         }
+    }
+
+    bool supports_half_output(ggml_backend_dev_t device, const ggml_tensor* attention) {
+        if (attention->op == GGML_OP_FLASH_ATTN_EXT) {
+            std::lock_guard<std::mutex> lock(layouts_mutex);
+            const auto it = registered_layouts.find(device);
+            return it != registered_layouts.end() && supports(device, attention, &it->second) && direct_fragments(device, attention, it->second);
+        }
+        if (ggml_ext_op_get(attention) != sd_ggml_sage_attn_op())
+            return false;
+        std::lock_guard<std::mutex> lock(layouts_mutex);
+        const auto it = sage::kernels.find(device);
+        return it != sage::kernels.end() && sage::half_output(it->second, attention);
     }
 }
 

@@ -1,12 +1,15 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : enable
 #include "rms_limits.h"
+#include "f16_rne.glsl"
 
 layout(local_size_x = SD_RMS_THREADS) in;
 layout(binding = 0) readonly buffer Input { float x[]; };
 layout(binding = 1) readonly buffer Weight { float weight[]; };
 layout(binding = 2) readonly buffer Bias { float bias[]; };
 layout(binding = 3) writeonly buffer Output { float dst[]; };
+layout(binding = 3) writeonly buffer HalfOutput { uint dst16[]; };
+layout(constant_id = 0) const bool PACK = false;
 layout(push_constant) uniform Parameters {
     uint columns, stride1, stride2, stride3;
     uint x_offset, weight_offset, bias_offset, dst_offset;
@@ -43,6 +46,14 @@ void main() {
     const float mean = sums[0].x / p.columns;
     const float variance = sums[0].y / p.columns - mean * mean;
     const float inv_std = inversesqrt(variance + p.eps);
+    if (PACK) {
+        for (uint col = tid * 2; col < p.columns; col += SD_RMS_THREADS * 2) {
+            const float a = affine((x[base + col] - mean) * inv_std, col);
+            const float b = affine((x[base + col + 1] - mean) * inv_std, col + 1);
+            dst16[p.dst_offset + (row * p.columns + col) / 2] = f16_rne(a) | (f16_rne(b) << 16);
+        }
+        return;
+    }
     [[unroll]] for (uint col = tid; col < p.columns; col += SD_RMS_THREADS) {
         dst[p.dst_offset + row * p.columns + col] = affine((x[base + col] - mean) * inv_std, col);
     }

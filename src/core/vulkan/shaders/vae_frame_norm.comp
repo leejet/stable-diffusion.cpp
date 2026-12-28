@@ -38,6 +38,13 @@ float block_sum(float value) {
     return total;
 }
 
+// Restrict precise arithmetic to the separate affine product. Propagating it
+// into GroupNorm changes the native variance calculation on RADV.
+float affine(float normalized, float gain, float offset) {
+    precise float product = normalized * gain;
+    return product + offset;
+}
+
 void main() {
     const uint tid           = gl_LocalInvocationID.x;
     const uint first_channel = (gl_WorkGroupID.x % p.groups) * p.group_channels;
@@ -67,7 +74,7 @@ void main() {
         for (uint pixel = tid; pixel < p.spatial; pixel += BLOCK_SIZE) {
             const uint index             = base + channel * plane_stride + pixel;
             const float normalized       = (src[p.input_offset + index] - mean) * scale;
-            precise float value          = normalized * gain + offset;
+            const float value            = affine(normalized, gain, offset);
             dst[p.output_offset + index] = value / (1.0 + exp(-value));
         }
     }

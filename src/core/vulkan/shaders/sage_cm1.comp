@@ -191,6 +191,11 @@ layout(binding = 7, std430) writeonly buffer Dst {
 layout(binding = 7, std430) writeonly buffer Dst4 {
     vec4 dst4[];
 };
+#include "f16_rne.glsl"
+layout(constant_id = 4) const bool HALF_OUTPUT = false;
+layout(binding = 7, std430) writeonly buffer HalfOutput {
+    uvec2 dst16[];
+};
 #endif
 layout(push_constant) uniform Parameters {
     uint dim, queries, keys, heads, queries_per_kv;
@@ -594,7 +599,11 @@ void main() {
                         const vec2 s = v_stats[kv * D + channel + i];
                         out4[i]      = result[d][j + i] / sum[r] * s.y + s.x;
                     }
-                    dst4[(out_base + channel) / 4] = out4;
+                    const uint index = (out_base + channel) / 4;
+                    if (HALF_OUTPUT)
+                        dst16[index] = pack_f16_rne(out4);
+                    else
+                        dst4[index] = out4;
                 }
             }
             continue;

@@ -47,7 +47,7 @@ function(sd_vulkan_shader NAME SHADER ENABLED)
         if(SHADER MATCHES "^(layer_norm|rms_modulate|modulate_convrot|rms_pack_f16)$")
             list(APPEND SHADER_DEPS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/rms_limits.h")
         endif()
-        if(SHADER STREQUAL "attention_pack_v" OR NAME MATCHES "^mul_mat_f16.*_cm1_amd$"
+        if(SHADER STREQUAL "attention_pack_v" OR SHADER STREQUAL "layer_norm" OR SHADER STREQUAL "sage_cm1" OR NAME MATCHES "^mul_mat_f16.*_cm1_amd$"
            OR NAME MATCHES "^(pack_swiglu|rms_affine_pack|rms_pack)_f16$")
             list(APPEND SHADER_DEPS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/f16_rne.glsl")
         endif()

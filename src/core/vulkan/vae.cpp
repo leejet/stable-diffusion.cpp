@@ -1,5 +1,6 @@
 #include "audio_activation1d_f16.h"
 #include "audio_activation1d_f32.h"
+#include "core/ggml_extend_backend.h"
 #include "core/ggml_extensions.h"
 #include "core/vae_tile.h"
 #include "ggml-ext-vulkan.h"
@@ -203,7 +204,7 @@ namespace sd_vulkan_vae {
                bounded(dst, info) && bounded(dst->src[0], info) && bounded(dst->src[1], info) && bounded(dst->src[2], info) &&
                info.max_group_size[0] >= 512 && info.max_group_invocations >= 512 && info.max_push_constants >= sizeof(FrameNormParameters) &&
                dst->ne[0] * dst->ne[1] % 512 == 0 && dst->ne[3] / dst->src[1]->ne[0] * norm.groups <= info.max_group_count[0] &&
-               dst->ne[2] <= info.max_group_count[1] && has_workgroup_f16_coopmat(device);
+               dst->ne[2] <= info.max_group_count[1] && (has_workgroup_f16_coopmat(device) || (dst->ne[2] == 1 && sd_backend_is_amd_vulkan(device)));
     }
 
     static ggml_status frame_norm_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
