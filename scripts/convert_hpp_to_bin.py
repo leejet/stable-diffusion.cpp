@@ -97,6 +97,10 @@ while p < s:
                 out_name = f"{args.output_prefix}"
                 last_token = ""
             elif 123 == l:  # {
+                if is_written:
+                    print(f"{ERP}the header should contain exactly 1 array\n")
+                    is_error = True
+                    break
                 if is_array:
                     print(f"{ERP}array must be 1-dimensional\n")
                     is_error = True
