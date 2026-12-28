@@ -15,6 +15,7 @@ BUFSIZE = max(1, args.buffer_size)
 ERP = f"\n{sys.argv[0]}: "
 IFL = f"\"{args.input_hpp}\""
 ERS = 5  # syntax error
+TFL = f"{args.output_bin}_sd_tmp"
 if not (os.path.exists(args.input_hpp) and os.path.isfile(args.input_hpp)):
     print(f"{ERP}{IFL} is not a file\n")
     quit(1)
@@ -119,11 +120,11 @@ while p < s:
                 print("\r%0.2f%%,\t%s\u001b[K" % (e / s * 100, array_name))
                 need_tail = abs(e - s) / s >= 0.00005
                 try:
-                    with open(args.output_bin, "wb") as o:
+                    with open(TFL, "wb") as o:
                         o.write(array_data)
                         is_written = True
                 except:
-                    print(f"{ERP}error writing \"{args.output_bin}\"\n")
+                    print(f"{ERP}error writing \"{TFL}\"\n")
                     error_code = 6
                     break
                 array_data = bytearray()
@@ -155,14 +156,31 @@ elif s == 0:  # output is not created
 elif not is_written:
     print(f"{ERP}no arrays were written\n")
     error_code = 8
+
+if os.path.exists(args.output_bin):
+    try:
+        os.remove(args.output_bin)
+    except:
+        print(f"{ERP}error deleting \"{args.output_bin}\"\n")
 if error_code:
     print(f"{ERP}\"{args.output_bin}\" decoding incomplete, stopped at position {p + c}, last token was: \"{last_token}\"\n")
-    if os.path.exists(args.output_bin):
+    if os.path.exists(TFL):
         try:
-            os.remove(args.output_bin)
+            os.remove(TFL)
         except:
-            print(f"{ERP}error deleting \"{args.output_bin}\"\n")
-            error_code += 16
-elif need_tail:
-    print()
+            print(f"{ERP}error deleting \"{TFL}\"\n")
+else:
+    try:
+        os.rename(TFL, args.output_bin)
+        if need_tail:
+            print()
+    except:
+        error_code = 6  # treat as write error
+        print(f"{ERP}error renaming to \"{args.output_bin}\"\n")
+        if os.path.exists(TFL):
+            try:
+                os.remove(TFL)
+            except:
+                print(f"{ERP}error deleting \"{TFL}\"\n")
+    
 quit(error_code)
