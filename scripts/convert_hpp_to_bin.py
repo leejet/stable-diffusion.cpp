@@ -14,11 +14,11 @@ args = parser.parse_args()
 BUFSIZE = max(1, args.buffer_size)
 ERP = f"\n{sys.argv[0]}: "
 IFL = f"\"{args.input_hpp}\""
-if args.input_hpp == args.output_prefix:
-    print(f"{ERP}overwriting of input file ({IFL}) is not supported\n")
-    quit(1)
 if not (os.path.exists(args.input_hpp) and os.path.isfile(args.input_hpp)):
     print(f"{ERP}{IFL} is not a file\n")
+    quit(1)
+if args.input_hpp == args.output_prefix or (os.path.exists(args.output_prefix) and os.path.samefile(args.input_hpp, args.output_prefix)):
+    print(f"{ERP}overwriting of input file ({IFL}) is not supported\n")
     quit(2)
 try:
     f = open(args.input_hpp, 'rb')
@@ -127,6 +127,7 @@ while p < s:
                 array_data = bytearray()
                 array_name = ""
                 is_array = False
+                a5 = False
         c += 1
     if is_error:
         break
