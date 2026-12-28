@@ -8,16 +8,17 @@ def isAl_Num(l):
 
 parser = argparse.ArgumentParser(description="Converts embedded in *.hpo tokenizers into binary form.")
 parser.add_argument("-i", "--input-hpp", required=True)
-parser.add_argument("-op", "--output-prefix", required=True)
+parser.add_argument("-o", "--output-bin", required=True)
 parser.add_argument("-b", "--buffer-size", type=int, default=655360, required=False)
 args = parser.parse_args()
 BUFSIZE = max(1, args.buffer_size)
 ERP = f"\n{sys.argv[0]}: "
 IFL = f"\"{args.input_hpp}\""
+ERS = 5  # syntax error
 if not (os.path.exists(args.input_hpp) and os.path.isfile(args.input_hpp)):
     print(f"{ERP}{IFL} is not a file\n")
     quit(1)
-if args.input_hpp == args.output_prefix or (os.path.exists(args.output_prefix) and os.path.samefile(args.input_hpp, args.output_prefix)):
+if args.input_hpp == args.output_bin or (os.path.exists(args.output_bin) and os.path.samefile(args.input_hpp, args.output_bin)):
     print(f"{ERP}overwriting of input file ({IFL}) is not supported\n")
     quit(2)
 try:
@@ -29,32 +30,31 @@ f.seek(0, 2)
 s = f.tell()
 print(f"parsing {IFL}, {s} bytes")
 array_name = ""
+is_written = False
 array_data = bytearray()
-is_array = False
-last_token = ""
 token = ""
-out_name = f"{args.output_prefix}___error"
+last_token = ""
+is_array = False
+a5 = False
+error_code = 0
+need_tail = True
 p = 0
 c = 0
-is_error = False
-is_written = False
-a5 = False
-need_tail = True
 while p < s:
     try:
         f.seek(p, 0)
         b = f.read(BUFSIZE)
     except:
         print(f"{ERP}cannot read {IFL}\n")
-        f.close()
-        quit(4)
+        error_code = 4
+        break
     m = len(b)
     while c < m:
         if a5:
             try:
                 array_data += bytes([int(last_token, 16)])
             except:
-                is_error = True
+                error_code = ERS
                 break
             last5 = (m - c) % 5
             t = b[c:(m - last5)].decode("latin-1").split(",")[:-1]
@@ -78,7 +78,7 @@ while p < s:
                     try:
                         array_data += bytes([int(last_token, 16)])
                     except:
-                        is_error = True
+                        error_code = ERS
                         break
                     last_token = ""
         else:
@@ -89,53 +89,51 @@ while p < s:
                     a5 = True  # attempting 5-byte format after 1 successful number
             if 91 == l:  # [
                 array_name = last_token
-                # array name can be used as suffix:
-                #out_name = f"{args.output_prefix}___{array_name}.bin"
-                # but then a manual mapping between definition names
-                # and decoded files will be needed in CMake,
-                # therefore simple 1 header = 1 array = 1 bin is assumed
-                out_name = f"{args.output_prefix}"
                 last_token = ""
             elif 123 == l:  # {
                 if is_written:
                     print(f"{ERP}the header should contain exactly 1 array\n")
-                    is_error = True
+                    error_code = ERS
                     break
                 if is_array:
                     print(f"{ERP}array must be 1-dimensional\n")
-                    is_error = True
+                    error_code = ERS
                     break
                 is_array = True
                 last_token = ""
             elif 125 == l:  # }
                 if not len(array_name):
                     print(f"{ERP}array name not found\n")
-                    is_error = True
+                    error_code = ERS
                     break
                 if len(last_token):  # can be empty after 5-byte
                     try:
                         array_data += bytes([int(last_token, 16)])
                     except:
-                        is_error = True
+                        error_code = ERS
                         break
                     last_token = ""
                 e = p + c + 2
                 print("\r%0.2f%%,\t%s\u001b[K" % (e / s * 100, array_name))
                 need_tail = abs(e - s) / s >= 0.00005
                 try:
-                    with open(out_name, "wb") as o:
+                    with open(args.output_bin, "wb") as o:
                         o.write(array_data)
                         is_written = True
                 except:
-                    print(f"{ERP}error writing \"{out_name}\"\n")
-                    f.close()
-                    quit(5)
+                    print(f"{ERP}error writing \"{args.output_bin}\"\n")
+                    error_code = 6
+                    break
                 array_data = bytearray()
                 array_name = ""
                 is_array = False
                 a5 = False
+            elif 32 == l and is_array:
+                print(f"{ERP}array should not contain spaces\n")
+                error_code = ERS
+                break
         c += 1
-    if is_error:
+    if error_code:
         break
     p += m
     c = 0
@@ -144,16 +142,23 @@ while p < s:
 
 f.close()
 if is_array:
-    print(f"{ERP}\"{out_name}\" decoding incomplete, stopped at position {p + c}, last token was: \"{last_token}\"\n")
-    quit(6)
-elif s == 0:
+    error_code = ERS
+if error_code == ERS:
+    print(f"{ERP}interrupted or is unsupported syntax in {IFL}.\nNote that comments and digraphs aren't supported.\n")
+if error_code:
+    print(f"{ERP}\"{args.output_bin}\" decoding incomplete, stopped at position {p + c}, last token was: \"{last_token}\"\n")
+    if os.path.exists(args.output_bin):
+        try:
+            os.remove(args.output_bin)
+        except:
+            print(f"{ERP}error deleting \"{args.output_bin}\"\n")
+            error_code += 16
+elif s == 0:  # output is not created
     print(f"{ERP}{IFL} is empty\n")
-    quit(7)
-elif is_error:
-    print(f"{ERP}interrupted or unsupported syntax in {IFL}.\nNote that comments and digraphs aren't supported.\n")
-    quit(8)
+    error_code = 7
 elif not is_written:
     print(f"{ERP}no arrays were written\n")
-    quit(9)
+    error_code = 8
 elif need_tail:
     print()
+quit(error_code)
