@@ -105,24 +105,26 @@ namespace sd_cpu {
         return _mm_cvtsi128_si32(sum);
     }
 
-    // maddubs needs an unsigned operand: |w| * (x with the sign of w). Weights may be -128, whose absolute value fits
-    // uint8, while x is never -128. Two products are at most 2 * 128 * 127, so the int16 sums do not saturate.
+    SD_TARGET("avx2")
+    static inline __m256i load_i8_as_i16(const int8_t* src) {
+        return _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src)));
+    }
+
+    // Widening to int16 keeps every product exact, also when x and w are both -128.
     SD_TARGET("avx2")
     static void tile_avx2(const int8_t* const* x, const int8_t* const* w, int64_t k, int32_t* sums) {
-        const __m256i ones = _mm256_set1_epi16(1);
         __m256i acc[tile_input_rows][tile_weight_rows];
         for (auto& row : acc)
             for (auto& v : row)
                 v = _mm256_setzero_si256();
-        for (int64_t i = 0; i < k; i += sizeof(__m256i)) {
+        for (int64_t i = 0; i < k; i += sizeof(__m128i)) {
+            __m256i xv[tile_input_rows];
+            for (int r = 0; r < tile_input_rows; ++r)
+                xv[r] = load_i8_as_i16(x[r] + i);
             for (int c = 0; c < tile_weight_rows; ++c) {
-                const __m256i wv    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w[c] + i));
-                const __m256i w_abs = _mm256_abs_epi8(wv);
-                for (int r = 0; r < tile_input_rows; ++r) {
-                    const __m256i xv    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[r] + i));
-                    const __m256i pairs = _mm256_maddubs_epi16(w_abs, _mm256_sign_epi8(xv, wv));
-                    acc[r][c]           = _mm256_add_epi32(acc[r][c], _mm256_madd_epi16(pairs, ones));
-                }
+                const __m256i wv = load_i8_as_i16(w[c] + i);
+                for (int r = 0; r < tile_input_rows; ++r)
+                    acc[r][c] = _mm256_add_epi32(acc[r][c], _mm256_madd_epi16(xv[r], wv));
             }
         }
         for (int r = 0; r < tile_input_rows; ++r)
@@ -254,7 +256,7 @@ namespace sd_cpu {
                 return {tile_avx_vnni, sizeof(__m256i), -INT8_MIN};
 #endif
             case SIMDLevel::AVX2:
-                return {tile_avx2, sizeof(__m256i), 0};
+                return {tile_avx2, sizeof(__m128i), 0};
             default:
                 break;
         }
@@ -346,10 +348,10 @@ namespace sd_cpu {
                     weights[j] = static_cast<const int8_t*>(args.weight) + col * k;
                 }
                 if (kernel.input_shift) {
-                    int32_t weight_sum = 0;
+                    uint32_t weight_sum = 0;
                     for (int64_t i = 0; i < k_tiled; ++i)
-                        weight_sum += weights[j][i];
-                    shift_sums[j] = uint32_t(kernel.input_shift) * uint32_t(weight_sum);
+                        weight_sum += uint32_t(int32_t(weights[j][i]));
+                    shift_sums[j] = uint32_t(kernel.input_shift) * weight_sum;
                 }
             }
 
