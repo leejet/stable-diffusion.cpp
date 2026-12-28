@@ -143,7 +143,7 @@ while p < s:
         print("\r%0.2f%%" % (p / s * 100), end="\u001b[K")
 
 f.close()
-if is_array and 0 == ERS:
+if is_array and error_code == 0:
     error_code = ERS
 if error_code == ERS:
     print(f"{ERP}interrupted or is unsupported syntax in {IFL}.\nNote that comments and digraphs aren't supported.\n")
