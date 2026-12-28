@@ -41,8 +41,15 @@ namespace SD_CUDA_NAMESPACE {
         }
     };
 
+    // Keep overflowing GEGLU activations in FP16 by scaling by an exact power of two.
+    static __device__ __forceinline__ unsigned geglu_shift(float peak) {
+        constexpr float half_max = 65504.f;
+        return peak > half_max && isfinite(peak) ? ilogbf(peak) - ilogbf(half_max) + 1 : 0;
+    }
+
     namespace sd_bf16 {
-        ggml_status hip_gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output, bool narrow);
+        ggml_status hip_gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output,
+                             bool narrow, ggml_prec acc = GGML_PREC_UNDEFINED);
     }
 
     using CUDABFloat16  = __hip_bfloat16;

@@ -1158,8 +1158,21 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
                                  ggml_tensor* w,
                                  ggml_tensor* b,
                                  int num_groups,
-                                 float eps) {
+                                 float eps,
+                                 bool silu) {
     auto ctx = runner_ctx->ggml_ctx;
+#ifndef SD_USE_UPSTREAM_GGML
+    if (silu && runner_ctx->backend && w && b && x->ne[2] == w->ne[0] && ggml_is_contiguous(x)) {
+        // FrameNorm stores [width, height, frames, channels * batch].
+        auto* frames          = ggml_reshape_4d(ctx, x, x->ne[0], x->ne[1], 1, x->ne[2] * x->ne[3]);
+        ggml_tensor* inputs[] = {frames, w, b};
+        const SDVAEFrameNormParams params{num_groups, eps};
+        sd_ggml_register_extensions(runner_ctx->backend);
+        auto* fused = ggml_ext_op_create(ctx, sd_ggml_vae_frame_norm_op(), inputs, 3, &params);
+        if (fused && ggml_backend_supports_op(runner_ctx->backend, fused))
+            return ggml_reshape(ctx, fused, x);
+    }
+#endif
     if (ggml_n_dims(x) >= 3 && w != nullptr && b != nullptr) {
         w = ggml_reshape_4d(ctx, w, 1, 1, w->ne[0], 1);
         b = ggml_reshape_4d(ctx, b, 1, 1, b->ne[0], 1);
@@ -1170,7 +1183,7 @@ ggml_tensor* ggml_ext_group_norm(GGMLRunnerContext* runner_ctx,
         x = ggml_mul_inplace(ctx, x, w);
         x = ggml_add_inplace(ctx, x, b);
     }
-    return x;
+    return silu ? ggml_silu_inplace(ctx, x) : x;
 }
 
 ggml_tensor* ggml_ext_timestep_embedding(GGMLRunnerContext* runner_ctx,

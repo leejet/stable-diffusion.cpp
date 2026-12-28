@@ -175,7 +175,8 @@ namespace SD_CUDA_NAMESPACE {
         }
 
 #if defined(SD_CUDA_VENDOR_HIP)
-        ggml_status hip_gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output, bool narrow) {
+        ggml_status hip_gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output,
+                             bool narrow, ggml_prec acc) {
 #if HIP_VERSION >= 60500000 || defined(HIPBLAS_V2)
             constexpr auto f32_compute = HIPBLAS_COMPUTE_32F, f16_compute = HIPBLAS_COMPUTE_16F;
 #else
@@ -188,7 +189,7 @@ namespace SD_CUDA_NAMESPACE {
             const auto input_type   = w->type == GGML_TYPE_F16 ? HIPBLAS_R_16F : HIPBLAS_R_16B;
             constexpr auto f32_type = HIPBLAS_R_32F;
 #endif
-            const bool half_compute = narrow && w->type == GGML_TYPE_F16;
+            const bool half_compute = narrow && w->type == GGML_TYPE_F16 && acc == GGML_PREC_UNDEFINED;
             const float alpha = 1.f, beta = 0.f;
             const half alpha16 = __float2half(1.f), beta16 = __float2half(0.f);
             const void* a = half_compute ? static_cast<const void*>(&alpha16) : static_cast<const void*>(&alpha);

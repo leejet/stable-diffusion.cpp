@@ -41,7 +41,7 @@ namespace SD_CUDA_NAMESPACE {
                 return 0;
             const auto* node = ggml_graph_node(g, first);
             const auto* next = ggml_graph_node(g, first + 1);
-            if (node->op == GGML_OP_MUL) {
+            if (node->op == GGML_OP_MUL || node->op == GGML_OP_ADD) {
                 if (next->op != GGML_OP_ADD || (next->src[0] != node && next->src[1] != node))
                     return 0;
                 const auto* x        = node->src[0];
@@ -87,14 +87,17 @@ namespace SD_CUDA_NAMESPACE {
             }
             return 0;
         }
-        static __global__ void gated_residual(const float4* x, const float4* gate, const float4* residual, float4* dst, int64_t n4, int64_t count4) {
+        template <ggml_op Op>
+        static __global__ void affine_residual(const float4* x, const float4* gate, const float4* residual, float4* dst, int64_t n4, int64_t count4) {
             const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= count4)
                 return;
             const float4 a = x[i], g = gate[i % n4], r = residual[i];
-            // The graph performs two FP32 operations; contracting them into FMA changes rounding.
-            dst[i] = make_float4(__fadd_rn(__fmul_rn(a.x, g.x), r.x), __fadd_rn(__fmul_rn(a.y, g.y), r.y),
-                                 __fadd_rn(__fmul_rn(a.z, g.z), r.z), __fadd_rn(__fmul_rn(a.w, g.w), r.w));
+            // Preserve the two FP32 rounding points even with fast math enabled.
+            const auto apply = [](float v, float p, float skip) {
+                return __fadd_rn(Op == GGML_OP_MUL ? __fmul_rn(v, p) : __fadd_rn(v, p), skip);
+            };
+            dst[i] = make_float4(apply(a.x, g.x, r.x), apply(a.y, g.y, r.y), apply(a.z, g.z, r.z), apply(a.w, g.w, r.w));
         }
         template <bool Permuted>
         static __global__ void concat_cast(const float4* prefix, const float4* current, half2* dst, int64_t columns4, int64_t prefix_tokens, int64_t tokens, int64_t heads, int64_t count4) {
@@ -153,7 +156,7 @@ namespace SD_CUDA_NAMESPACE {
             const auto* a        = node->src[0];
             const auto* b        = node->op == GGML_OP_CONT || node->op == GGML_OP_CPY ? nullptr : node->src[1];
             auto* dst            = nodes[count - 1];
-            const auto* residual = node->op == GGML_OP_MUL ? (dst->src[0] == node ? dst->src[1] : dst->src[0]) : nullptr;
+            const auto* residual = node->op == GGML_OP_MUL || node->op == GGML_OP_ADD ? (dst->src[0] == node ? dst->src[1] : dst->src[0]) : nullptr;
             const bool gate      = residual != nullptr;
             const bool alias     = (overlaps(dst, a) && !(gate && dst->data == a->data)) || (b && overlaps(dst, b)) ||
                                    (residual && overlaps(dst, residual) && dst->data != residual->data);
@@ -163,8 +166,9 @@ namespace SD_CUDA_NAMESPACE {
             const int64_t count4  = ggml_nelements(dst) / 4;
             const unsigned blocks = unsigned((count4 + 255) / 256);
             if (gate) {
-                gated_residual<<<blocks, 256, 0, stream>>>(static_cast<const float4*>(a->data), static_cast<const float4*>(b->data),
-                                                           static_cast<const float4*>(residual->data), static_cast<float4*>(output), a->ne[0] / 4, count4);
+                auto kernel = node->op == GGML_OP_MUL ? affine_residual<GGML_OP_MUL> : affine_residual<GGML_OP_ADD>;
+                kernel<<<blocks, 256, 0, stream>>>(static_cast<const float4*>(a->data), static_cast<const float4*>(b->data),
+                                                   static_cast<const float4*>(residual->data), static_cast<float4*>(output), a->ne[0] / 4, count4);
             } else if (node->op == GGML_OP_CONCAT) {
                 const bool permuted = count == 3;
                 auto kernel         = permuted ? concat_cast<true> : concat_cast<false>;
@@ -196,6 +200,11 @@ namespace SD_CUDA_NAMESPACE {
         desc.name                 = "sd.gated_residual." SD_CUDA_NAME ".v1";
         desc.op                   = GGML_OP_MUL;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#if defined(SD_CUDA_VENDOR_HIP)
+        desc.name = "sd.bias_residual.hip.v1";
+        desc.op   = GGML_OP_ADD;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#endif
         desc.name = "sd.concat_cast." SD_CUDA_NAME ".v1";
         desc.op   = GGML_OP_CONCAT;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
