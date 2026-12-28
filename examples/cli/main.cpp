@@ -369,8 +369,15 @@ void parse_args(int argc, const char** argv, SDCliParams& cli_params, SDContextP
             set("width", std::to_string(*gen_params.width));
         if (gen_params.height)
             set("height", std::to_string(*gen_params.height));
-        if (gen_params.seed)
-            set("seed", std::to_string(*gen_params.seed));
+        if (gen_params.seed) {
+            auto seed = *gen_params.seed;
+            if (seed < 0) {
+                std::random_device entropy;
+                seed = std::uniform_int_distribution<int64_t>{}(entropy);
+                LOG_INFO("Using seed %lld", static_cast<long long>(seed));
+            }
+            set("seed", std::to_string(seed));
+        }
     }
 
     bool valid = cli_params.resolve_and_validate();

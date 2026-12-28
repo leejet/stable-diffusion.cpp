@@ -20,7 +20,7 @@ namespace KandinskyS2V {
 
     // Whisper log-Mel features for mono 16 kHz PCM. Centered 400-point periodic Hann,
     // hop 160, 128 area-normalized Slaney filters. Audio is padded to the chunk boundary.
-    static vector<float> mel(const vector<float>& pcm) {
+    static vector<float> mel(const vector<float>& pcm, CheckCancelled check_cancelled) {
         int frames = pcm.size() / 160;
         vector<float> out(frames * 128);
         vector<double> c(201 * 400), s(201 * 400);
@@ -37,6 +37,8 @@ namespace KandinskyS2V {
             hz[j]    = m < 15 ? m * 200 / 3 : 1000 * exp((m - 15) * log(6.4) / 27);
         }
         for (int t = 0; t < frames; t++) {
+            if (t % 100 == 0)
+                check_cancelled();
             double a[400], power[201];
             for (int j = 0; j < 400; j++) {
                 int i = abs(t * 160 + j - 200);
@@ -68,7 +70,7 @@ namespace KandinskyS2V {
         return out;
     }
 
-    static Conditioning prepare(const Models& models, const string& prompt, const vector<float>& pcm) {
+    static Conditioning prepare(const Models& models, const string& prompt, const vector<float>& pcm, CheckCancelled check_cancelled) {
         HFTokenizer q(models.tokenizer);
         CLIPTokenizer clip;
         string prefix = "<|im_start|>system\nYou are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.<|im_end|>\n<|im_start|>user\n";
@@ -83,11 +85,12 @@ namespace KandinskyS2V {
         if (ids.size() <= start.size() || ids.size() > 1024)
             throw runtime_error("expected a nonempty prompt, up to 1024 tokens including the system message");
         Conditioning result;
-        condition(models, ids, start.size(), other, mel(pcm), result);
+        condition(models, ids, start.size(), other, mel(pcm, check_cancelled), result, check_cancelled);
         return result;
     }
 
-    void generate(const Models& models, const string& prompt, uint64_t seed, const vector<float>& rgb, vector<float> pcm, int pixel_width, int pixel_height, int frames, uint8_t* output) {
+    static vector<vector<float>> sample(const Models& models, const string& prompt, uint64_t seed, const vector<float>& rgb, vector<float> pcm, int pixel_width, int pixel_height, int frames, CheckCancelled check_cancelled) {
+        check_cancelled();
         const int h = pixel_height / 8, width = pixel_width / 8;
         const int chunks = (frames + 124) / 125;
         pcm.resize(size_t(chunks) * 80000);
@@ -106,8 +109,10 @@ namespace KandinskyS2V {
         LOG_INFO("Kandinsky S2V %s Distill: %dx%d, %d frames, chunks: %d", models.pro ? "Pro" : "Lite", pixel_width, pixel_height, frames, chunks);
         if (prompt.empty())
             throw runtime_error("S2V Distill requires a prompt");
-        auto cond      = prepare(models, prompt, pcm);
+        auto cond = prepare(models, prompt, pcm, check_cancelled);
+        check_cancelled();
         cond.reference = encode(models.vae, rgb, h, width, seed);
+        check_cancelled();
         const int nt = int(cond.text.size() / 3584), na = 125;
         if (cond.audio.size() != size_t(chunks) * na * 3584)
             throw runtime_error("unexpected Omni audio length");
@@ -176,6 +181,7 @@ namespace KandinskyS2V {
             throw runtime_error("cannot allocate DiT weights");
         unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(buf, ggml_backend_buffer_free);
         for (auto& [pos, info] : offsets) {
+            check_cancelled();
             auto v       = w.at(info.first);
             size_t count = ggml_nelements(v);
             size_t bytes = count * (info.second == GGML_TYPE_BF16 ? 2 : 4);
@@ -220,8 +226,12 @@ namespace KandinskyS2V {
 
         // Reuse the DiT graph and weights. Supply the previous 30 latent frames at three scales.
         const int plane = h * width * 16;
-        vector<float> previous(32 * plane, 0.f);
+        const vector<float> initial(32 * plane, 0.f);
+        vector<vector<float>> latents;
+        latents.reserve(chunks);
         for (int chunk = 0; chunk < chunks; ++chunk) {
+            check_cancelled();
+            const auto& previous   = latents.empty() ? initial : latents.back();
             const auto audio_bytes = ggml_nbytes(w.at("audio"));
             ggml_backend_tensor_set(w.at("audio"), cond.audio.data() + chunk * na * 3584, 0, audio_bytes);
             upload("m1", g.patches(previous.data() + 30 * plane, 2, 1));
@@ -230,10 +240,12 @@ namespace KandinskyS2V {
             auto z = noise(seed, 32 * plane, chunk);
             PiFlow sampler;
             for (int i = 0; i < 16; ++i) {
+                check_cancelled();
                 upload("x", g.patches(z.data(), 32, 1));
                 upload("time", g.timesteps(sampler.sigma(), cfg.dim));
                 if (ggml_backend_sched_graph_compute(alloc, graph) != GGML_STATUS_SUCCESS)
                     throw runtime_error("S2V Distill inference failed");
+                check_cancelled();
                 vector<float> raw(ggml_nelements(out));
                 ggml_backend_tensor_get(out, raw.data(), 0, raw.size() * sizeof(float));
                 auto grid = g.unpack(raw.data());
@@ -242,14 +254,20 @@ namespace KandinskyS2V {
             }
             if (!all_of(z.begin(), z.end(), [](float v) { return isfinite(v); }))
                 throw runtime_error("non-finite S2V Distill latents");
-            previous = move(z);
-            if (chunk + 1 == chunks) {
-                scheduler.reset();
-                buffer.reset();
-            }
+            latents.push_back(move(z));
+        }
+        return latents;
+    }
+
+    void generate(const Models& models, const string& prompt, uint64_t seed, const vector<float>& rgb, vector<float> pcm, int pixel_width, int pixel_height, int frames, uint8_t* output, CheckCancelled check_cancelled) {
+        // Keep only host latents between stages so DiT allocations are gone before the first VAE decode.
+        auto latents     = sample(models, prompt, seed, rgb, move(pcm), pixel_width, pixel_height, frames, check_cancelled);
+        const int chunks = int(latents.size());
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            check_cancelled();
             LOG_INFO("Decoding Kandinsky S2V chunk %d/%d", chunk + 1, chunks);
-            decode(models.vae, previous, h, width, min(125, frames - chunk * 125),
-                   output + size_t(chunk) * 125 * pixel_width * pixel_height * 3);
+            decode(models.vae, move(latents[chunk]), pixel_height / 8, pixel_width / 8, min(125, frames - chunk * 125),
+                   output + size_t(chunk) * 125 * pixel_width * pixel_height * 3, check_cancelled);
         }
     }
 }  // namespace KandinskyS2V

@@ -35,19 +35,21 @@ namespace KandinskyS2V {
         return buf.cpu();
     }
 
-    void condition(const Models& models, const vector<int>& ids, size_t prefix, const vector<int>& clip_ids, const vector<float>& features, Conditioning& result) {
+    void condition(const Models& models, const vector<int>& ids, size_t prefix, const vector<int>& clip_ids, const vector<float>& features, Conditioning& result, CheckCancelled check_cancelled) {
+        check_cancelled();
         ck(cudaSetDevice(0));
         {
             omni::Thinker thinker(models.thinker);
             Buf<float> mel(features.size());
             mel.upload(features.data());
-            auto a       = thinker.audio(convert<bf>(mel), int(features.size() / 128));
+            auto a       = thinker.audio(convert<bf>(mel), int(features.size() / 128), check_cancelled);
             result.audio = convert<float>(a).cpu();
-            auto text    = convert<float>(thinker.text(ids)).cpu();
+            auto text    = convert<float>(thinker.text(ids, check_cancelled)).cpu();
             result.text.assign(text.begin() + prefix * 3584, text.end());
         }
+        check_cancelled();
         omni::Clip clip(models.clip);
-        auto pooled = clip.forward(clip_ids).cpu();
+        auto pooled = clip.forward(clip_ids, check_cancelled).cpu();
         size_t eos  = max_element(clip_ids.begin(), clip_ids.end()) - clip_ids.begin();
         for (size_t j = 0; j < 768; ++j)
             result.pooled.push_back(float(bf(pooled[eos * 768 + j])));
@@ -74,7 +76,7 @@ namespace KandinskyS2V {
     }
 
     // Decode overlapping windows of five latent frames, blending the shared four RGB frames.
-    void decode(const string& path, vector<float> z, int h, int w, int remaining, uint8_t* output) {
+    void decode(const string& path, vector<float> z, int h, int w, int remaining, uint8_t* output, CheckCancelled check_cancelled) {
         video::Model<bf> model(path, false);
         constexpr int frames = 32;
         int area             = h * w;
@@ -84,6 +86,7 @@ namespace KandinskyS2V {
         int pixels           = area * 64 * 3;
         constexpr int stride = 3;
         for (int t = 0; t < frames; t += stride) {
+            check_cancelled();
             int count = min(5, frames - t);
             Buf<float> raw(count * area * 16);
             raw.upload(z.data() + t * area * 16);

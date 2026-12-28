@@ -1,6 +1,7 @@
 #include <limits>
 #include "dgl/bindings/kandinsky_s2v.h"
 #include "dgl/bindings/arguments.h"
+#include "dgl/run_events.h"
 #include "runtime/audio_processing.h"
 #include "runtime/kandinsky_s2v.h"
 
@@ -69,13 +70,14 @@ namespace sd::dgl {
             if (!std::filesystem::is_regular_file(std::filesystem::u8path(*path)))
                 throw std::runtime_error("missing Kandinsky S2V model file: " + *path);
         }
+        check_run_cancelled();
         auto mono = sd::audio::downmix_to_mono(audio.data, audio.sample_count, audio.channels);
         auto pcm  = sd::audio::resample_audio(mono.data(), mono.size(), audio.sample_rate, 16000);
         if (pcm.empty())
             throw std::runtime_error("could not resample speech");
         auto output = make_tensor(SD_TENSOR_U8, std::vector<int64_t>{3, w, h, frames});
         KandinskyS2V::generate(models, get_string(args, "prompt"), get_int(args, "seed"), reference(image, w, h),
-                               std::move(pcm), w, h, frames, static_cast<uint8_t*>(output->mutable_data()));
+                               std::move(pcm), w, h, frames, static_cast<uint8_t*>(output->mutable_data()), check_run_cancelled);
         return Value::object(std::move(output));
 #endif
     }

@@ -1,6 +1,7 @@
 #ifndef __SD_MODEL_KANDINSKY_S2V_OMNI_CUH__
 #define __SD_MODEL_KANDINSKY_S2V_OMNI_CUH__
 #include "common.cuh"
+#include "runtime/kandinsky_s2v.h"
 namespace KandinskyS2V::gpu {
     namespace omni {
         template <class T>
@@ -148,9 +149,10 @@ namespace KandinskyS2V::gpu {
                 }
                 return out;
             }
-            B blocks_forward(B x, bool speech) {
+            B blocks_forward(B x, bool speech, CheckCancelled check_cancelled) {
                 int d = speech ? 1280 : 768, heads = d / 64;
                 for (int i = 0; i < (speech ? 32 : 12); i++) {
+                    check_cancelled();
                     string b   = (speech ? "audio_tower.layers." : "text_model.encoder.layers.") + to_string(i) + ".";
                     auto a     = norm(x, b + (speech ? "self_attn_layer_norm" : "layer_norm1"), d);
                     string att = b + "self_attn.";
@@ -185,7 +187,7 @@ namespace KandinskyS2V::gpu {
                 }
             }
 
-            B audio(B mel, int len) {
+            B audio(B mel, int len, CheckCancelled check_cancelled) {
                 B x = mel;
                 for (int layer = 1; layer <= 2; layer++) {
                     int d = layer == 1 ? 128 : 1280;
@@ -196,15 +198,16 @@ namespace KandinskyS2V::gpu {
                     activation<<<blocks(x.size), 256>>>(x.ptr(), int(x.size), 0);
                 }
                 add_pos<<<blocks(x.size), 256>>>(x.ptr(), len);
-                x = blocks_forward(x, true);
+                x = blocks_forward(x, true, check_cancelled);
                 B pooled(x.size / 2);
                 pool<<<blocks(pooled.size), 256>>>(pooled.ptr(), x.ptr(), int(pooled.size));
                 return linear(norm(pooled, "audio_tower.ln_post", 1280), "audio_tower.proj", 1280, 3584);
             }
-            B text(const vector<int>& ids) {
+            B text(const vector<int>& ids, CheckCancelled check_cancelled) {
                 load_group("model.embed_tokens.");
                 B x = lookup(ids, "model.embed_tokens.weight", "", 3584);
                 for (int i = 0; i < 28; i++) {
+                    check_cancelled();
                     string b = "model.layers." + to_string(i) + ".", att = b + "self_attn.", ff = b + "mlp.";
                     load_group(b);
                     auto a    = norm(x, b + "input_layernorm", 3584, true);
@@ -232,9 +235,9 @@ namespace KandinskyS2V::gpu {
                         check(w.emplace(name, f.read<float>(d)).second, "duplicate CLIP tensor: " + name);
                 }
             }
-            B forward(const vector<int>& ids) {
+            B forward(const vector<int>& ids, CheckCancelled check_cancelled) {
                 auto a = lookup(ids, "text_model.embeddings.token_embedding.weight", "text_model.embeddings.position_embedding.weight", 768);
-                return norm(blocks_forward(a, false), "text_model.final_layer_norm", 768);
+                return norm(blocks_forward(a, false, check_cancelled), "text_model.final_layer_norm", 768);
             }
         };
     }
