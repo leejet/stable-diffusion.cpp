@@ -45,10 +45,12 @@ while p < s:
         f.seek(p, 0)
         b = f.read(BUFSIZE)
     except:
-        print(f"{ERP}cannot read {IFL}\n")
         error_code = 4
         break
     m = len(b)
+    if m == 0:
+        error_code = 4
+        break
     while c < m:
         if a5:
             try:
@@ -145,6 +147,8 @@ if is_array:
     error_code = ERS
 if error_code == ERS:
     print(f"{ERP}interrupted or is unsupported syntax in {IFL}.\nNote that comments and digraphs aren't supported.\n")
+elif error_code == 4:
+    print(f"{ERP}cannot read {IFL}\n")
 if error_code:
     print(f"{ERP}\"{args.output_bin}\" decoding incomplete, stopped at position {p + c}, last token was: \"{last_token}\"\n")
     if os.path.exists(args.output_bin):
