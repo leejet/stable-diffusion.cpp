@@ -122,6 +122,7 @@ option(SD_BUILD_SHARED_LIBS          "sd: build shared libs" OFF)
 option(SD_BUILD_SHARED_GGML_LIB      "sd: build ggml as a separate shared lib" OFF)
 option(SD_USE_SYSTEM_GGML            "sd: use system-installed GGML library" OFF)
 option(SD_USE_UPSTREAM_GGML          "sd: build with upstream GGML instead of the patched GGML extensions" OFF)
+option(SD_USE_EMBED                  "sd: build tokenizers with #embed directive, needs c++23 and Python 3 support" OFF)
 set(SD_GGML_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ggml" CACHE PATH "sd: ggml source directory (also supplies private headers for system ggml)")
 #option(SD_BUILD_SERVER               "sd: build server example"                           ON)
 
@@ -326,6 +327,44 @@ file(GLOB SD_LIB_SOURCES CONFIGURE_DEPENDS
     "src/weights/*.cpp"
 )
 
+if(SD_USE_EMBED)
+    #using #embed for tokenizers to save ~2GB of preprocessor RAM
+    if (NOT Python3_EXECUTABLE)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        if (NOT Python3_EXECUTABLE)
+            message(FATAL_ERROR "Python 3 is needed for decoding.")
+        endif()
+    endif()
+    file(GLOB SD_TOKENIZER_HPPS CONFIGURE_DEPENDS
+        "src/tokenizers/vocab/*.hpp"
+    )
+    set(SD_TOKENIZER_EMBEDS "")
+    set(SD_TOKENIZER_DEFINES "")
+    set(SD_TOKENIZER_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/scripts/convert_hpp_to_bin.py")
+    foreach(HPP_FILE ${SD_TOKENIZER_HPPS})
+        get_filename_component(HPP_NAME ${HPP_FILE} NAME)
+        set(BIN_NAME ${HPP_NAME}.bin)
+        set(BIN_FILE ${CMAKE_BINARY_DIR}/${BIN_NAME})
+        file(RELATIVE_PATH BIN_RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/src/tokenizers/vocab/" "${BIN_FILE}")
+        # currently, all *.hpp have 1 array per file
+        set(DEF_NAME "${BIN_NAME}_ARRAY_FILE")
+        string(REPLACE "." "_" DEF_NAME ${DEF_NAME})
+        string(TOUPPER ${DEF_NAME} DEF_NAME)
+        add_custom_command(
+            COMMAND ${Python3_EXECUTABLE} "${SD_TOKENIZER_SCRIPT}" -i "${HPP_FILE}" -o "${BIN_FILE}"
+            OUTPUT ${BIN_FILE}
+            DEPENDS ${HPP_FILE} ${SD_TOKENIZER_SCRIPT}
+            VERBATIM)
+        list(APPEND SD_TOKENIZER_EMBEDS ${BIN_FILE})
+        list(APPEND SD_TOKENIZER_DEFINES "${DEF_NAME}=\"${BIN_RELATIVE}\"")
+    endforeach()
+    list(PREPEND SD_LIB_SOURCES "${SD_TOKENIZER_EMBEDS}")
+    message(STATUS "SD_TOKENIZER_DEFINES:")
+    foreach(SD_TOKENIZER ${SD_TOKENIZER_DEFINES})
+        message(STATUS "${SD_TOKENIZER}")
+    endforeach()
+endif()
+
 if(CMAKE_GENERATOR MATCHES "^Ninja")
     # Compile the vocabulary data alongside PCH generation to shorten the build tail.
     set(SD_VOCAB_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/tokenizers/vocab/vocab.cpp")
@@ -382,6 +421,11 @@ else()
         set(BUILD_SHARED_LIBS OFF)
     endif()
     add_library(${SD_LIB} STATIC ${SD_LIB_SOURCES})
+endif()
+
+if(SD_USE_EMBED)
+    target_compile_definitions(${SD_LIB} PRIVATE -DSD_USE_EMBED_FOR_TOKENIZERS)
+    target_compile_definitions(${SD_LIB} PRIVATE ${SD_TOKENIZER_DEFINES})
 endif()
 
 if(MSVC)
