@@ -829,12 +829,15 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     (void)sparse_exact_prefix;
 #endif
 
+    constexpr int64_t cuda_mma_min_head = 64;
     if (!skip_reshape) {
-#ifdef GGML_USE_HIP
-        // HIP flash attention can read token-major rows directly, including batched windows.
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+        // Keep batch separate from heads so flash attention writes token-major rows directly.
         constexpr size_t flash_alignment = 16;
-        const auto query_layout = reinterpret_cast<uintptr_t>(q->data) | q->view_offs | q->nb[1] | q->nb[2];
-        if (attn_type != SDAttentionType::DEFAULT && !mask && kv_scale == 1.f && sd_backend_is(backend, "ROCm") &&
+        const auto query_layout          = reinterpret_cast<uintptr_t>(q->data) | q->view_offs | q->nb[1] | q->nb[2];
+        const bool direct_rows           = sd_backend_is(backend, "ROCm") ||
+                                 (N > 1 && d_head >= cuda_mma_min_head && sd_backend_is(backend, "CUDA"));
+        if (attn_type != SDAttentionType::DEFAULT && !mask && kv_scale == 1.f && direct_rows &&
             q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
             query_layout % flash_alignment == 0 && d_head * sizeof(ggml_fp16_t) % flash_alignment == 0 &&
             ggml_are_same_shape(k, v) && q->ne[2] == k->ne[2] && q->ne[3] == 1 && k->ne[3] == 1 &&
@@ -843,7 +846,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                 return ggml_view_4d(ctx, rows, d_head, rows->ne[1], count, N, rows->nb[1], d_head * rows->nb[0], rows->nb[2], 0);
             };
             auto cast = [&](ggml_tensor* rows) {
-#ifndef SD_USE_UPSTREAM_GGML
+#if defined(GGML_USE_HIP) && !defined(SD_USE_UPSTREAM_GGML)
                 if (auto* packed = sd_hip::cast_attention_rows(ctx, backend, rows))
                     return packed;
 #endif
@@ -875,14 +878,15 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
     ggml_tensor* kqv = nullptr;
 
     auto build_kqv = [&](ggml_tensor* q_in, ggml_tensor* k_in, ggml_tensor* v_in, ggml_tensor* mask_in) -> ggml_tensor* {
-        const bool pad_head = d_head > 0 && d_head < 64 && q_in->ne[0] == d_head && k_in->ne[0] == d_head &&
+        const bool pad_head = d_head > 0 && d_head < cuda_mma_min_head && q_in->ne[0] == d_head && k_in->ne[0] == d_head &&
                               q_in->type == GGML_TYPE_F32 && k_in->type == GGML_TYPE_F32 &&
                               v_in->type == GGML_TYPE_F32 && sd_backend_supports_cuda_mma(backend);
         if (pad_head) {
             // CUDA FA MMA starts at 64 channels; keep the original head's attention scale.
-            q_in = ggml_pad(ctx, q_in, static_cast<int>(64 - d_head), 0, 0, 0);
-            k_in = ggml_pad(ctx, k_in, static_cast<int>(64 - d_head), 0, 0, 0);
-            v_in = ggml_pad(ctx, v_in, static_cast<int>(64 - d_head), 0, 0, 0);
+            const int padding = static_cast<int>(cuda_mma_min_head - d_head);
+            q_in              = ggml_pad(ctx, q_in, padding, 0, 0, 0);
+            k_in              = ggml_pad(ctx, k_in, padding, 0, 0, 0);
+            v_in              = ggml_pad(ctx, v_in, padding, 0, 0, 0);
         }
         if (kv_scale != 1.0f) {
             k_in = ggml_ext_scale(runner_ctx, k_in, kv_scale);
