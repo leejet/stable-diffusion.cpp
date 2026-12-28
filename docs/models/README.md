@@ -112,7 +112,7 @@ model guide.
 
 ## Image and video super-resolution
 
-- [ESRGAN and MoSR](esrgan.md)
+- [ESRGAN, MoSR and SRVGG](esrgan.md)
 - [Kandinsky ImageSR 2.0 and Flash](kandinsky_imagesr.md)
 - [RelayVSR](relay_vsr.md)
 - [SeedVR2](seedvr2.md)

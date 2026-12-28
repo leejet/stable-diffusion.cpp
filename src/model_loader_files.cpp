@@ -174,6 +174,9 @@ bool ModelLoader::add_file_impl(const std::string& path, const std::string& pref
     }
 
     ModelLoader parsed;
+    // Keep the upscaler-specific weight-dictionary policy in the scratch parser.
+    if (version_ == VERSION_ESRGAN)
+        parsed.version_ = VERSION_ESRGAN;
     try {
         if (!parsed.parse_file(root.path, "")) {
             return false;

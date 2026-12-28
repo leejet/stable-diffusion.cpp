@@ -98,7 +98,8 @@ static std::string torch_legacy_diagnostics(const std::string& file_path, const 
 
 bool read_torch_legacy_file(const std::string& file_path,
                             std::vector<TensorStorage>& tensor_storages,
-                            std::string* error) {
+                            std::string* error,
+                            bool upscaler_weights_only) {
     std::ifstream file(std::filesystem::u8path(file_path), std::ios::binary);
     if (!file.is_open()) {
         set_error(error, "failed to open '" + file_path + "'");
@@ -186,7 +187,8 @@ bool read_torch_legacy_file(const std::string& file_path,
                                            state_dict_size,
                                            tensor_storages,
                                            legacy_storage_map,
-                                           error)) {
+                                           error,
+                                           upscaler_weights_only)) {
             return false;
         }
 

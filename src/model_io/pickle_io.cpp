@@ -592,11 +592,46 @@ static void collect_tensors_from_pickle_value(const PickleValue& value,
     }
 }
 
+// BasicSR / Real-ESRGAN inference prefers EMA weights when present. Existing
+// generic checkpoint readers flatten every nested tensor dictionary; applying
+// that to both params and params_ema duplicates every name. Only the upscaler
+// requests this policy; do not change generic diffusion checkpoint handling.
+static void collect_upscaler_tensors(const PickleValue& root,
+                                     std::vector<TensorStorage>& tensor_storages) {
+    auto is_dict = [](const PickleValue& value) {
+        return value.kind == PickleValue::DICT || value.kind == PickleValue::ORDERED_DICT;
+    };
+    const PickleValue* weights = &root;
+    // Follow explicit weight wrappers only. Other nested dictionaries may be
+    // optimizer or scheduler metadata, not network parameters.
+    while (is_dict(*weights)) {
+        const PickleValue* selected = nullptr;
+        for (const char* key : {"params_ema", "params", "state_dict"}) {
+            for (const auto& item : weights->dict_items) {
+                if (item.first.kind == PickleValue::STRING && item.first.str_value == key && is_dict(item.second)) {
+                    selected = &item.second;
+                    break;
+                }
+            }
+            if (selected)
+                break;
+        }
+        if (!selected)
+            break;
+        weights = selected;
+    }
+
+    // Preserve the normal recursive collector for bare and nonstandard
+    // checkpoints. For explicit wrappers, ignore sibling weight dictionaries.
+    collect_tensors_from_pickle_value(*weights, tensor_storages);
+}
+
 bool parse_torch_state_dict_pickle(const uint8_t* buffer,
                                    size_t buffer_size,
                                    std::vector<TensorStorage>& tensor_storages,
                                    std::unordered_map<std::string, uint64_t>& storage_nbytes,
-                                   std::string* error) {
+                                   std::string* error,
+                                   bool upscaler_weights_only) {
     if (buffer_size < 2 || buffer[0] != 0x80 || buffer[1] < 2 || buffer[1] > 5) {
         set_error(error, "unsupported torch pickle protocol");
         return false;
@@ -616,7 +651,10 @@ bool parse_torch_state_dict_pickle(const uint8_t* buffer,
                     return false;
                 }
                 size_t old_tensor_count = tensor_storages.size();
-                collect_tensors_from_pickle_value(stack.back(), tensor_storages);
+                if (upscaler_weights_only)
+                    collect_upscaler_tensors(stack.back(), tensor_storages);
+                else
+                    collect_tensors_from_pickle_value(stack.back(), tensor_storages);
                 if (tensor_storages.size() == old_tensor_count) {
                     set_error(error, "torch pickle does not contain a supported state_dict");
                     return false;

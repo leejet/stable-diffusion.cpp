@@ -375,7 +375,7 @@ bool ModelLoader::init_from_safetensors_index_file(const std::string& file_path,
 bool ModelLoader::init_from_torch_legacy_file(const std::string& file_path, const std::string& prefix) {
     std::vector<TensorStorage> tensor_storages;
     std::string error;
-    if (!read_torch_legacy_file(file_path, tensor_storages, &error)) {
+    if (!read_torch_legacy_file(file_path, tensor_storages, &error, version_ == VERSION_ESRGAN)) {
         if ((!error.empty()) && (ends_with(file_path, ".pt") || ends_with(file_path, ".pth"))) {
             LOG_WARN("%s", error.c_str());
         }
@@ -401,7 +401,7 @@ bool ModelLoader::init_from_torch_legacy_file(const std::string& file_path, cons
 bool ModelLoader::init_from_torch_zip_file(const std::string& file_path, const std::string& prefix) {
     std::vector<TensorStorage> tensor_storages;
     std::string error;
-    if (!read_torch_zip_file(file_path, tensor_storages, &error)) {
+    if (!read_torch_zip_file(file_path, tensor_storages, &error, version_ == VERSION_ESRGAN)) {
         LOG_ERROR("%s", error.c_str());
         return false;
     }

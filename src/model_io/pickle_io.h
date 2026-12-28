@@ -16,6 +16,7 @@ bool parse_torch_state_dict_pickle(const uint8_t* buffer,
                                    size_t buffer_size,
                                    std::vector<TensorStorage>& tensor_storages,
                                    std::unordered_map<std::string, uint64_t>& storage_nbytes,
-                                   std::string* error = nullptr);
+                                   std::string* error         = nullptr,
+                                   bool upscaler_weights_only = false);
 
 #endif  // __SD_MODEL_IO_PICKLE_IO_H__
