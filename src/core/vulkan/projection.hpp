@@ -2,6 +2,23 @@
 
 #include "ggml-ext-vulkan.h"
 
+namespace sd_vulkan {
+    inline bool has_workgroup_f16_coopmat(ggml_backend_dev_t device, ggml_type acc = GGML_TYPE_F32,
+                                          uint32_t threads = 0, uint32_t m = 0, uint32_t n = 0, uint32_t k = 0) {
+        const auto reg      = ggml_backend_dev_backend_reg(device);
+        const auto query    = reinterpret_cast<ggml_ext_vulkan_compute_api_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_vulkan_compute_v1"));
+        const auto* service = query ? query() : nullptr;
+        ggml_ext_vulkan_matrix_properties prop;
+        for (uint32_t i = 0; service && service->matrix_properties(device, i, &prop); ++i) {
+            if (prop.flexible && prop.workgroup_scope && !prop.saturating && prop.a == GGML_TYPE_F16 && prop.b == GGML_TYPE_F16 &&
+                prop.accumulator == acc && prop.result == acc &&
+                (!threads || (prop.invocations == threads && m % prop.m == 0 && n % prop.n == 0 && k % prop.k == 0)))
+                return true;
+        }
+        return false;
+    }
+}
+
 namespace sd_vulkan_attention {
     bool supports_half_output(ggml_backend_dev_t device, const ggml_tensor* attention);
     bool supports_direct_rows(ggml_backend_dev_t device, int64_t dim, int64_t queries, int64_t keys);

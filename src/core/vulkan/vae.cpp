@@ -3,7 +3,7 @@
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_extensions.h"
 #include "core/vae_tile.h"
-#include "ggml-ext-vulkan.h"
+#include "projection.hpp"
 #include "swiglu_bias.h"
 #include "vae_finish.h"
 #include "vae_frame_norm.h"
@@ -182,19 +182,6 @@ namespace sd_vulkan_vae {
         return service->dispatch(e->backend, &pipeline, bindings, &p, groups);
     }
 
-    static bool has_workgroup_f16_coopmat(ggml_backend_dev_t device) {
-        const auto reg      = ggml_backend_dev_backend_reg(device);
-        const auto query    = reinterpret_cast<ggml_ext_vulkan_compute_api_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_vulkan_compute_v1"));
-        const auto* service = query ? query() : nullptr;
-        ggml_ext_vulkan_matrix_properties prop;
-        for (uint32_t i = 0; service && service->matrix_properties(device, i, &prop); ++i) {
-            if (prop.flexible && prop.workgroup_scope && !prop.saturating && prop.a == GGML_TYPE_F16 && prop.b == GGML_TYPE_F16 &&
-                prop.accumulator == GGML_TYPE_F32 && prop.result == GGML_TYPE_F32)
-                return true;
-        }
-        return false;
-    }
-
     static bool frame_norm_supports(ggml_backend_dev_t device, const ggml_tensor* dst, void*) {
         const auto* service = api(device);
         ggml_ext_vulkan_device_info info;
@@ -204,7 +191,7 @@ namespace sd_vulkan_vae {
                bounded(dst, info) && bounded(dst->src[0], info) && bounded(dst->src[1], info) && bounded(dst->src[2], info) &&
                info.max_group_size[0] >= 512 && info.max_group_invocations >= 512 && info.max_push_constants >= sizeof(FrameNormParameters) &&
                dst->ne[0] * dst->ne[1] % 512 == 0 && dst->ne[3] / dst->src[1]->ne[0] * norm.groups <= info.max_group_count[0] &&
-               dst->ne[2] <= info.max_group_count[1] && (has_workgroup_f16_coopmat(device) || (dst->ne[2] == 1 && sd_backend_is_amd_vulkan(device)));
+               dst->ne[2] <= info.max_group_count[1] && (sd_vulkan::has_workgroup_f16_coopmat(device) || (dst->ne[2] == 1 && sd_backend_is_amd_vulkan(device)));
     }
 
     static ggml_status frame_norm_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {

@@ -132,16 +132,7 @@ namespace sd_vulkan_attention {
             if (supported_dim(dim) && cm1_lengths(queries, keys) && registered_layouts.count(device))
                 return true;
         }
-        auto query = reinterpret_cast<ggml_ext_vulkan_compute_api_fn>(ggml_backend_reg_get_proc_address(
-            ggml_backend_dev_backend_reg(device), "ggml_ext_vulkan_compute_v1"));
-        const auto* compute = query ? query() : nullptr;
-        ggml_ext_vulkan_matrix_properties prop;
-        for (uint32_t i = 0; compute && compute->matrix_properties(device, i, &prop); ++i) {
-            if (prop.flexible && prop.workgroup_scope && prop.a == GGML_TYPE_F16 && prop.b == GGML_TYPE_F16 &&
-                prop.accumulator == GGML_TYPE_F32 && prop.result == GGML_TYPE_F32)
-                return true;
-        }
-        return false;
+        return sd_vulkan::has_workgroup_f16_coopmat(device);
     }
 
     static uint32_t probe(ggml_backend_t backend, const ggml_ext_vulkan_pipeline& pipeline) {
@@ -532,8 +523,10 @@ namespace sd_vulkan_attention {
 
         static bool half_output(const Kernel& kernel, const ggml_tensor* dst) {
             SDSageAttentionParams params;
-            return kernel.depth == WMMA_EDGE && !kernel.interleaved && padded_dim(dst->ne[0]) == dst->ne[0] &&
-                   sd_ggml_sage_attn_describe(dst, &params) && kernel.select(params.mode) == GGML_SAGE_ATTN_2;
+            if (kernel.interleaved || padded_dim(dst->ne[0]) != dst->ne[0] || !sd_ggml_sage_attn_describe(dst, &params))
+                return false;
+            const auto mode = kernel.select(params.mode);
+            return mode == GGML_SAGE_ATTN_2 || (kernel.depth == 32 && mode == GGML_SAGE_ATTN_2_PLUS_PLUS);
         }
 
         struct Workspace {
@@ -902,8 +895,9 @@ namespace sd_vulkan_attention {
             };
             const AttentionParams pc                 = {dim, uint32_t(q->ne[1]), uint32_t(k->ne[1]), uint32_t(q->ne[2]), uint32_t(q->ne[2] / k->ne[2]),
                                                         params.scale, params.v_scale};
-            const uint32_t constants[]               = {padded, kernel.interleaved, kernel.probability_layout(mode), paired_kv, packed_output};
-            const uint32_t constant_count            = packed_output ? uint32_t(std::size(constants)) : 2u + uint32_t(native_fp8) + uint32_t(kernel.depth == WMMA_EDGE);
+            const bool k16                           = kernel.depth == WMMA_EDGE;
+            const uint32_t constants[]               = {padded, kernel.interleaved, kernel.probability_layout(mode), k16 ? paired_kv : packed_output, packed_output};
+            const uint32_t constant_count            = 2u + uint32_t(native_fp8) + uint32_t(k16) + uint32_t(packed_output);
             const ggml_ext_vulkan_binding bindings[] = {w.q, w.k, w.v, w.qs, w.ks, w.vs, w.correction, {output}};
             const uint32_t rows                      = direct_kv ? 128 : 64;
             const uint32_t groups[]                  = {(pc.queries + rows - 1) / rows, uint32_t(q->ne[2] * q->ne[3]), 1};

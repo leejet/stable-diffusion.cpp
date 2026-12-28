@@ -252,7 +252,7 @@ ggml_tensor* ggml_ext_linear(GGMLRunnerContext* runner_ctx,
         if (force_prec_f32)
             ggml_prec_set_acc(result, GGML_PREC_F32);
 #if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
-        if ((input->op == GGML_OP_ADD || input->op == GGML_OP_RESHAPE) && sd_backend_is(runner_ctx->backend, "Vulkan"))
+        if ((input->op == GGML_OP_ADD || input->op == GGML_OP_RESHAPE || input->op == GGML_OP_GLU) && sd_backend_is(runner_ctx->backend, "Vulkan"))
             sd_vulkan_bf16::share_projection_input(ctx, runner_ctx->backend, result, runner_ctx->last_f16_projection_input);
 #endif
         return result;

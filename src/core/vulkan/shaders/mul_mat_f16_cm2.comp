@@ -1,0 +1,75 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x_id = 5) in;
+layout(constant_id = 0) const uint M = 64;
+layout(constant_id = 1) const uint N = 128;
+layout(constant_id = 2) const uint K = 64;
+layout(constant_id = 3) const bool GEGLU = false;
+layout(constant_id = 4) const bool HALF_OUTPUT = false;
+
+layout(push_constant) uniform Parameters {
+    uint cols, rows, k;
+} p;
+
+layout(binding = 0, std430) readonly buffer Weights { float16_t w[]; };
+layout(binding = 1, std430) readonly buffer Input { float16_t x[]; };
+layout(binding = 2, std430) writeonly buffer Output { float dst[]; };
+layout(binding = 2, std430) writeonly buffer HalfOutput { float16_t dst16[]; };
+layout(binding = 3, std430) readonly buffer Bias { float bias[]; };
+layout(binding = 4, std430) readonly buffer Skip { float skip[]; };
+
+float16_t geglu(const in uint r, const in uint c, const in float16_t a, const in float16_t b, const in uint col) {
+    precise float first  = clamp(float(a), -65504.0, 65504.0) + bias[col + r];
+    precise float second = clamp(float(b), -65504.0, 65504.0) + bias[col + r + p.cols];
+    const float val      = 0.7978845608028654 * second * (1.0 + 0.044715 * second * second);
+    return float16_t(0.5 * second * (2.0 - 2.0 / (exp(2.0 * val) + 1.0)) * first);
+}
+
+float residual(const in uint r, const in uint c, const in float value, const in uint row, const in uint col) {
+    precise float biased = clamp(value, -65504.0, 65504.0) + bias[col + r];
+    return biased + skip[(row + c) * p.cols + col + r];
+}
+
+#define ACC(T) coopmat<T, gl_ScopeWorkgroup, M, N, gl_MatrixUseAccumulator>
+void main() {
+    const uint col = gl_WorkGroupID.x * M;
+    const uint row = gl_WorkGroupID.y * N;
+    tensorViewNV<2, false, 1, 0> transpose = createTensorViewNV(2, false, 1, 0);
+    tensorLayoutNV<2> wl = createTensorLayoutNV(2);
+    tensorLayoutNV<2> xl = createTensorLayoutNV(2);
+    tensorLayoutNV<2> dl = createTensorLayoutNV(2);
+    // Complete tiles let the driver use aligned vector loads and stores.
+    wl = setTensorLayoutDimensionNV(wl, GEGLU ? 2 * p.cols : p.cols, p.k & ~(K - 1u));
+    xl = setTensorLayoutDimensionNV(xl, p.rows, p.k & ~(K - 1u));
+    dl = setTensorLayoutDimensionNV(dl, p.rows, p.cols & ~(M - 1u));
+    ACC(float16_t) sum = ACC(float16_t)(0.0);
+    ACC(float16_t) gate = ACC(float16_t)(0.0);
+    for (uint k = 0; k < p.k; k += K) {
+        coopmat<float16_t, gl_ScopeWorkgroup, M, K, gl_MatrixUseA> a;
+        coopmat<float16_t, gl_ScopeWorkgroup, K, N, gl_MatrixUseB> b;
+        coopMatLoadTensorNV(a, w, 0, sliceTensorLayoutNV(wl, col, M, k, K));
+        coopMatLoadTensorNV(b, x, 0, sliceTensorLayoutNV(xl, row, N, k, K), transpose);
+        sum = coopMatMulAdd(a, b, sum);
+        if (GEGLU) {
+            coopMatLoadTensorNV(a, w, 0, sliceTensorLayoutNV(wl, p.cols + col, M, k, K));
+            gate = coopMatMulAdd(a, b, gate);
+        }
+    }
+    if (HALF_OUTPUT) {
+        if (GEGLU)
+            coopMatPerElementNV(sum, sum, geglu, gate, col);
+        else
+            for (uint i = 0; i < sum.length(); ++i)
+                sum[i] = clamp(sum[i], float16_t(-65504.0), float16_t(65504.0));
+        coopMatStoreTensorNV(sum, dst16, 0, sliceTensorLayoutNV(dl, row, N, col, M), transpose);
+    } else {
+        ACC(float) output32 = ACC(float)(sum);
+        coopMatPerElementNV(output32, output32, residual, row, col);
+        coopMatStoreTensorNV(output32, dst, 0, sliceTensorLayoutNV(dl, row, N, col, M), transpose);
+    }
+}

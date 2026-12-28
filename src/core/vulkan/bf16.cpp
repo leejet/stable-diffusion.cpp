@@ -6,6 +6,7 @@
 #include "mul_mat_bf16_cm1_amd.h"
 #include "mul_mat_f16_cm1_amd.h"
 #include "mul_mat_f16_f32_cm1_amd.h"
+#include "mul_mat_f16_cm2.h"
 #include "pack_bf16.h"
 #include "pack_f16.h"
 #include "pack_swiglu_bf16.h"
@@ -19,6 +20,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <map>
@@ -118,6 +120,9 @@ namespace sd_vulkan_bf16 {
                     for (uint32_t i = 0; i < count; ++i) {
                         VkPhysicalDeviceShaderCoreProperties2AMD cores{};
                         cores.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CORE_PROPERTIES_2_AMD;
+                        VkPhysicalDeviceShaderSMBuiltinsPropertiesNV sm{};
+                        sm.sType    = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SM_BUILTINS_PROPERTIES_NV;
+                        cores.pNext = &sm;
                         VkPhysicalDevicePCIBusInfoPropertiesEXT pci{};
                         pci.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
                         pci.pNext = &cores;
@@ -125,11 +130,12 @@ namespace sd_vulkan_bf16 {
                         info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
                         info.pNext = &pci;
                         vkGetPhysicalDeviceProperties2(devices[i], &info);
-                        if (!cores.activeComputeUnitCount)
+                        const auto units = cores.activeComputeUnitCount ? cores.activeComputeUnitCount : sm.shaderSMCount;
+                        if (!units)
                             continue;
                         char id[16];
                         std::snprintf(id, sizeof(id), "%04x:%02x:%02x.%x", pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction);
-                        result.emplace(id, cores.activeComputeUnitCount);
+                        result.emplace(id, units);
                     }
                 }
             }
@@ -227,7 +233,38 @@ namespace sd_vulkan_bf16 {
         return true;
     }
 
-    static bool can_pack_projection(ggml_backend_dev_t device, const ggml_tensor* mat) {
+    constexpr uint32_t cm2_m = 64, cm2_n = 128, cm2_k = 64, cm2_threads = 128;
+
+    static bool cm2_available(ggml_backend_dev_t device) {
+        ggml_ext_vulkan_device_info info;
+        const auto* service = api(device);
+        return sizeof(sd_vulkan_shaders::mul_mat_f16_cm2) > 4 && service && service->device_info(device, &info) &&
+               info.float16 && !info.fusion_disabled && info.max_group_invocations >= cm2_threads && info.max_group_size[0] >= cm2_threads &&
+               sd_vulkan::has_workgroup_f16_coopmat(device, GGML_TYPE_F16, cm2_threads, cm2_m, cm2_n, cm2_k) &&
+               sd_vulkan::has_workgroup_f16_coopmat(device, GGML_TYPE_F32, cm2_threads, cm2_m, cm2_n, cm2_k);
+    }
+
+    static bool cm2_grid_supported(ggml_backend_dev_t device, const ggml_tensor* mat) {
+        // ggml_vk_guess_stream_k_groups partitions complete 256-element K blocks.
+        // A full wave of the largest native tile also fills every smaller tile grid.
+        constexpr int64_t k_block = 256, native_m = 128, native_n = 256;
+        const auto* units = active_compute_units(device);
+        if (!units || (mat->ne[0] / cm2_m) * (ggml_nrows(mat) / cm2_n) < *units)
+            return false;
+        const auto k = mat->src[0]->ne[0];
+        if (k <= k_block || k % k_block)
+            return true;
+        return mat->ne[0] % native_m == 0 && mat->ne[1] % native_n == 0 &&
+               (mat->ne[0] / native_m) * (ggml_nrows(mat) / native_n) % *units == 0 && !std::getenv("GGML_VK_FORCE_STREAM_K");
+    }
+
+    static bool cm2_projection(ggml_backend_dev_t device, const ggml_tensor* mat) {
+        return mat->src[1]->type == GGML_TYPE_F16 && mat->src[1]->ne[1] % cm2_n == 0 && mat->ne[0] % cm2_m == 0 &&
+               mat->src[1]->ne[0] % cm2_k == 0 && supports_mat(device, mat, GGML_TYPE_F16, false, true, 0, true) &&
+               cm2_grid_supported(device, mat);
+    }
+
+    static bool cm1_projection(ggml_backend_dev_t device, const ggml_tensor* mat) {
         ggml_ext_vulkan_device_info info;
         return available(device, GGML_TYPE_F16, false) && api(device)->device_info(device, &info) && !info.fusion_disabled &&
                supports_mat(device, mat, GGML_TYPE_F16, false, false, 0, true);
@@ -235,19 +272,33 @@ namespace sd_vulkan_bf16 {
 
     bool half_projection(ggml_backend_dev_t device, const ggml_tensor* mat) {
         // Without a bias the clamped FP16 accumulator is exactly representable in half storage.
-        return mat->op == GGML_OP_MUL_MAT && mat->src[1]->type == GGML_TYPE_F16 && can_pack_projection(device, mat);
+        return mat->op == GGML_OP_MUL_MAT && mat->src[1]->type == GGML_TYPE_F16 &&
+               (cm1_projection(device, mat) || (cm2_available(device) && cm2_projection(device, mat)));
     }
 
     void share_projection_input(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* mat, ggml_tensor*& cached) {
         auto* x      = mat->src[1];
         auto* device = ggml_backend_get_device(backend);
-        if (x->type != GGML_TYPE_F32 || x->ne[0] >= native_split_k_min || mat->src[0]->type != GGML_TYPE_F16)
+        if (x->type != GGML_TYPE_F32 || mat->src[0]->type != GGML_TYPE_F16)
             return;
         const bool norm      = !x->view_src && x->op == GGML_OP_ADD && x->src[0]->op == GGML_OP_MUL && x->src[0]->src[0]->op == GGML_OP_NORM;
         const bool attention = x->op == GGML_OP_RESHAPE && sd_vulkan_attention::supports_half_output(device, x->src[0]);
         const bool reorder   = x->op == GGML_OP_RESHAPE && x->src[0]->op == GGML_OP_CONT && x->src[0]->src[0]->op == GGML_OP_VIEW &&
                                x->src[0]->src[0]->src[0]->op == GGML_OP_FLASH_ATTN_EXT;
-        if ((!norm && !attention && !reorder) || !can_pack_projection(device, mat))
+        const bool geglu     = x->op == GGML_OP_GLU && ggml_get_glu_op(x) == GGML_GLU_OP_GEGLU && x->op_params[1] == 1 &&
+                               x->src[0]->op == GGML_OP_ADD && x->src[0]->src[0]->op == GGML_OP_MUL_MAT &&
+                               x->ne[0] % cm2_m == 0 && cm2_available(device) && cm2_projection(device, x->src[0]->src[0]);
+        if (!norm && !attention && !reorder && !geglu)
+            return;
+        // ggml's workgroup cooperative matrix pipelines also narrow the RHS to FP16.
+        // Leave matrix-vector kernels and explicit source precision overrides alone.
+        ggml_ext_vulkan_device_info info;
+        const auto* service = api(device);
+        const auto prec     = ggml_prec_get_src(mat, 1);
+        const bool cm2      = x->ne[1] >= WMMA_EDGE && mat->ne[0] > 1 && ggml_is_matrix(mat->src[0]) && ggml_is_contiguous(x) &&
+                              (prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_F16) && service && service->device_info(device, &info) &&
+                              !info.fusion_disabled && info.float16 && sd_vulkan::has_workgroup_f16_coopmat(device);
+        if (!cm2 && (geglu || x->ne[0] >= native_split_k_min || !cm1_projection(device, mat)))
             return;
         // Native attention can return interleaved batch rows. Materialize them directly in FP16.
         auto* source = reorder ? x->src[0]->src[0] : x;
@@ -742,6 +793,54 @@ namespace sd_vulkan_bf16 {
                dst->ne[2] / HALF_SMALL_TILE <= info.max_group_count[1] && dst->ne[3] <= info.max_group_count[2];
     }
 
+    static int cm2_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
+        auto* g         = const_cast<ggml_cgraph*>(graph);
+        const auto* mat = ggml_graph_node(g, first);
+        ggml_ext_vulkan_device_info info;
+        if (!cm2_projection(device, mat) || !can_extend(g, first) || !api(device)->device_info(device, &info) ||
+            mat->ne[0] / cm2_m > info.max_group_count[0] || ggml_nrows(mat) / cm2_n > info.max_group_count[1])
+            return 0;
+        if (half_cast(ggml_graph_node(g, first + 1), mat))
+            return 2;
+        if (projection_length(g, first, info, true) != 3)
+            return 0;
+        const auto* last = ggml_graph_node(g, first + 2);
+        if (last->op == GGML_OP_ADD)
+            return 3;
+        if (last->op != GGML_OP_GLU || ggml_get_glu_op(last) != GGML_GLU_OP_GEGLU || last->ne[0] % cm2_m)
+            return 0;
+        return can_extend(g, first + 2) && half_cast(ggml_graph_node(g, first + 3), last) ? 4 : 0;
+    }
+
+    static ggml_status cm2_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
+        using namespace sd_vulkan_shaders;
+        const auto* dst            = nodes[count - 1];
+        const auto* w              = nodes[0]->src[0];
+        const auto* x              = nodes[0]->src[1];
+        const bool geglu           = count == 4;
+        const bool residual        = dst->op == GGML_OP_ADD;
+        const uint32_t params[]    = {uint32_t(dst->ne[0]), uint32_t(ggml_nrows(x)), uint32_t(x->ne[0])};
+        const uint32_t constants[] = {cm2_m, cm2_n, cm2_k, geglu, !residual, cm2_threads};
+        const uint32_t groups[]    = {params[0] / cm2_m, params[1] / cm2_n, 1};
+        const ggml_ext_vulkan_binding bindings[] = {{w}, {x}, {dst}, {geglu || residual ? nodes[1]->src[1] : w}, {residual ? dst->src[1] : w}};
+        const ggml_ext_vulkan_pipeline pipeline  = {"sd.matmul_f16_cm2.vulkan", mul_mat_f16_cm2, sizeof(mul_mat_f16_cm2),
+                                                    uint32_t(std::size(bindings)), sizeof(params), constants, uint32_t(std::size(constants))};
+        return api(ggml_backend_get_device(e->backend))->dispatch(e->backend, &pipeline, bindings, params, groups);
+    }
+
+    static void register_cm2(ggml_backend_dev_t device) {
+        if (!cm2_available(device))
+            return;
+        ggml_ext_kernel_desc desc = {};
+        desc.abi_version          = GGML_EXT_ABI_VERSION;
+        desc.name                 = "sd.matmul_f16_cm2.vulkan.v1";
+        desc.op                   = GGML_OP_MUL_MAT;
+        desc.priority             = 200;
+        desc.match                = cm2_match;
+        desc.execute              = cm2_execute;
+        GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+    }
+
     template <ggml_type Type, bool FP32Acc>
     static void register_kernels(ggml_backend_dev_t device) {
         bool large_tile = false, rms_pack = false;
@@ -792,6 +891,7 @@ bool sd_ggml_vulkan_cm1_swiglu_supported(ggml_backend_dev_t device, const ggml_t
 }
 
 void sd_ggml_register_vulkan_bf16(ggml_backend_dev_t device) {
+    sd_vulkan_bf16::register_cm2(device);
     sd_vulkan_bf16::register_kernels<GGML_TYPE_F16, false>(device);
     sd_vulkan_bf16::register_kernels<GGML_TYPE_F16, true>(device);
     sd_vulkan_bf16::register_kernels<GGML_TYPE_BF16, true>(device);
