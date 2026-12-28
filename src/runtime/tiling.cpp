@@ -112,27 +112,36 @@ static void sd_tensor_merge_2d(const sd::Tensor<float>& input,
         return x * x * x * (x * (6.0f * x - 15.0f) + 10.0f);
     };
 
-    for (int iy = y_skip; iy < height; iy++) {
-        for (int ix = x_skip; ix < width; ix++) {
-            int64_t src_xy = ix + width * iy;
-            int64_t ox     = (x + ix) % img_width;
-            int64_t oy     = (y + iy) % img_height;
-            int64_t dst_xy = ox + img_width * oy;
-            for (int64_t plane = 0; plane < plane_count; ++plane) {
-                float new_value = input[plane * input_plane + src_xy];
+    // The same blending weights apply to every channel and frame. Walk
+    // contiguous spans within a row, including when the tile wraps around.
+    auto axis_weights = [&](int64_t size, int64_t total, int offset, int skip, int overlap, bool circular) {
+        std::vector<float> weights(size, 1.f);
+        if (overlap > 0) {
+            for (int i = skip; i < size; ++i) {
+                const float left  = circular || offset > 0 ? (i - skip) / float(overlap) : 1.f;
+                const float right = circular || offset < total - size ? (size - i) / float(overlap) : 1.f;
+                weights[i]        = smootherstep_f32(std::min({left, right, 1.f}));
+            }
+        }
+        return weights;
+    };
+    const auto wx = axis_weights(width, img_width, x, x_skip, overlap_x, circular_x);
+    const auto wy = axis_weights(height, img_height, y, y_skip, overlap_y, circular_y);
+    for (int64_t plane = 0; plane < plane_count; ++plane) {
+        for (int64_t iy = y_skip; iy < height; ++iy) {
+            const float* src = input.data() + plane * input_plane + width * iy;
+            float* dst       = output->data() + plane * output_plane + img_width * ((y + iy) % img_height);
+            for (int64_t ix = x_skip; ix < width;) {
+                const int64_t ox = (x + ix) % img_width;
+                const int64_t n  = std::min(width - ix, img_width - ox);
                 if (overlap_x > 0 || overlap_y > 0) {
-                    float old_value   = (*output)[plane * output_plane + dst_xy];
-                    const float x_f_0 = (circular_x || (overlap_x > 0 && x > 0)) ? (ix - x_skip) / float(overlap_x) : 1.f;
-                    const float x_f_1 = (circular_x || (overlap_x > 0 && x < (img_width - width))) ? (width - ix) / float(overlap_x) : 1.f;
-                    const float y_f_0 = (circular_y || (overlap_y > 0 && y > 0)) ? (iy - y_skip) / float(overlap_y) : 1.f;
-                    const float y_f_1 = (circular_y || (overlap_y > 0 && y < (img_height - height))) ? (height - iy) / float(overlap_y) : 1.f;
-                    const float x_f   = std::min(std::min(x_f_0, x_f_1), 1.f);
-                    const float y_f   = std::min(std::min(y_f_0, y_f_1), 1.f);
-                    (*output)[plane * output_plane + dst_xy] =
-                        old_value + new_value * smootherstep_f32(y_f) * smootherstep_f32(x_f);
+                    for (int64_t i = 0; i < n; ++i) {
+                        dst[ox + i] += src[ix + i] * wy[iy] * wx[ix + i];
+                    }
                 } else {
-                    (*output)[plane * output_plane + dst_xy] = new_value;
+                    std::copy_n(src + ix, n, dst + ox);
                 }
+                ix += n;
             }
         }
     }

@@ -396,6 +396,13 @@ ggml_tensor* ggml_ext_conv_3d(ggml_context* ctx,
         x          = ggml_cont(ctx, ggml_permute(ctx, x, 0, 1, 3, 2));
         x          = ggml_reshape_4d(ctx, x, im2col->ne[1], im2col->ne[2], OD, OC * N);
     } else {
+        // A depth-one kernel with no temporal padding has identical causal and regular outputs.
+        if (backend && w->ne[2] == 1 && s2 == 1 && p2 == 0 && x->ne[3] == IC && x->type == GGML_TYPE_F32) {
+            auto out = ggml_conv_3d_causal(ctx, w, x, b, IC, s0, s1, p0, p1, d0, d1);
+            if (ggml_backend_supports_op(backend, out)) {
+                return out;
+            }
+        }
         // ggml_conv_3d decomposes into GGML_OP_IM2COL_3D, which some backends
         // (e.g. Metal, see #850) do not implement. Fall back to
         // GGML_OP_CONV_3D on those backends.

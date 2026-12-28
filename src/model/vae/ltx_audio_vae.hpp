@@ -558,6 +558,13 @@ namespace LTXV {
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+            if (ctx->backend && ggml_is_matrix(x)) {
+                auto out = ggml_conv_1d_direct(ctx->ggml_ctx, params["weight"], x, bias ? params["bias"] : nullptr,
+                                               stride, padding, dilation, false);
+                if (ggml_backend_supports_op(ctx->backend, out)) {
+                    return out;
+                }
+            }
             x = ggml_conv_1d(ctx->ggml_ctx, params["weight"], x, stride, padding, dilation);
             if (bias) {
                 auto b = ggml_reshape_4d(ctx->ggml_ctx, params["bias"], 1, params["bias"]->ne[0], 1, 1);
@@ -604,6 +611,13 @@ namespace LTXV {
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
             GGML_ASSERT(dilation == 1);
+            if (ctx->backend && ggml_is_matrix(x)) {
+                auto out = ggml_conv_1d_direct(ctx->ggml_ctx, params["weight"], x, bias ? params["bias"] : nullptr,
+                                               stride, padding, dilation, true);
+                if (ggml_backend_supports_op(ctx->backend, out)) {
+                    return out;
+                }
+            }
             x = ggml_conv_transpose_1d(ctx->ggml_ctx, params["weight"], x, stride, 0, dilation);
             if (padding > 0) {
                 x = ggml_ext_slice(ctx->ggml_ctx, x, 0, padding, x->ne[0] - padding);
@@ -630,6 +644,14 @@ namespace LTXV {
             SD_UNUSED(prefix);
             params["alpha"] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels);
             params["beta"]  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels);
+        }
+
+        ggml_tensor* try_antialias(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* up, ggml_tensor* down) {
+            if (!ctx->backend || !ggml_is_matrix(x)) {
+                return nullptr;
+            }
+            auto out = ggml_antialias_snake(ctx->ggml_ctx, x, params["alpha"], params["beta"], up, down, eps);
+            return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
@@ -669,6 +691,10 @@ namespace LTXV {
             auto act         = std::dynamic_pointer_cast<SnakeBeta1D>(blocks["act"]);
             auto up_filter   = params["upsample.filter"];
             auto down_filter = params["downsample.lowpass.filter"];
+
+            if (auto out = act->try_antialias(ctx, x, up_filter, down_filter)) {
+                return out;
+            }
 
             int up_pad       = up_kernel_size / up_ratio - 1;
             int up_pad_left  = up_pad * up_ratio + (up_kernel_size - up_ratio) / 2;

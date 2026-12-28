@@ -308,6 +308,17 @@ public:
         return out;
     }
 
+    ggml_tensor* try_forward_w8(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_type result_type, bool swiglu = false) {
+        auto w = params["weight"];
+        if (!(w->flags & GGML_TENSOR_FLAG_W8_CONVROT) || ctx->weight_adapter || !ctx->backend) {
+            return nullptr;
+        }
+        // ConvRot uses a dynamic row scale, so no FP16 pre/post scaling is needed.
+        auto out = ggml_mul_mat_convrot_ext(ctx->ggml_ctx, w, x, params["weight_scale"],
+                                            int8_convrot_group_size, nullptr, result_type, swiglu, bias ? params["bias"] : nullptr);
+        return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
+    }
+
     ggml_tensor* forward_segmented(GGMLRunnerContext* ctx,
                                    ggml_tensor* x0,
                                    ggml_tensor* x1) {
@@ -919,11 +930,16 @@ public:
         : hidden_size(hidden_size),
           eps(eps) {}
 
-    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+    ggml_tensor* weight(GGMLRunnerContext* ctx) {
         ggml_tensor* w = params["weight"];
         if (ctx->weight_adapter) {
             w = ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, w, prefix + "weight");
         }
+        return w;
+    }
+
+    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+        ggml_tensor* w = weight(ctx);
         x = ggml_rms_norm(ctx->ggml_ctx, x, eps);
         x = ggml_mul_inplace(ctx->ggml_ctx, x, w);
         return x;
@@ -933,10 +949,7 @@ public:
         if (ctx->backend == nullptr) {
             return nullptr;
         }
-        ggml_tensor* w = params["weight"];
-        if (ctx->weight_adapter) {
-            w = ctx->weight_adapter->patch_weight(ctx->ggml_ctx, ctx->backend, w, prefix + "weight");
-        }
+        ggml_tensor* w   = weight(ctx);
         ggml_tensor* out = ggml_qknorm_rope(ctx->ggml_ctx, x, w, theta, eps);
         return ggml_backend_supports_op(ctx->backend, out) ? out : nullptr;
     }

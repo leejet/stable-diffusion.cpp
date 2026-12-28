@@ -150,6 +150,10 @@ namespace MiniMaxH3 {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
             auto fc1 = std::dynamic_pointer_cast<Linear>(blocks["fc1"]);
             auto fc2 = std::dynamic_pointer_cast<Linear>(blocks["fc2"]);
+            if (auto h = fc1->try_forward_w8(ctx, x, GGML_TYPE_F32, true)) {
+                auto out = fc2->try_forward_w8(ctx, h, GGML_TYPE_F32);
+                return out ? out : fc2->forward(ctx, h);
+            }
             auto uv  = ggml_ext_chunk(ctx->ggml_ctx, fc1->forward(ctx, x), 2, 0);
             return fc2->forward(ctx, ggml_mul(ctx->ggml_ctx,
                                               ggml_silu(ctx->ggml_ctx, uv[0]),
@@ -187,13 +191,14 @@ namespace MiniMaxH3 {
     struct Attention : public GGMLBlock {
         int64_t heads;
         int64_t head_dim;
+        float norm_eps;
 
         Attention(int64_t hidden_size,
                   int64_t heads,
                   int64_t head_dim,
                   float eps,
                   bool has_vsa = false)
-            : heads(heads), head_dim(head_dim) {
+            : heads(heads), head_dim(head_dim), norm_eps(eps) {
             int64_t inner      = heads * head_dim;
             blocks["qkv_proj"] = std::make_shared<Linear>(hidden_size, inner * 3, false);
             blocks["q_norm"]   = std::make_shared<RMSNorm>(head_dim, eps);
@@ -215,6 +220,24 @@ namespace MiniMaxH3 {
 
             int64_t sequence = x->ne[1];
             int64_t batch    = x->ne[2] * x->ne[3];
+            if (vsa.order && pe && batch == 1) {
+                // Leave Q/K/V as strided views. VSA normalizes and rotates them as it packs the tiles.
+                auto gate_proj = std::dynamic_pointer_cast<Linear>(blocks.at("to_gate_compress"));
+                auto qkv       = qkv_proj->try_forward_w8(ctx, x, GGML_TYPE_F16);
+                auto gate      = gate_proj->try_forward_w8(ctx, x, GGML_TYPE_F16);
+                if (qkv && gate) {
+                    auto view = [&](ggml_tensor* t, int index) {
+                        const size_t stride = head_dim * t->nb[0];
+                        return ggml_view_3d(ctx->ggml_ctx, t, head_dim, sequence, heads, t->nb[1], stride, index * heads * stride);
+                    };
+                    auto sparse = ggml_vsa_ext(ctx->ggml_ctx, view(qkv, 0), view(qkv, 1), view(qkv, 2), view(gate, 0),
+                                               vsa.order, vsa.prefix_tiles, vsa.keep, q_norm->weight(ctx), k_norm->weight(ctx),
+                                               pe, norm_eps);
+                    if (ggml_backend_supports_op(ctx->backend, sparse)) {
+                        return out_proj->forward(ctx, ggml_reshape_2d(ctx->ggml_ctx, sparse, heads * head_dim, sequence));
+                    }
+                }
+            }
             auto qkv         = ggml_ext_chunk(ctx->ggml_ctx, qkv_proj->forward(ctx, x), 3, 0);
             auto q           = ggml_reshape_4d(ctx->ggml_ctx, qkv[0], head_dim, heads, sequence, batch);
             auto k           = ggml_reshape_4d(ctx->ggml_ctx, qkv[1], head_dim, heads, sequence, batch);
@@ -356,50 +379,48 @@ namespace MiniMaxH3 {
                                                 projection,
                                                 hidden_size * expand,
                                                 timestep_rows * modalities);
-        auto selected         = ggml_ext_slice(ctx, reshaped, 1, row, row + 1);
-        return ggml_ext_chunk(ctx, selected, expand, 0);
+        auto selected         = ggml_ext_slice(ctx, reshaped, 1, row, row + 1, false);
+        return ggml_ext_chunk(ctx, selected, expand, 0, false);
     }
 
-    static ggml_tensor* modulate_segments(ggml_context* ctx,
-                                          ggml_tensor* x,
-                                          ggml_tensor* projection,
-                                          const std::vector<TokenModulationSpan>& segments,
-                                          int64_t hidden_size,
-                                          int expand,
-                                          int modalities,
-                                          int shift_index,
-                                          int scale_index) {
-        ggml_tensor* out = nullptr;
-        for (const auto& segment : segments) {
-            auto mods = modulation_row(ctx,
-                                       projection,
-                                       hidden_size,
-                                       expand,
-                                       modalities,
-                                       segment.modulation_row);
-            auto part = ggml_ext_slice(ctx, x, 1, segment.start, segment.end);
-            part      = ggml_add(ctx,
-                                 ggml_add(ctx, part, ggml_mul(ctx, part, mods[scale_index])),
-                                 mods[shift_index]);
-            out       = out == nullptr ? part : ggml_concat(ctx, out, part, 1);
+    static ggml_tensor* apply_modulation(GGMLRunnerContext* runner,
+                                         ggml_tensor* x,
+                                         ggml_tensor* update,
+                                         ggml_tensor* projection,
+                                         const std::vector<TokenModulationSpan>& segments,
+                                         int index) {
+        auto ctx        = runner->ggml_ctx;
+        auto parameters = [&](const TokenModulationSpan& segment) {
+            auto mods = modulation_row(ctx, projection, x->ne[0], 6, 3, segment.modulation_row);
+            return std::make_pair(mods[update ? index : index + 1], update ? nullptr : mods[index]);
+        };
+        if (runner->backend && !segments.empty()) {
+            auto [scale, shift] = parameters(segments.front());
+            auto fused          = update ? ggml_gated_residual(ctx, x, update, scale, x->ne[1], nullptr)
+                                         : ggml_modulate(ctx, x, scale, shift, x->ne[1], nullptr, nullptr);
+            for (size_t i = 1; i < segments.size(); ++i) {
+                auto [next_scale, next_shift] = parameters(segments[i]);
+                if (!ggml_modulation_add_segment(fused, segments[i].start, next_scale, next_shift)) {
+                    fused = nullptr;
+                    break;
+                }
+            }
+            if (fused && ggml_backend_supports_op(runner->backend, fused)) {
+                return fused;
+            }
         }
-        return out;
-    }
 
-    static ggml_tensor* gated_residual_segments(ggml_context* ctx,
-                                                ggml_tensor* x,
-                                                ggml_tensor* update,
-                                                ggml_tensor* projection,
-                                                const std::vector<TokenModulationSpan>& segments,
-                                                int64_t hidden_size,
-                                                int gate_index) {
         ggml_tensor* out = nullptr;
         for (const auto& segment : segments) {
-            auto mods = modulation_row(ctx, projection, hidden_size, 6, 3, segment.modulation_row);
-            auto base = ggml_ext_slice(ctx, x, 1, segment.start, segment.end);
-            auto add  = ggml_ext_slice(ctx, update, 1, segment.start, segment.end);
-            auto part = ggml_add(ctx, base, ggml_mul(ctx, add, mods[gate_index]));
-            out       = out == nullptr ? part : ggml_concat(ctx, out, part, 1);
+            auto [scale, shift] = parameters(segment);
+            auto part           = ggml_ext_slice(ctx, x, 1, segment.start, segment.end, false);
+            if (update) {
+                auto branch = ggml_ext_slice(ctx, update, 1, segment.start, segment.end, false);
+                part        = ggml_add(ctx, part, ggml_mul(ctx, branch, scale));
+            } else {
+                part = ggml_add(ctx, ggml_add(ctx, part, ggml_mul(ctx, part, scale)), shift);
+            }
+            out = out ? ggml_concat(ctx, out, part, 1) : part;
         }
         return out;
     }
@@ -438,38 +459,10 @@ namespace MiniMaxH3 {
             auto adaln = std::dynamic_pointer_cast<AdaLayerNormModulation>(blocks["adaln_proj"]);
             auto mods  = adaln->forward(ctx, t_emb);
 
-            auto h = modulate_segments(ctx->ggml_ctx,
-                                       norm1->forward(ctx, x),
-                                       mods,
-                                       segments,
-                                       config.hidden_size,
-                                       6,
-                                       3,
-                                       0,
-                                       1);
-            x      = gated_residual_segments(ctx->ggml_ctx,
-                                             x,
-                                             attn->forward(ctx, h, pe, vsa),
-                                             mods,
-                                             segments,
-                                             config.hidden_size,
-                                             2);
-            h      = modulate_segments(ctx->ggml_ctx,
-                                       norm2->forward(ctx, x),
-                                       mods,
-                                       segments,
-                                       config.hidden_size,
-                                       6,
-                                       3,
-                                       3,
-                                       4);
-            return gated_residual_segments(ctx->ggml_ctx,
-                                           x,
-                                           mlp->forward(ctx, h),
-                                           mods,
-                                           segments,
-                                           config.hidden_size,
-                                           5);
+            auto h = apply_modulation(ctx, norm1->forward(ctx, x), nullptr, mods, segments, 0);
+            x      = apply_modulation(ctx, x, attn->forward(ctx, h, pe, vsa), mods, segments, 2);
+            h      = apply_modulation(ctx, norm2->forward(ctx, x), nullptr, mods, segments, 3);
+            return apply_modulation(ctx, x, mlp->forward(ctx, h), mods, segments, 5);
         }
     };
 
@@ -575,29 +568,21 @@ namespace MiniMaxH3 {
 
         ggml_tensor* build_rope(GGMLRunnerContext* ctx,
                                 ggml_tensor* position_ids) {
-            auto inv            = ggml_reshape_2d(ctx->ggml_ctx,
-                                                  params["rope.inv_freq"],
-                                                  config.rope_inv_freq_len,
-                                                  1);
-            ggml_tensor* angles = nullptr;
-            for (int axis = 0; axis < 3; ++axis) {
-                auto pos          = ggml_ext_slice(ctx->ggml_ctx, position_ids, 0, axis, axis + 1);
-                auto expanded_inv = ggml_repeat_4d(ctx->ggml_ctx,
-                                                   inv,
-                                                   inv->ne[0],
-                                                   pos->ne[1],
-                                                   1,
-                                                   1);
-                auto a            = ggml_mul(ctx->ggml_ctx, expanded_inv, pos);
-                angles            = angles == nullptr ? a : ggml_concat(ctx->ggml_ctx, angles, a, 0);
-            }
-            auto c  = ggml_reshape_4d(ctx->ggml_ctx, ggml_cos(ctx->ggml_ctx, angles), 1, angles->ne[0], angles->ne[1], 1);
-            auto s  = ggml_reshape_4d(ctx->ggml_ctx, ggml_sin(ctx->ggml_ctx, angles), 1, angles->ne[0], angles->ne[1], 1);
-            auto ns = ggml_neg(ctx->ggml_ctx, s);
-            auto pe = ggml_concat(ctx->ggml_ctx, c, ns, 0);
-            pe      = ggml_concat(ctx->ggml_ctx, pe, s, 0);
-            pe      = ggml_concat(ctx->ggml_ctx, pe, c, 0);
-            return ggml_reshape_4d(ctx->ggml_ctx, pe, 2, 2, angles->ne[0], angles->ne[1]);
+            auto g          = ctx->ggml_ctx;
+            const auto axes = position_ids->ne[0];
+            const auto rows = position_ids->ne[1];
+            const auto dim  = config.rope_inv_freq_len;
+            // Coordinates are already axis-major within each token.
+            auto pos    = ggml_reshape_2d(g, position_ids, 1, axes * rows);
+            auto inv    = ggml_reshape_2d(g, params["rope.inv_freq"], dim, 1);
+            auto angles = ggml_mul(g, ggml_repeat_4d(g, inv, dim, axes * rows, 1, 1), pos);
+            angles      = ggml_reshape_2d(g, angles, dim * axes, rows);
+            auto sine   = ggml_sin(g, angles);
+            auto c      = ggml_reshape_3d(g, ggml_cos(g, angles), 1, dim * axes, rows);
+            auto s      = ggml_reshape_3d(g, sine, 1, dim * axes, rows);
+            auto ns     = ggml_reshape_3d(g, ggml_neg(g, sine), 1, dim * axes, rows);
+            auto pe     = ggml_concat(g, ggml_concat(g, c, ns, 0), ggml_concat(g, s, c, 0), 0);
+            return ggml_reshape_4d(g, pe, 2, 2, dim * axes, rows);
         }
 
         std::pair<ggml_tensor*, ggml_tensor*> forward(GGMLRunnerContext* ctx,
@@ -708,6 +693,11 @@ namespace MiniMaxH3 {
                                         curve_upper_indices,
                                         curve_fractions);
             auto pe    = build_rope(ctx, position_ids);
+            if (vsa.order) {
+                sd::ggml_graph_cut::mark_graph_cut(h, "minimax_h3.prelude", "hidden_states");
+                sd::ggml_graph_cut::mark_graph_cut(t_emb, "minimax_h3.prelude", "time_emb");
+                sd::ggml_graph_cut::mark_graph_cut(pe, "minimax_h3.prelude", "rope");
+            }
             for (int64_t i = 0; i < config.num_layers; ++i) {
                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
                 h          = block->forward(ctx, h, t_emb, segments, pe, vsa);

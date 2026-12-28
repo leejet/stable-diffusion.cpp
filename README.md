@@ -34,6 +34,8 @@ Shared VAE downloads for the DiT weight formats. [FLUX.2 VAE](https://huggingfac
 - Qwen Image 2.1 · [W4A4](https://huggingface.co/poor7/Models/resolve/main/qwen_image_2.1-int4_convrot.safetensors) · [W8A8](https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/diffusion_models/qwen_image_2.1_int8_convrot.safetensors)
 - Qwen Image 2.1 Turbo · [W4A4](https://huggingface.co/toxicdog/Qwen-Image-2.1-Turbo-INT4-ConvRot/resolve/main/diffusion_models/qwen_image_2.1_turbo_int4_convrot.safetensors) · [W8A8](https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors)
 - Krea 2 Turbo · [W4A4](https://huggingface.co/poor7/Models/resolve/main/krea2_turbo_int4.safetensors) · [W8A8](https://huggingface.co/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_int8_convrot.safetensors)
+- FastWan2.2 TI2V 5B · [W8A8 DiT](https://huggingface.co/NidAll/FastWan2.2-TI2V-5B-INT8-ConvRot/resolve/main/fastwan2.2_ti2v_5b_int8_convrot.safetensors) · [UMT5-XXL Q4_0](https://huggingface.co/chatpig/umt5xxl-encoder-gguf/resolve/main/umt5xxl-encoder-q4_0.gguf) · [Wan 2.2 VAE](https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan2.2_vae.safetensors)
+- FastH3 VSA DataFree · [W8A8 DiT](https://huggingface.co/Kijai/MiniMax-H3-experimental/resolve/main/minimax_h3_fastvideo_vsa_datafree_1300step_4step_int8_convrot.safetensors) · [Qwen3-VL-32B W8A8](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors) · [W8A8 video VAE](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors) · [FP32 audio VAE](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors)
 
 ### GGUF
 
@@ -57,6 +59,7 @@ Shared VAE downloads for the DiT weight formats. [FLUX.2 VAE](https://huggingfac
 | 2026-09-21 | Added Hexagon NPU support for Krea 2 Turbo and Qwen Image 2.1. |
 | 2026-10-31 | Added Hexagon NPU support for FLUX.3 Image Klein. |
 | 2026-11-24 | Added Hexagon NPU support for ConvRot W4A4 and W8A8 safetensors. |
+| 2026-12-28 | Added Hexagon NPU support for FastWan2.2 TI2V 5B and FastH3 VSA DataFree. |
 
 ## Hexagon NPU
 

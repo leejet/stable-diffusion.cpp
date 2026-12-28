@@ -219,7 +219,7 @@ bool read_safetensors_file(const std::string& file_path,
             if (layers != quant.end() && layers->is_object()) {
                 for (const auto& layer : layers->items()) {
                     const auto format = layer.value().find("format");
-                    if (format != layer.value().end() && *format == "convrot_w4a4") {
+                    if (format != layer.value().end() && (*format == "convrot_w4a4" || *format == "int8_tensorwise")) {
                         try {
                             comfy_quant_configs.emplace(layer.key(), parse_comfy_quant_config(layer.value()));
                         } catch (const std::exception&) {
