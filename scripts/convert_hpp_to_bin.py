@@ -149,6 +149,12 @@ if error_code == ERS:
     print(f"{ERP}interrupted or is unsupported syntax in {IFL}.\nNote that comments and digraphs aren't supported.\n")
 elif error_code == 4:
     print(f"{ERP}cannot read {IFL}\n")
+elif s == 0:  # output is not created
+    print(f"{ERP}{IFL} is empty\n")
+    error_code = 7
+elif not is_written:
+    print(f"{ERP}no arrays were written\n")
+    error_code = 8
 if error_code:
     print(f"{ERP}\"{args.output_bin}\" decoding incomplete, stopped at position {p + c}, last token was: \"{last_token}\"\n")
     if os.path.exists(args.output_bin):
@@ -157,12 +163,6 @@ if error_code:
         except:
             print(f"{ERP}error deleting \"{args.output_bin}\"\n")
             error_code += 16
-elif s == 0:  # output is not created
-    print(f"{ERP}{IFL} is empty\n")
-    error_code = 7
-elif not is_written:
-    print(f"{ERP}no arrays were written\n")
-    error_code = 8
 elif need_tail:
     print()
 quit(error_code)
