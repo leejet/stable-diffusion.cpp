@@ -1,6 +1,7 @@
 #version 450
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const bool geglu_swapped = false;
 layout(binding = 0) readonly buffer Projection {
     float projection[];
 };
@@ -22,10 +23,16 @@ void main() {
     if (col >= pc.columns) {
         return;
     }
-    const uint row                            = gl_WorkGroupID.y * pc.columns;
-    const uint i                              = pc.projection_offset + 2 * row + col;
-    const uint b                              = pc.bias_offset + col;
-    precise float gate                        = projection[i] + bias[b];
-    precise float up                          = projection[i + pc.columns] + bias[b + pc.columns];
-    output_data[pc.output_offset + row + col] = gate / (1.0 + exp(-gate)) * up;
+    const uint row       = gl_WorkGroupID.y * pc.columns;
+    const uint i         = pc.projection_offset + 2 * row + col;
+    const uint b         = pc.bias_offset + col;
+    precise float first  = projection[i] + bias[b];
+    precise float second = projection[i + pc.columns] + bias[b + pc.columns];
+    if (geglu_swapped) {
+        // Match ggml's Vulkan GEGLU approximation and multiplication order.
+        const float val = 0.7978845608028654 * second * (1.0 + 0.044715 * second * second);
+        output_data[pc.output_offset + row + col] = 0.5 * second * (2.0 - 2.0 / (exp(2.0 * val) + 1.0)) * first;
+    } else {
+        output_data[pc.output_offset + row + col] = first / (1.0 + exp(-first)) * second;
+    }
 }

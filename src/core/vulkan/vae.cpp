@@ -20,7 +20,7 @@ namespace sd_vulkan_vae {
         uint32_t left, top, front;
         uint32_t input_offset, output_offset;
     };
-    struct SwiGLUParameters {
+    struct GLUParameters {
         uint32_t columns;
         uint32_t projection_offset, bias_offset, output_offset;
     };
@@ -29,7 +29,7 @@ namespace sd_vulkan_vae {
         float eps;
         uint32_t input_offset, weight_offset, bias_offset, output_offset;
     };
-    static_assert(sizeof(PadParameters) == 44 && sizeof(SwiGLUParameters) == 16, "VAE push constant layouts");
+    static_assert(sizeof(PadParameters) == 44 && sizeof(GLUParameters) == 16, "VAE push constant layouts");
     static_assert(sizeof(FrameNormParameters) == 36, "VAE frame norm push constant layout");
 
     static const ggml_ext_vulkan_api* api(ggml_backend_dev_t device) {
@@ -227,30 +227,53 @@ namespace sd_vulkan_vae {
         return service->dispatch(e->backend, &pipeline, bindings, &p, groups);
     }
 
-    static bool swiglu_supports(ggml_backend_dev_t device, const ggml_tensor* dst, void*) {
+    static bool glu_supported(ggml_backend_dev_t device, const ggml_tensor* dst, const ggml_tensor* input, const ggml_tensor* bias) {
         const auto* service = api(device);
         ggml_ext_vulkan_device_info info;
         return service && service->device_info(device, &info) && !info.fusion_disabled &&
-               info.max_group_size[0] >= 256 && info.max_group_invocations >= 256 && info.max_push_constants >= sizeof(SwiGLUParameters) &&
-               sd_ggml_swiglu_bias_describe(dst) && bounded(dst, info) && bounded(dst->src[0], info) && bounded(dst->src[1], info) &&
+               info.max_group_size[0] >= 256 && info.max_group_invocations >= 256 && info.max_push_constants >= sizeof(GLUParameters) &&
+               bounded(dst, info) && bounded(input, info) && bounded(bias, info) &&
                (dst->ne[0] + 255) / 256 <= info.max_group_count[0] && ggml_nrows(dst) <= info.max_group_count[1];
     }
 
-    static ggml_status swiglu_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+    static bool swiglu_supports(ggml_backend_dev_t device, const ggml_tensor* dst, void*) {
+        return sd_ggml_swiglu_bias_describe(dst) && glu_supported(device, dst, dst->src[0], dst->src[1]);
+    }
+
+    static int match_geglu(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
+        auto* g = const_cast<ggml_cgraph*>(graph);
+        if (first + 1 >= ggml_graph_n_nodes(g))
+            return 0;
+        const auto* add = ggml_graph_node(g, first);
+        const auto* glu = ggml_graph_node(g, first + 1);
+        if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_GEGLU || glu->op_params[1] != 1 ||
+            glu->src[0] != add || glu->src[1] || glu->view_src || glu->data || glu->buffer ||
+            add->view_src || add->type != GGML_TYPE_F32)
+            return 0;
+        const auto* input = add->src[0];
+        const auto* bias  = add->src[1];
+        return input->ne[0] == 2 * glu->ne[0] && bias->ne[0] == input->ne[0] && ggml_is_vector(bias) &&
+                       ggml_are_same_shape(add, input) && glu_supported(device, glu, input, bias)
+                   ? 2 : 0;
+    }
+
+    static ggml_status glu_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
         const auto* service                      = api(ggml_backend_get_device(e->backend));
-        const auto* dst                          = nodes[0];
-        const ggml_ext_vulkan_binding bindings[] = {{dst->src[0]}, {dst->src[1]}, {dst}};
+        const auto* dst                          = nodes[count - 1];
+        const ggml_ext_vulkan_binding bindings[] = {{nodes[0]->src[0]}, {nodes[0]->src[1]}, {dst}};
         ggml_ext_vulkan_buffer_info buffers[3];
         if (!service)
             return GGML_STATUS_FAILED;
         for (int i = 0; i < 3; ++i)
             if (!service->buffer_info(e->backend, &bindings[i], &buffers[i]))
                 return GGML_STATUS_FAILED;
-        const SwiGLUParameters p{uint32_t(dst->ne[0]), buffers[0].shader_offset / 4,
-                                 buffers[1].shader_offset / 4, buffers[2].shader_offset / 4};
+        const GLUParameters p{uint32_t(dst->ne[0]), buffers[0].shader_offset / 4,
+                              buffers[1].shader_offset / 4, buffers[2].shader_offset / 4};
         const uint32_t groups[] = {(p.columns + 255) / 256, uint32_t(ggml_nrows(dst)), 1};
-        const ggml_ext_vulkan_pipeline pipeline{"sd.swiglu_bias.vulkan", sd_vulkan_shaders::swiglu_bias,
-                                                sizeof(sd_vulkan_shaders::swiglu_bias), 3, sizeof(p)};
+        const uint32_t geglu    = dst->op == GGML_OP_GLU;
+        const ggml_ext_vulkan_pipeline pipeline{geglu ? "sd.geglu_bias.vulkan" : "sd.swiglu_bias.vulkan",
+                                                sd_vulkan_shaders::swiglu_bias, sizeof(sd_vulkan_shaders::swiglu_bias),
+                                                3, sizeof(p), &geglu, 1};
         return service->dispatch(e->backend, &pipeline, bindings, &p, groups);
     }
 
@@ -271,7 +294,7 @@ void sd_ggml_register_vulkan_vae(ggml_backend_dev_t device) {
     desc.name      = "sd.swiglu_bias.vulkan.v1";
     desc.custom_op = sd_ggml_swiglu_bias_op();
     desc.supports  = sd_vulkan_vae::swiglu_supports;
-    desc.execute   = sd_vulkan_vae::swiglu_execute;
+    desc.execute   = sd_vulkan_vae::glu_execute;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
     desc.name      = "sd.vae_frame_norm.vulkan.v1";
     desc.custom_op = sd_ggml_vae_frame_norm_op();
@@ -282,5 +305,12 @@ void sd_ggml_register_vulkan_vae(ggml_backend_dev_t device) {
     desc.custom_op = sd_ggml_audio_activation1d_op();
     desc.supports  = sd_vulkan_vae::audio_supports;
     desc.execute   = sd_vulkan_vae::audio_execute;
+    GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+    desc.name      = "sd.geglu_bias.vulkan.v1";
+    desc.op        = GGML_OP_ADD;
+    desc.custom_op = nullptr;
+    desc.supports  = nullptr;
+    desc.match     = sd_vulkan_vae::match_geglu;
+    desc.execute   = sd_vulkan_vae::glu_execute;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
 }

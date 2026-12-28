@@ -883,9 +883,29 @@ shaders share these bounds in `shaders/rms_limits.h`.
 Full subgroups of 32 or 64 lanes with arithmetic support use a subgroup
 reduction. Other devices use a shared-memory tree reduction. A separate
 Vulkan fusion combines a per-channel gate and residual addition for contiguous
-FP32 matrices. It rounds the product before adding the residual. All three
-fusions honor `GGML_VK_DISABLE_FUSION` and retain intermediate outputs when
-another consumer needs them.
+FP32 matrices. It rounds the product before adding the residual.
+
+LayerNorm uses ordinary `NORM → MUL → ADD` nodes. The sd.cpp Vulkan
+extension fuses these operations for FP32 inputs with contiguous rows,
+per-channel weights and bias, and a contiguous output. It matches ggml's
+512-thread reduction order and rounds the product before addition. The
+scheduler can omit both intermediate allocations. The same graph also
+enables ggml's CUDA LayerNorm fusion, whose reduction order can differ
+from separate operations.
+
+For packed FP32 projections, Vulkan can combine a broadcast bias addition
+with swapped GEGLU. The second half of each row supplies the GELU gate.
+The shader preserves the native Vulkan approximation and FP32 bias rounding.
+The standard Linear path uses an ordinary bias addition so the scheduler
+can eliminate its output. These fusions honor `GGML_VK_DISABLE_FUSION` and keep
+intermediate outputs when another consumer needs them.
+
+On Vulkan devices with flexible workgroup cooperative matrices for FP16
+inputs and FP32 accumulation, unmasked batched Flash Attention can read
+the original query rows directly. K and V are transposed during the FP16
+cast when supported. Keeping batch and head dimensions separate lets ggml
+write the result in token order without a final copy. The original layout
+remains available for unsupported operations.
 
 For untiled MiniMax H3 blocks, the model probes both indexed
 operators with the current sequence length and table layout. Each token

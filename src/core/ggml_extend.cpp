@@ -9,6 +9,10 @@
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_runner.h"
 
+#if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
+#include "core/vulkan/projection.hpp"
+#endif
+
 ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
     auto ctx = runner_ctx->ggml_ctx;
     if (ggml_is_contiguous(x)) {
@@ -263,7 +267,7 @@ ggml_tensor* ggml_ext_linear(GGMLRunnerContext* runner_ctx,
         x = ggml_ext_scale(runner_ctx, x, 1.f / scale);
     }
     if (b != nullptr) {
-        x = ggml_add_inplace(ctx, x, b);
+        x = ggml_add(ctx, x, b);
     }
     return x;
 }
@@ -831,11 +835,16 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
 
     constexpr int64_t cuda_mma_min_head = 64;
     if (!skip_reshape) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA) || defined(GGML_USE_VULKAN)
         // Keep batch separate from heads so flash attention writes token-major rows directly.
         constexpr size_t flash_alignment = 16;
         const auto query_layout          = reinterpret_cast<uintptr_t>(q->data) | q->view_offs | q->nb[1] | q->nb[2];
-        const bool direct_rows           = sd_backend_is(backend, "ROCm") ||
+#if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
+        const bool vulkan_rows = N > 1 && backend && sd_vulkan_attention::supports_direct_rows(ggml_backend_get_device(backend));
+#else
+        constexpr bool vulkan_rows = false;
+#endif
+        const bool direct_rows = vulkan_rows || sd_backend_is(backend, "ROCm") ||
                                  (N > 1 && d_head >= cuda_mma_min_head && sd_backend_is(backend, "CUDA"));
         if (attn_type != SDAttentionType::DEFAULT && !mask && kv_scale == 1.f && direct_rows &&
             q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
@@ -845,16 +854,22 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
             auto heads = [&](ggml_tensor* rows, int64_t count) {
                 return ggml_view_4d(ctx, rows, d_head, rows->ne[1], count, N, rows->nb[1], d_head * rows->nb[0], rows->nb[2], 0);
             };
-            auto cast = [&](ggml_tensor* rows) {
+            auto kv_heads = [&](ggml_tensor* rows) {
+                // Vulkan can transpose and narrow K/V in the same dispatch.
+                if (vulkan_rows) {
+                    auto* packed = ggml_cast(ctx, heads(rows, n_kv_head), GGML_TYPE_F16);
+                    if (ggml_backend_supports_op(backend, packed))
+                        return packed;
+                }
 #if defined(GGML_USE_HIP) && !defined(SD_USE_UPSTREAM_GGML)
                 if (auto* packed = sd_hip::cast_attention_rows(ctx, backend, rows))
-                    return packed;
+                    return heads(packed, n_kv_head);
 #endif
-                return ggml_cast(ctx, rows, GGML_TYPE_F16);
+                return heads(ggml_cast(ctx, rows, GGML_TYPE_F16), n_kv_head);
             };
             auto query = heads(q, n_head);
-            auto key   = heads(cast(k), n_kv_head);
-            auto value = heads(cast(v), n_kv_head);
+            auto key   = kv_heads(k);
+            auto value = kv_heads(v);
             auto out   = ggml_flash_attn_ext(ctx, query, key, value, nullptr, scale, 0.f, 0.f);
             if (ggml_backend_supports_op(backend, out)) {
                 ggml_prec_set_acc(out, GGML_PREC_F32);
@@ -1130,9 +1145,9 @@ ggml_tensor* ggml_ext_layer_norm(GGMLRunnerContext* runner_ctx,
     auto ctx = runner_ctx->ggml_ctx;
     x        = ggml_norm(ctx, x, eps);
     if (w != nullptr) {
-        x = ggml_mul_inplace(ctx, x, w);
+        x = ggml_mul(ctx, x, w);
         if (b != nullptr) {
-            x = ggml_add_inplace(ctx, x, b);
+            x = ggml_add(ctx, x, b);
         }
     }
     return x;

@@ -79,6 +79,19 @@ namespace sd_vulkan_attention {
         return query ? query() : nullptr;
     }
 
+    bool supports_direct_rows(ggml_backend_dev_t device) {
+        auto query = reinterpret_cast<ggml_ext_vulkan_compute_api_fn>(ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(device), "ggml_ext_vulkan_compute_v1"));
+        const auto* compute = query ? query() : nullptr;
+        ggml_ext_vulkan_matrix_properties prop;
+        for (uint32_t i = 0; compute && compute->matrix_properties(device, i, &prop); ++i) {
+            if (prop.flexible && prop.workgroup_scope && prop.a == GGML_TYPE_F16 && prop.b == GGML_TYPE_F16 &&
+                prop.accumulator == GGML_TYPE_F32 && prop.result == GGML_TYPE_F32)
+                return true;
+        }
+        return false;
+    }
+
     static constexpr uint32_t lds_row_bytes(uint32_t tiles) {
         return (VECTORS_PER_ROW * tiles + LDS_PAD_VECTORS) * HALF_PER_VECTOR * sizeof(ggml_fp16_t);
     }
