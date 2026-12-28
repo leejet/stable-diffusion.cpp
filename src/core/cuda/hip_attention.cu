@@ -730,80 +730,6 @@ namespace sd_hip {
         return kernel ? kernel->launch(execution, nodes, static_cast<CUDAStream>(context.stream), *static_cast<const AttentionConfig*>(data), count) : GGML_STATUS_FAILED;
     }
 
-    static ggml_ext_op_t gather_cast_op() {
-        static const ggml_ext_op_desc desc = {
-            GGML_EXT_ABI_VERSION, "sd.gather_cast.hip.v1", 0,
-            [](ggml_tensor* const* src, int count, const void*, ggml_ext_tensor_desc* out) {
-                if (count != 2 && count != 4)
-                    return false;
-                int64_t tokens = 0;
-                for (int i = 0; i < count; i += 2) {
-                    const auto* rows = src[i];
-                    const auto* ids  = src[i + 1];
-                    if (!ggml_is_matrix(rows) || !ggml_is_matrix(ids) || rows->ne[0] != src[0]->ne[0] || ids->ne[1] != src[1]->ne[1] ||
-                        rows->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) || !ggml_is_contiguous(ids))
-                        return false;
-                    tokens += ids->ne[0];
-                }
-                *out = {GGML_TYPE_F16, {src[0]->ne[0], tokens, src[1]->ne[1], 1}};
-                return true;
-            }};
-        static auto op = ggml_ext_register_op(&desc);
-        return op;
-    }
-
-    ggml_tensor* cast_attention_rows(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* rows) {
-        const bool concat = rows->op == GGML_OP_CONCAT && rows->op_params[0] == 1;
-        ggml_tensor* inputs[4];
-        for (int i = 0; i < (concat ? 2 : 1); ++i) {
-            auto* part = concat ? rows->src[i] : rows;
-            auto* get  = part->op == GGML_OP_RESHAPE ? part->src[0] : part;
-            if (get->op != GGML_OP_GET_ROWS || get->ne[0] != part->ne[0] || part->ne[3] != 1 ||
-                ((rows->flags | part->flags | get->flags) & GGML_TENSOR_FLAG_OUTPUT) ||
-                !ggml_is_matrix(get->src[0]) || !ggml_is_vector(get->src[1]) || !ggml_is_contiguous(get->src[1]))
-                return nullptr;
-            inputs[2 * i]     = get->src[0];
-            inputs[2 * i + 1] = ggml_reshape_2d(ctx, get->src[1], part->ne[1], part->ne[2]);
-        }
-        auto* result = ggml_ext_op_create(ctx, gather_cast_op(), inputs, concat ? 4 : 2, nullptr);
-        return result && ggml_backend_supports_op(backend, result) ? result : nullptr;
-    }
-
-    static bool gather_cast_supports(ggml_backend_dev_t, const ggml_tensor* dst, void*) {
-        for (int i = 0; i < (dst->src[2] ? 4 : 2); i += 2)
-            if (!attention_layout(dst->src[i], GGML_TYPE_F32, sizeof(float4)) || !attention_aligned(dst->src[i + 1], sizeof(int32_t)))
-                return false;
-        return dst->ne[0] % 4 == 0 && ggml_nelements(dst) <= INT_MAX && attention_aligned(dst, sizeof(half2));
-    }
-
-    static __global__ void gather_cast(const float4* a, const int32_t* ia, const float4* b, const int32_t* ib,
-                                       half2* dst, int columns, int tokens, int prefix) {
-        const int row   = blockIdx.x;
-        const int batch = row / tokens;
-        const int token = row % tokens;
-        const bool left = token < prefix;
-        const int index = left ? ia[batch * prefix + token] : ib[batch * (tokens - prefix) + token - prefix];
-        const auto* src = (left ? a : b) + int64_t(index) * columns;
-        for (int col = threadIdx.x; col < columns; col += blockDim.x) {
-            const float4 v = src[col];
-            const int i    = 2 * (row * columns + col);
-            dst[i]         = __floats2half2_rn(v.x, v.y);
-            dst[i + 1]     = __floats2half2_rn(v.z, v.w);
-        }
-    }
-
-    static ggml_status gather_cast_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
-        ggml_ext_gpu_context context;
-        if (!cuda_context(execution->backend, &context))
-            return GGML_STATUS_FAILED;
-        const auto* dst = nodes[0];
-        auto rows       = [&](int i) { return dst->src[i] ? static_cast<const float4*>(dst->src[i]->data) : nullptr; };
-        auto ids        = [&](int i) { return dst->src[i] ? static_cast<const int32_t*>(dst->src[i]->data) : nullptr; };
-        gather_cast<<<unsigned(ggml_nrows(dst)), pack_threads, 0, static_cast<CUDAStream>(context.stream)>>>(
-            rows(0), ids(1), rows(2), ids(3), static_cast<half2*>(dst->data), dst->ne[0] / 4, dst->ne[1], dst->src[1]->ne[0]);
-        return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
-    }
-
     void register_wmma_attention(ggml_backend_dev_t device, bool projections) {
         static const bool disabled = std::getenv("SD_HIP_DISABLE_WMMA_ATTN") != nullptr;
         const auto info            = cuda_device_info(device);
@@ -848,17 +774,6 @@ namespace sd_hip {
             desc.match     = match_scaled_values;
             desc.supports  = nullptr;
             desc.preferred = nullptr;
-            GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
-            desc.name      = "sd.gather_cast.hip.v1";
-            desc.op        = GGML_OP_CUSTOM;
-            desc.custom_op = gather_cast_op();
-            desc.match     = nullptr;
-            desc.supports  = gather_cast_supports;
-            desc.prepare   = [](ggml_backend_t, ggml_tensor* const*, int, void**, size_t* bytes, void*) {
-                *bytes = 0;
-                return GGML_STATUS_SUCCESS;
-            };
-            desc.execute   = gather_cast_execute;
             GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
             std::lock_guard<std::mutex> lock(devices_mutex);
             packed_devices.insert(device);

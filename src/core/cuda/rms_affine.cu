@@ -317,7 +317,7 @@ namespace SD_CUDA_NAMESPACE {
 
     ggml_status rms_affine_pack(CUDAStream stream, ggml_tensor* const* nodes, void* output, ggml_type type) {
         const auto op = sd_rms_affine::describe(nodes, sd_rms_affine::residual_nodes);
-#if defined(SD_CUDA_VENDOR_HIP)
+#if !defined(SD_CUDA_VENDOR_MUSA)
         if (type == GGML_TYPE_F16)
             return pack_residual(stream, op, static_cast<half*>(output));
 #endif

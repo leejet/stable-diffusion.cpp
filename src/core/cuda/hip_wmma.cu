@@ -309,7 +309,7 @@ namespace sd_hip {
             auto handle = query ? query(e->backend) : nullptr;
             // Reuse the retired input panel for ggml's low-precision GEMM output on gfx11.
             const bool narrow = *static_cast<const bool*>(data);
-            if (!handle || sd_bf16::hip_gemm(handle, dst->src[0], hidden, m, narrow ? x : dst->data, narrow) != GGML_STATUS_SUCCESS)
+            if (!handle || sd_bf16::blas_gemm(handle, dst->src[0], hidden, m, narrow ? x : dst->data, narrow) != GGML_STATUS_SUCCESS)
                 return GGML_STATUS_FAILED;
             if (narrow) {
                 using T                          = std::conditional_t<fp16, half, CUDABFloat16>;

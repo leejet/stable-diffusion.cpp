@@ -772,9 +772,22 @@ static ggml_tensor* ggml_ext_cuda_attention(GGMLRunnerContext* runner_ctx,
 }
 #endif
 
-#if defined(GGML_USE_HIP) && !defined(SD_USE_UPSTREAM_GGML)
-namespace sd_hip {
-    ggml_tensor* cast_attention_rows(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* rows);
+#if (defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)) && !defined(SD_USE_UPSTREAM_GGML)
+static ggml_tensor* cast_attention_rows(ggml_context* ctx, ggml_backend_t backend, ggml_tensor* rows) {
+    const bool concat = rows->op == GGML_OP_CONCAT && rows->op_params[0] == 1;
+    ggml_tensor* inputs[4];
+    for (int i = 0; i < (concat ? 2 : 1); ++i) {
+        auto* part = concat ? rows->src[i] : rows;
+        auto* get  = part->op == GGML_OP_RESHAPE ? part->src[0] : part;
+        if (get->op != GGML_OP_GET_ROWS || get->ne[0] != part->ne[0] || part->ne[3] != 1 ||
+            ((rows->flags | part->flags | get->flags) & GGML_TENSOR_FLAG_OUTPUT) ||
+            !ggml_is_matrix(get->src[0]) || !ggml_is_vector(get->src[1]) || !ggml_is_contiguous(get->src[1]))
+            return nullptr;
+        inputs[2 * i]     = get->src[0];
+        inputs[2 * i + 1] = ggml_reshape_2d(ctx, get->src[1], part->ne[1], part->ne[2]);
+    }
+    auto* result = ggml_ext_op_create(ctx, sd_ggml_gather_cast_op(), inputs, concat ? 4 : 2, nullptr);
+    return result && ggml_backend_supports_op(backend, result) ? result : nullptr;
 }
 #endif
 
@@ -861,8 +874,8 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                     if (ggml_backend_supports_op(backend, packed))
                         return packed;
                 }
-#if defined(GGML_USE_HIP) && !defined(SD_USE_UPSTREAM_GGML)
-                if (auto* packed = sd_hip::cast_attention_rows(ctx, backend, rows))
+#if (defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)) && !defined(SD_USE_UPSTREAM_GGML)
+                if (auto* packed = cast_attention_rows(ctx, backend, rows))
                     return heads(packed, n_kv_head);
 #endif
                 return heads(ggml_cast(ctx, rows, GGML_TYPE_F16), n_kv_head);

@@ -342,6 +342,29 @@ bool sd_ggml_audio_activation1d_describe(const ggml_tensor* node) {
            node->type == out.type && std::memcmp(out.ne, node->ne, sizeof(out.ne)) == 0;
 }
 
+ggml_ext_op_t sd_ggml_gather_cast_op() {
+    static const ggml_ext_op_desc desc = {
+        GGML_EXT_ABI_VERSION, "sd.gather_cast.v1", 0,
+        [](ggml_tensor* const* src, int count, const void*, ggml_ext_tensor_desc* out) {
+            if (count != 2 && count != 4)
+                return false;
+            int64_t tokens = 0;
+            for (int i = 0; i < count; i += 2) {
+                const auto* rows = src[i];
+                const auto* ids  = src[i + 1];
+                if (!ggml_is_matrix(rows) || !ggml_is_matrix(ids) || rows->ne[0] != src[0]->ne[0] || ids->ne[1] != src[1]->ne[1] ||
+                    rows->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) || !ggml_is_contiguous(ids))
+                    return false;
+                tokens += ids->ne[0];
+            }
+            *out = {GGML_TYPE_F16, {src[0]->ne[0], tokens, src[1]->ne[1], 1}};
+            return true;
+        }};
+    static const auto op = ggml_ext_register_op(&desc);
+    GGML_ASSERT(op);
+    return op;
+}
+
 static bool vae_frame_norm_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
     if (count != 3 || !attributes)
         return false;

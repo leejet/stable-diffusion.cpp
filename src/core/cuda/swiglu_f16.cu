@@ -1,24 +1,12 @@
 #include "bf16.h"
 #include "convrot_kernel.h"
 
-#if defined(SD_CUDA_VENDOR_HIP)
-#include <hipblas/hipblas.h>
-#else
-#include <cublas_v2.h>
-#endif
-
 #include <algorithm>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
 
 namespace SD_CUDA_NAMESPACE {
-
-#if defined(SD_CUDA_VENDOR_HIP)
-    using BlasHandle = hipblasHandle_t;
-#else
-    using BlasHandle = cublasHandle_t;
-#endif
 
     struct GLUNodes {
         enum { Input,
@@ -58,8 +46,13 @@ namespace SD_CUDA_NAMESPACE {
         return disabled;
     }
 
-#if defined(SD_CUDA_VENDOR_HIP)
     static bool shared_projection(ggml_backend_dev_t, const ggml_tensor* mat, void*) {
+#if defined(SD_CUDA_VENDOR_CUDA)
+        // Leave ggml's small FP32-output MMVF/MMF kernels in place (ggml_cuda_should_use_mmf).
+        constexpr int max_mmf_columns = 16;
+        if (mat->ne[1] <= max_mmf_columns)
+            return false;
+#endif
         return !projection_disabled() && !ggml_is_matrix(mat) && projection(mat, GGML_TYPE_F16, true) &&
                aligned(mat->src[1], alignof(float4)) && aligned(mat->src[0], alignof(half2));
     }
@@ -76,7 +69,6 @@ namespace SD_CUDA_NAMESPACE {
                    ? 2
                    : 0;
     }
-#endif
 
     template <ggml_type Weight, ggml_glu_op Op = GGML_GLU_OP_SWIGLU>
     static int glu_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
@@ -96,7 +88,7 @@ namespace SD_CUDA_NAMESPACE {
             glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != Op || glu->op_params[1] != int(Op == GGML_GLU_OP_GEGLU) ||
             glu->src[0] != add || glu->src[1] || w2->src[1] != glu)
             return 0;
-        if (fp32_down && size_t(glu->ne[0]) * sizeof(float) + sd_convrot::reduction_bytes > cuda_device_info(device).shared_memory)
+        if (allow_batch && size_t(glu->ne[0]) * sizeof(float) + sd_convrot::reduction_bytes > cuda_device_info(device).shared_memory)
             return 0;
         const auto* bias = add->src[1];
         return matrix(bias, GGML_TYPE_F32) && bias->ne[0] == w1->ne[0] && bias->ne[1] == 1 &&
@@ -114,10 +106,15 @@ namespace SD_CUDA_NAMESPACE {
         const auto* up = nodes[GLUNodes::Input];
         auto elements  = ggml_nelements(up);
 #if defined(SD_CUDA_VENDOR_HIP)
+        // Chunk the wider hipBLAS output. CUDA keeps the batched up projection for FP16 rounding.
         if (ggml_get_glu_op(nodes[GLUNodes::Glu]) == GGML_GLU_OP_GEGLU)
             elements = up->ne[0] * up->ne[1];
 #endif
         return std::max(elements, ggml_nelements(nodes[GLUNodes::Down]));
+    }
+
+    static size_t projection_bytes(ggml_tensor* const* nodes, bool fp32_result) {
+        return projection_elements(nodes) * (fp32_result ? sizeof(float) : sizeof(half));
     }
 
     static ggml_status glu_prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void**, size_t* workspace, void* user_data) {
@@ -126,8 +123,8 @@ namespace SD_CUDA_NAMESPACE {
             return GGML_STATUS_SUCCESS;
         }
         const bool fp32_result = *static_cast<const bool*>(user_data);
-        *workspace = activation_bytes(nodes) + (fp32_result ? sizeof(float) : sizeof(half)) * projection_elements(nodes);
-        if (fp32_result && ggml_get_glu_op(nodes[GLUNodes::Glu]) == GGML_GLU_OP_GEGLU)
+        *workspace = activation_bytes(nodes) + projection_bytes(nodes, fp32_result);
+        if (ggml_get_glu_op(nodes[GLUNodes::Glu]) == GGML_GLU_OP_GEGLU)
             *workspace += ggml_nrows(nodes[GLUNodes::Down]) * sizeof(float);
         return GGML_STATUS_SUCCESS;
     }
@@ -158,11 +155,9 @@ namespace SD_CUDA_NAMESPACE {
     static __device__ __forceinline__ float2 to_float2(half2 value) {
         return __half22float2(value);
     }
-#if defined(SD_CUDA_VENDOR_HIP)
     static __device__ __forceinline__ float2 to_float2(CUDABFloat162 value) {
         return __bfloat1622float2(value);
     }
-#endif
     static __device__ __forceinline__ float2 to_float2(float2 value) {
         return value;
     }
@@ -188,8 +183,8 @@ namespace SD_CUDA_NAMESPACE {
                                                   glu_bias<Op>(a.y, b.y, bias_a.y, bias_b.y));
     }
 
-#if defined(SD_CUDA_VENDOR_HIP)
-    static __global__ void pack_geglu_rows(const float2* src, const float2* bias, half2* dst, float* scales, int pairs) {
+    template <typename Input>
+    static __global__ void pack_geglu_rows(const Input* src, const float2* bias, half2* dst, float* scales, int pairs) {
         using namespace sd_convrot;
         extern __shared__ float2 values[];
         __shared__ float maxima[logical_warp];
@@ -197,7 +192,7 @@ namespace SD_CUDA_NAMESPACE {
         const int row  = blockIdx.x * pairs;
         float peak     = 0.f;
         for (int i = threadIdx.x; i < pairs; i += blockDim.x) {
-            const float2 a = src[2 * row + i], b = src[2 * row + pairs + i];
+            const float2 a = to_float2(src[2 * row + i]), b = to_float2(src[2 * row + pairs + i]);
             const float2 u = bias[i], v = bias[pairs + i];
             const float x = glu_bias<GGML_GLU_OP_GEGLU>(a.x, b.x, u.x, v.x);
             const float y = glu_bias<GGML_GLU_OP_GEGLU>(a.y, b.y, u.y, v.y);
@@ -217,37 +212,20 @@ namespace SD_CUDA_NAMESPACE {
             dst[row + i] = __floats2half2_rn(values[i].x / scale, values[i].y / scale);
     }
 
-    static __global__ void restore_geglu_rows(const float* src, float* dst, const float* scales, int width) {
+    template <typename Input>
+    static __global__ void restore_geglu_rows(const Input* src, float* dst, const float* scales, int width) {
         const float scale = scales[blockIdx.x];
-        if (scale == 1.f && src == dst)
+        if (scale == 1.f && static_cast<const void*>(src) == dst)
             return;
         const int row = blockIdx.x * width;
         for (int i = threadIdx.x; i < width; i += blockDim.x)
-            dst[row + i] = src[row + i] * scale;
+            dst[row + i] = float(src[row + i]) * scale;
     }
-#endif
 
-    static bool glu_gemm(BlasHandle handle, const ggml_tensor* mat, const void* input, void* output, bool fp32_result) {
-        const auto* weight = mat->src[0];
-#if defined(SD_CUDA_VENDOR_HIP)
-        // A shared matrix maps all contiguous batches to one GEMM, avoiding pointer-array batching.
-        return sd_bf16::hip_gemm(handle, weight, input, int(ggml_nrows(mat)), output, !fp32_result) == GGML_STATUS_SUCCESS;
-#else
-        const int n = int(mat->ne[0]), rows = int(mat->ne[1]), k = int(weight->ne[0]);
-        const half alpha = __float2half(1.f), beta = __float2half(0.f);
-        GGML_ASSERT(!fp32_result);
-        const int batches = int(mat->ne[2] * mat->ne[3]);
-        if (batches > 1) {
-            // Broadcast the same weight over batches, preserving the original GEMM dimensions.
-            return cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k,
-                                              &alpha, weight->data, CUDA_R_16F, k, 0,
-                                              input, CUDA_R_16F, k, k * rows, &beta, output, CUDA_R_16F, n, n * rows,
-                                              batches, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
-        }
-        return cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k, &alpha, weight->data, CUDA_R_16F, k,
-                            input, CUDA_R_16F, k, &beta, output, CUDA_R_16F, n, CUBLAS_COMPUTE_16F,
-                            CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
-#endif
+    static bool glu_gemm(void* handle, const ggml_tensor* mat, const void* input, void* output, bool fp32_result, bool cast = false) {
+        const auto acc = cast && fp32_result ? GGML_PREC_F32 : GGML_PREC_UNDEFINED;
+        return sd_bf16::blas_gemm(handle, mat->src[0], input, int(mat->ne[1]), output, cast || !fp32_result,
+                                  acc, int(mat->ne[2] * mat->ne[3])) == GGML_STATUS_SUCCESS;
     }
 
     template <typename Pair, ggml_glu_op Op = GGML_GLU_OP_SWIGLU>
@@ -257,7 +235,7 @@ namespace SD_CUDA_NAMESPACE {
             return GGML_STATUS_FAILED;
         const auto reg    = ggml_backend_dev_backend_reg(ggml_backend_get_device(execution->backend));
         const auto query  = reinterpret_cast<ggml_ext_gpu_blas_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_gpu_blas_v1"));
-        const auto handle = query ? static_cast<BlasHandle>(query(execution->backend)) : nullptr;
+        const auto handle = query ? query(execution->backend) : nullptr;
         if (!handle)
             return GGML_STATUS_FAILED;
 
@@ -269,23 +247,15 @@ namespace SD_CUDA_NAMESPACE {
         const int vectors      = int(ggml_nelements(input) / projection_vector);
         pack_input<<<(vectors + block - 1) / block, block, 0, stream>>>(
             static_cast<const float4*>(input->data), activation, vectors);
-#if defined(SD_CUDA_VENDOR_HIP)
-        if (nodes[count - 1]->op == GGML_OP_CPY) {
-            // Only the store is narrowed. Preserve the projection's FP32 accumulation.
-            if (cuda_last_error() != cuda_success)
-                return GGML_STATUS_FAILED;
-            return sd_bf16::hip_gemm(handle, nodes[0]->src[0], activation, int(ggml_nrows(nodes[0])),
-                                     nodes[count - 1]->data, true, GGML_PREC_F32);
-        }
-#endif
-        if (count == 1)
-            return cuda_last_error() == cuda_success && glu_gemm(handle, nodes[0], activation, nodes[0]->data, fp32_result)
+        if (cuda_last_error() != cuda_success)
+            return GGML_STATUS_FAILED;
+        const bool cast = nodes[count - 1]->op == GGML_OP_CPY;
+        if (count == 1 || cast)
+            return glu_gemm(handle, nodes[0], activation, nodes[count - 1]->data, fp32_result, cast)
                        ? GGML_STATUS_SUCCESS
                        : GGML_STATUS_FAILED;
         auto* projection = activation + activation_bytes(nodes) / sizeof(Pair);
         auto* dst        = nodes[GLUNodes::Down];
-        if (cuda_last_error() != cuda_success)
-            return GGML_STATUS_FAILED;
 
         // Apply bias and GLU in FP32 to the native GEMM's rounded output.
         const int gate_pairs = int(nodes[GLUNodes::Glu]->ne[0] / 2);
@@ -293,31 +263,37 @@ namespace SD_CUDA_NAMESPACE {
         const auto* bias = static_cast<const float2*>(nodes[GLUNodes::Bias]->src[1]->data);
         // The first projection is dead after packing GLU, so it can hold an aliased result.
         void* output = fp32_result && !projection_overlaps_weight(dst) ? dst->data : projection;
-#if defined(SD_CUDA_VENDOR_HIP)
         if constexpr (Op == GGML_GLU_OP_GEGLU) {
             const auto* up      = nodes[GLUNodes::Input];
             const int in_pairs  = int(input->ne[0] / 2);
             const int capacity  = int(projection_elements(nodes) / up->ne[0]);
-            auto* scales        = reinterpret_cast<float*>(projection) + projection_elements(nodes);
+            auto* scales        = reinterpret_cast<float*>(reinterpret_cast<char*>(projection) + projection_bytes(nodes, fp32_result));
             // Fill the space reserved for one up projection or the full down projection.
             // Expanding the packed input from the end keeps unread rows intact.
             for (int remaining = int(grid.y); remaining > 0;) {
                 const int rows = std::min(remaining, capacity);
                 const int row  = gate_pairs > in_pairs ? remaining - rows : int(grid.y) - remaining;
-                if (sd_bf16::hip_gemm(handle, up->src[0], activation + row * in_pairs, rows, projection, false) != GGML_STATUS_SUCCESS)
+                const int batches = rows == int(grid.y) ? int(up->ne[2] * up->ne[3]) : 1;
+                if (sd_bf16::blas_gemm(handle, up->src[0], activation + row * in_pairs, rows / batches, projection,
+                                       !fp32_result, GGML_PREC_UNDEFINED, batches) != GGML_STATUS_SUCCESS)
                     return GGML_STATUS_FAILED;
-                pack_geglu_rows<<<rows, block, gate_pairs * sizeof(float2), stream>>>(
-                    reinterpret_cast<const float2*>(projection), bias, activation + row * gate_pairs, scales + row, gate_pairs);
+                const size_t shared = gate_pairs * sizeof(float2);
+                if (fp32_result)
+                    pack_geglu_rows<<<rows, block, shared, stream>>>(reinterpret_cast<const float2*>(projection), bias, activation + row * gate_pairs, scales + row, gate_pairs);
+                else
+                    pack_geglu_rows<<<rows, block, shared, stream>>>(projection, bias, activation + row * gate_pairs, scales + row, gate_pairs);
                 if (cuda_last_error() != cuda_success)
                     return GGML_STATUS_FAILED;
                 remaining -= rows;
             }
-            if (!glu_gemm(handle, dst, activation, output, true))
+            if (!glu_gemm(handle, dst, activation, output, fp32_result))
                 return GGML_STATUS_FAILED;
-            restore_geglu_rows<<<grid.y, block, 0, stream>>>(static_cast<const float*>(output), static_cast<float*>(dst->data), scales, int(dst->ne[0]));
+            if (fp32_result)
+                restore_geglu_rows<<<grid.y, block, 0, stream>>>(static_cast<const float*>(output), static_cast<float*>(dst->data), scales, int(dst->ne[0]));
+            else
+                restore_geglu_rows<<<grid.y, block, 0, stream>>>(static_cast<const half*>(output), static_cast<float*>(dst->data), scales, int(dst->ne[0]));
             return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
-#endif
         if (!glu_gemm(handle, nodes[GLUNodes::Input], activation, projection, fp32_result))
             return GGML_STATUS_FAILED;
         if (fp32_result) {
@@ -335,6 +311,18 @@ namespace SD_CUDA_NAMESPACE {
             projection, static_cast<float2*>(dst->data), out_pairs);
         return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
+
+#if defined(SD_CUDA_VENDOR_CUDA)
+    static bool configure_geglu(const ggml_ext_gpu_device_info& info) {
+        // ggml reports the opt-in limit, which can exceed the default per-block allocation.
+        int previous;
+        if (info.shared_memory <= sd_convrot::reduction_bytes ||
+            cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(info.device) != cudaSuccess)
+            return false;
+        const auto status = cuda_set_shared_memory(pack_geglu_rows<half2>, int(info.shared_memory - sd_convrot::reduction_bytes));
+        return cudaSetDevice(previous) == cudaSuccess && status == cudaSuccess;
+    }
+#endif
 
     void register_swiglu_f16(ggml_backend_dev_t device) {
         const auto info = cuda_device_info(device);
@@ -364,31 +352,37 @@ namespace SD_CUDA_NAMESPACE {
         desc.execute              = glu_execute<half2>;
         constexpr uint32_t flags = GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE | GGML_EXT_KERNEL_GRAPH_SCRATCH;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
-#if defined(SD_CUDA_VENDOR_CUDA)
-        desc.name    = "sd.geglu_f16_matmul.cuda.v1";
-        desc.match   = glu_match<GGML_TYPE_F16, GGML_GLU_OP_GEGLU>;
-        desc.execute = glu_execute<half2, GGML_GLU_OP_GEGLU>;
-        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
-#elif defined(SD_CUDA_VENDOR_HIP)
-        if (caps.rdna_wmma && caps.fp32_output) {
-            desc.name    = "sd.geglu_f16_matmul.hip.v1";
+#if defined(SD_CUDA_VENDOR_HIP)
+        if (!caps.rdna_wmma)
+            return;
+        const bool geglu = fp32_result;
+        const bool shared_weight = fp32_result;
+#else
+        const bool geglu = configure_geglu(info);
+        constexpr bool shared_weight = true;
+#endif
+        if (geglu) {
+            desc.name    = "sd.geglu_f16_matmul." SD_CUDA_NAME ".v1";
             desc.match   = glu_match<GGML_TYPE_F16, GGML_GLU_OP_GEGLU>;
             desc.execute = glu_execute<half2, GGML_GLU_OP_GEGLU>;
             GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
-
+        }
+        if (shared_weight) {
             auto shared     = desc;
-            shared.name     = "sd.shared_f16_matmul.hip.v1";
+            shared.name     = "sd.shared_f16_matmul." SD_CUDA_NAME ".v1";
             shared.match    = shared_projection_cast;
-            shared.supports = shared_projection;
+            shared.execute  = glu_execute<half2>;
+            // Standalone matmul writes FP32. Narrow GEMMs require a following cast.
+            shared.supports = fp32_result ? shared_projection : nullptr;
             GGML_ASSERT(ggml_ext_register_kernel_ex(device, &shared, flags));
         }
-        if (caps.rdna_wmma) {
-            desc.name    = "sd.swiglu_bias_bf16_matmul.hip.v1";
-            desc.match   = glu_match<GGML_TYPE_BF16>;
-            desc.execute = glu_execute<CUDABFloat162>;
-            GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
-        }
+#if defined(SD_CUDA_VENDOR_CUDA)
+        desc.user_data = &fp32_modes[true];
 #endif
+        desc.name    = "sd.swiglu_bias_bf16_matmul." SD_CUDA_NAME ".v1";
+        desc.match   = glu_match<GGML_TYPE_BF16>;
+        desc.execute = glu_execute<CUDABFloat162>;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
     }
 
 }

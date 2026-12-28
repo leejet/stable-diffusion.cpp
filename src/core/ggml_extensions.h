@@ -25,6 +25,8 @@ bool sd_ggml_supports_fused_swiglu(ggml_backend_dev_t device, const ggml_tensor*
 
 bool sd_ggml_supports_attention_v_cast(ggml_backend_dev_t device, const ggml_tensor* attention, ggml_tensor* values);
 
+ggml_ext_op_t sd_ggml_gather_cast_op();
+
 ggml_ext_op_t sd_ggml_rope_op();
 
 bool sd_ggml_rope_describe(const ggml_tensor* node);
