@@ -181,7 +181,7 @@ namespace SD_CUDA_NAMESPACE {
 
         const bool fp32_result = *static_cast<const bool*>(user_data);
         const auto stream      = static_cast<CUDAStream>(context.stream);
-        auto* activation       = static_cast<Pair*>(ggml_backend_buffer_get_base(execution->workspace));
+        auto* activation       = static_cast<Pair*>(execution->scratch ? execution->scratch->data : ggml_backend_buffer_get_base(execution->workspace));
         auto* projection       = activation + activation_bytes(nodes) / sizeof(Pair);
         const auto* input      = nodes[GLUNodes::Input]->src[1];
         auto* dst              = nodes[GLUNodes::Down];
@@ -240,18 +240,19 @@ namespace SD_CUDA_NAMESPACE {
         desc.prepare              = glu_prepare;
         desc.destroy              = glu_destroy;
         desc.execute              = glu_execute<half2>;
-        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+        constexpr uint32_t flags = GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE | GGML_EXT_KERNEL_GRAPH_SCRATCH;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
 #if defined(SD_CUDA_VENDOR_CUDA)
         desc.name    = "sd.geglu_f16_matmul.cuda.v1";
         desc.match   = glu_match<GGML_TYPE_F16, GGML_GLU_OP_GEGLU>;
         desc.execute = glu_execute<half2, GGML_GLU_OP_GEGLU>;
-        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
 #elif defined(SD_CUDA_VENDOR_HIP)
         if (caps.rdna_wmma) {
             desc.name    = "sd.swiglu_bias_bf16_matmul.hip.v1";
             desc.match   = glu_match<GGML_TYPE_BF16>;
             desc.execute = glu_execute<CUDABFloat162>;
-            GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+            GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
         }
 #endif
     }

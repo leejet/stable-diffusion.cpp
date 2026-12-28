@@ -44,14 +44,24 @@ extension even when their performance preference normally favors native kernels.
 It can run during memory measurement, before tensor addresses are assigned, and
 must not launch work or allocate device buffers. Workspace is allocated by ggml
 before execution and included in scheduler memory estimates and buffer-size
-reports. `execute` receives the backend, workspace buffer, and current tensor
+reports. `execute` receives the backend, temporary storage, and current tensor
 addresses. `destroy` releases prepared state. A preparation or execution error
 is propagated; execution never retries a native implementation after launch.
 
-Workspace is scratch storage shared by sequential extension steps in a plan;
-its capacity is the maximum request, not the sum across nodes. Contents are not
-preserved between calls. Queue work in backend execution order, and finish any
-private-stream use before subsequent backend work can access the workspace.
+By default, sequential extension steps share a plan buffer sized to the largest
+request. Kernels registered with `GGML_EXT_KERNEL_GRAPH_SCRATCH` can instead
+borrow storage from the graph allocator. The scheduler keeps that storage live
+from the first through the last node of the step and excludes the request from
+the plan buffer size. The CUDA and HIP GLU projection kernels use this option.
+
+When `context->scratch` is present, use its tensor data address, including its
+offset within the graph buffer. In that case `context->workspace` is null.
+Otherwise use the ordinary workspace buffer for nonzero requests. This fallback
+covers direct execution, non-default buffer types, evaluation callbacks and
+multiple pipeline copies. Both fields are null for a zero-byte request.
+
+Contents are not preserved between calls. Queue work in backend execution order
+and finish private-stream use before subsequent work can access the workspace.
 Persistent state belongs in `prepare`/`destroy` state or explicit tensor inputs.
 
 Overriding a built-in operator preserves its numerical and aliasing contract,
@@ -544,9 +554,10 @@ complete tensor metadata, addresses, the device and immutable registration data.
 Captured resources must belong to the backend or the supplied workspace, never
 per-plan host state. Workspace contents must be initialized by recorded device
 work on each execution. Prepare/destroy still run for every rebuilt host plan.
-The backend cache retains only the executor and workspace; it compares graph
-structure, tensor metadata/addresses, selected kernels and workspace requirements
-exactly, without dereferencing old graph objects. A new metadata arena can reuse
+The backend cache retains only the executor and separate plan buffer. It compares
+graph structure, tensor metadata/addresses, selected kernels, workspace sizes
+and graph scratch addresses without dereferencing old graph objects. Reuse
+requires an exact match. A new metadata arena can reuse
 an equivalent capture. Each backend retains at most 16 retired plans and 256 MiB
 of their workspaces, evicting the oldest entries first. Larger workspaces retain
 plan-local capture only. Backend destruction synchronizes and releases the cache.
