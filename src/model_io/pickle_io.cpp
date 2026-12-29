@@ -584,6 +584,16 @@ static void collect_tensors_from_pickle_value(const PickleValue& value,
         if (item.first.kind == PickleValue::STRING && item.second.kind == PickleValue::TENSOR) {
             TensorStorage tensor_storage = item.second.tensor.tensor_storage;
             tensor_storage.name          = item.first.str_value;
+            if (tensor_storage.n_dims == 5) {
+                // ggml supports at most 4 dims; fold the two fastest dims of contiguous
+                // tensors (e.g. Conv3d weights) without changing the memory layout
+                tensor_storage.ne[0] = tensor_storage.ne[0] * tensor_storage.ne[1];
+                tensor_storage.ne[1] = tensor_storage.ne[2];
+                tensor_storage.ne[2] = tensor_storage.ne[3];
+                tensor_storage.ne[3] = tensor_storage.ne[4];
+                tensor_storage.ne[4] = 1;  // keep unused dims at 1 (element count multiplies all SD_MAX_DIMS)
+                tensor_storage.n_dims = 4;
+            }
             tensor_storage.reverse_ne();
             tensor_storages.push_back(tensor_storage);
         } else if (item.second.kind == PickleValue::DICT || item.second.kind == PickleValue::ORDERED_DICT) {
