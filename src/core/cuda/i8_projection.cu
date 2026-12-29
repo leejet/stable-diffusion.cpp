@@ -1,4 +1,5 @@
 #include "core/cuda/i8_projection.h"
+#include "core/cuda/i8_gemm_tiles.cuh"
 #include "core/cuda/rope.h"
 #include "core/ggml_extensions.h"
 
@@ -10,9 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
 static __device__ __forceinline__ float warp_sum8(float value) {
 #pragma unroll
@@ -75,7 +74,11 @@ struct I8RopeStore : cutlass::epilogue::threadblock::VisitorAuxStore<Map, float,
                     if (cute::elem_less(coord, this->problem_shape)) {
                         float4 value  = j ? vb : va;
                         int local     = col % 128;
-                        int64_t token = row % extra->tokens, batch = row / extra->tokens, head = col / 128;
+                        int64_t token = row, batch = 0, head = col / 128;
+                        if (extra->tokens < cute::get<0>(this->problem_shape)) {
+                            token = row % extra->tokens;
+                            batch = row / extra->tokens;
+                        }
                         float4 r = value;
                         if constexpr (rms) {
                             float4 weight = ((const float4*)extra->weight)[local / 4];
@@ -113,8 +116,8 @@ struct I8RopeStore : cutlass::epilogue::threadblock::VisitorAuxStore<Map, float,
 
 template <class Out, bool RMS = true>
 struct ProjectionKernel {
-    using Tile    = cutlass::gemm::GemmShape<128, 256, 64>;
-    using Warp    = cutlass::gemm::GemmShape<64, 64, 64>;
+    using Tile    = sd_i8_tiles::Wide::Tile;
+    using Warp    = sd_i8_tiles::Wide::Warp;
     using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>;
     using Map     = cutlass::epilogue::threadblock::OutputTileThreadLayout<Tile, Warp, float, 4, 1>;
     using Col     = cutlass::epilogue::threadblock::VisitorColBroadcast<Map, float, cute::Stride<cute::_1, cute::_0, int>>;
@@ -156,26 +159,19 @@ static float param_f32(const ggml_tensor* tensor, int index) {
     return result;
 }
 
-static bool device_supports(ggml_backend_dev_t device) {
+static bool device_supports(ggml_backend_dev_t device, int64_t rows, int64_t n) {
 #ifdef SD_CUDA_FORCE_CUBLAS
     (void)device;
     return false;
 #else
-    static std::mutex mutex;
-    static std::unordered_map<ggml_backend_dev_t, bool> cache;
-    std::lock_guard<std::mutex> lock(mutex);
-    auto found = cache.find(device);
-    if (found != cache.end())
-        return found->second;
-    auto reg             = ggml_backend_dev_backend_reg(device);
-    auto query           = reinterpret_cast<ggml_ext_cuda_device_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_cuda_device_v1"));
-    int ordinal          = query ? query(device) : -1;
-    cudaDeviceProp props = {};
-    size_t shared        = std::max({sizeof(typename ProjectionKernel<float>::Kernel::SharedStorage),
-                                     sizeof(typename ProjectionKernel<half>::Kernel::SharedStorage), sizeof(typename ProjectionKernel<half, false>::Kernel::SharedStorage)});
-    bool supported       = ordinal >= 0 && cudaGetDeviceProperties(&props, ordinal) == cudaSuccess && props.major >= 8 && props.sharedMemPerBlockOptin >= shared;
-    cache.emplace(device, supported);
-    return supported;
+    const auto info         = sd_i8_tiles::device_info(device);
+    constexpr size_t shared = std::max({sizeof(typename ProjectionKernel<float>::Kernel::SharedStorage),
+                                        sizeof(typename ProjectionKernel<half>::Kernel::SharedStorage), sizeof(typename ProjectionKernel<half, false>::Kernel::SharedStorage)});
+    if (info.major < 8 || info.shared < shared || info.sms <= 0)
+        return false;
+    // On short projections, fuse only when the standalone GEMM would also
+    // choose the wide tile. A partially filled wave can cost more than RoPE.
+    return rows >= 4096 || sd_i8_tiles::select_tile(rows, n, info.sms) == sd_i8_tiles::TILE_128_256;
 #endif
 }
 
@@ -204,10 +200,10 @@ static bool projection_supports(ggml_backend_dev_t device, const ggml_tensor* ma
         view->ne[0] != 128 || view->ne[0] * view->ne[1] != mat->ne[0] || ggml_nelements(view) != ggml_nelements(mat))
         return false;
     const int64_t rows = ggml_nrows(mat), n = mat->ne[0], k = w->ne[0];
-    if (rows < 4096 || rows > INT_MAX || n < 4096 || n > INT_MAX || k < 4096 || k > INT_MAX || n % 256 || k % 64 || n / 256 > 65535 ||
+    if (rows <= 0 || rows > INT_MAX || n < 4096 || n > INT_MAX || k < 4096 || k > INT_MAX || n % 256 || k % 64 || n / 256 > 65535 ||
         x->ne[0] != k || x->ne[1] != (rows + 3) / 4 * 4 + (rows * 4 + k - 1) / k || x->ne[2] != 1 || x->ne[3] != 1)
         return false;
-    return device_supports(device);
+    return device_supports(device, rows, n);
 }
 
 bool sd_cuda_i8_rope_supports(ggml_backend_dev_t device, const ggml_tensor* mat, const ggml_tensor* view, const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* rope) {

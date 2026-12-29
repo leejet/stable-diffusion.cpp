@@ -135,6 +135,66 @@ namespace sd_cuda {
         return attn->ne[0] == 128 && sage_fp8_supported(device, attn, user_data);
     }
 
+    static bool token_concat_view(const ggml_tensor* view) {
+        const auto* join = view->src[0];
+        if (view->op != GGML_OP_VIEW || !join || join->op != GGML_OP_CONCAT || view->view_src != join ||
+            view->view_offs || view->type != GGML_TYPE_F32 || view->ne[3] != 1 || !ggml_is_contiguous(join))
+            return false;
+        const int axis = join->op_params[0];
+        if (axis != 1 && axis != 2)
+            return false;
+        for (const auto* part : {join->src[0], join->src[1]}) {
+            if (!part || part->type != GGML_TYPE_F32 || !ggml_is_contiguous(part) || part->ne[axis] <= 0)
+                return false;
+        }
+        return view->ne[0] == join->ne[0] && view->ne[1] == join->ne[axis] && view->ne[2] == join->ne[3 - axis] &&
+               join->ne[3] == 1 && view->nb[1] == join->nb[axis] && view->nb[2] == join->nb[3 - axis];
+    }
+
+    static sage::Input split_input(const ggml_tensor* join) {
+        const int axis     = join->op_params[0];
+        const auto* prefix = join->src[0];
+        const auto* tail   = join->src[1];
+        sage::Input input;
+        input.data          = tail->data;
+        input.prefix        = static_cast<const float*>(prefix->data);
+        input.prefix_tokens = int(prefix->ne[axis]);
+        input.token         = axis == 1 ? tail->ne[0] : tail->ne[0] * tail->ne[1];
+        input.head          = axis == 1 ? tail->ne[0] * tail->ne[1] : tail->ne[0];
+        input.prefix_head   = int(axis == 1 ? prefix->ne[0] * prefix->ne[1] : prefix->ne[0]);
+        return input;
+    }
+
+    // Bring both concat/view pairs next to attention without moving their projections.
+    static void delay_key_concat(ggml_cgraph* graph, int index, const ggml_tensor* attn) {
+        auto** nodes = ggml_graph_nodes(graph);
+        if (nodes[index - 1] != attn->src[2] || nodes[index - 2] != attn->src[2]->src[0])
+            return;
+        for (int i = index - 3; i > 0; --i) {
+            if (nodes[i] == attn->src[1]) {
+                if (nodes[i - 1] == nodes[i]->src[0] && i < index - 3)
+                    ggml_ext_graph_delay(graph, i - 1, 2, index - 2);
+                return;
+            }
+        }
+    }
+
+    static int concat_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void* user_data) {
+        auto* g = const_cast<ggml_cgraph*>(graph);
+        if (first + 4 >= ggml_graph_n_nodes(g))
+            return 0;
+        auto** nodes     = ggml_graph_nodes(g) + first;
+        const auto* attn = nodes[4];
+        if (attn->op != GGML_OP_CUSTOM || !sage_fp8_supported(device, attn, user_data) ||
+            attn->src[1] != nodes[1] || attn->src[2] != nodes[3] || !token_concat_view(nodes[1]) || !token_concat_view(nodes[3]) ||
+            nodes[1]->src[0] != nodes[0] || nodes[3]->src[0] != nodes[2])
+            return 0;
+        for (const auto* src : {attn->src[0], nodes[2]->src[0], nodes[2]->src[1]})
+            if (std::find(nodes, nodes + 4, src) != nodes + 4)
+                return 0;
+        return 5;
+    }
+
     // RMSNorm, affine multiply, reshape, RoPE, then one or more views into the attention layout.
     constexpr int hidden_rope_ops = 4;
     constexpr int hidden_pair_min = 2 * (hidden_rope_ops + 1) + 1;
@@ -213,6 +273,10 @@ namespace sd_cuda {
             const auto* attn = ggml_graph_node(graph, i);
             if (attn->op != GGML_OP_CUSTOM || !sage_fp8_supported(device, attn, user_data))
                 continue;
+            if (token_concat_view(attn->src[1]) && token_concat_view(attn->src[2])) {
+                delay_key_concat(graph, i, attn);
+                continue;
+            }
             if (hidden_pair_candidate(attn)) {
                 delay_hidden_pair(graph, i, attn);
                 continue;
@@ -303,7 +367,11 @@ namespace sd_cuda {
         auto stream        = static_cast<cudaStream_t>(context.stream);
         const bool rotate  = kernel == sage::Kernel::Int8 && sage::int8_attention_rotation;
         auto problem       = sage_problem(nodes[count - 1], params);
-        if (count >= hidden_pair_min) {
+        if (nodes[0]->op == GGML_OP_CONCAT) {
+            problem.k         = split_input(nodes[0]);
+            problem.v         = split_input(nodes[2]);
+            problem.kv_groups = sage::fp8_kv_groups(problem, device.l2_bytes, device.sm_count);
+        } else if (count >= hidden_pair_min) {
             const sage::Workspace work(problem, kernel);
             const sage::Buffers buffers(data, work);
             if (sage_hidden_qk_launch(stream, nodes, nodes + hidden_chain_size(nodes, count), buffers.q, buffers.q_scale, problem.out) != cudaSuccess)
@@ -322,7 +390,7 @@ namespace sd_cuda {
                                          reinterpret_cast<float*>(data + work.stats), sage::Workspace::stat_chunks(problem)) != cudaSuccess)
                     return GGML_STATUS_FAILED;
                 problem.key_quantized = true;
-                problem.value_groups  = sage::fp8_value_groups(problem, device.l2_bytes, device.sm_count);
+                problem.kv_groups     = sage::fp8_kv_groups(problem, device.l2_bytes, device.sm_count);
             }
         }
         if (!sage::launch(stream, problem, kernel, rotate, data))
@@ -398,6 +466,10 @@ namespace sd_cuda {
             desc.supports  = nullptr;
             desc.optimize  = nullptr;
             desc.match     = sage_query_match;
+            GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+            desc.name  = "sd.concat_sage_attn.cuda.v1";
+            desc.op    = GGML_OP_CONCAT;
+            desc.match = concat_match;
             GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
         }
 
