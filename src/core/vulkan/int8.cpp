@@ -888,11 +888,18 @@ namespace sd_vulkan_i8 {
         }
         return finish(e, d, output, dst, alias, status);
     }
-    static uint32_t group_columns(uint32_t cols, uint32_t k, uint32_t tile_cols, bool swiglu, bool residual) {
+    static uint32_t group_columns(uint32_t cols, uint32_t k, uint32_t tile_cols, bool swiglu, bool residual, uint32_t cm2_rows = 0) {
         if (!cols || !k || !tile_cols)
             return 1;
         const uint64_t col_tiles         = (uint64_t(cols) + tile_cols - 1) / tile_cols;
         const uint64_t weight_tile_bytes = uint64_t(tile_cols) * k * (swiglu ? 2 : 1);
+        // Once the activation matrix streams through L2, balance the column
+        // groups to avoid a short last pass. Ada favors roughly 32 MiB of weights.
+        constexpr uint64_t panel_bytes = 32ull * 1024 * 1024;
+        if (uint64_t(cm2_rows) * k >= panel_bytes) {
+            const uint64_t groups = (col_tiles * weight_tile_bytes + panel_bytes - 1) / panel_bytes;
+            return uint32_t((col_tiles + groups - 1) / groups);
+        }
         const uint64_t max_group         = std::min(col_tiles, uint64_t(32));
         // A full CM2 residual tile also streams a row of FP32 skip values.
         // Visit adjacent columns together to reuse the activation tile.
@@ -901,15 +908,7 @@ namespace sd_vulkan_i8 {
         const uint64_t growth = std::clamp(uint64_t(k) / cols, uint64_t(1), uint64_t(2));
         return uint32_t(std::clamp(uint64_t(8) * 1024 * 1024 * growth / weight_tile_bytes, uint64_t(1), max_group));
     }
-    static uint32_t direct_load_k(uint32_t k, uint32_t full_k) {
-        // Direct loads are fast with a short constant trip count, but
-        // long loops with a partial group of eight pairs regress on Ada.
-        constexpr uint32_t short_pairs = 16;
-        constexpr uint32_t pair_group  = 8;
-        const uint32_t pairs           = k / (2 * full_k);
-        return pairs <= short_pairs || pairs % pair_group == 0 ? k : 0;
-    }
-    static ggml_status multiply(const ggml_ext_execution_context* e, const Device& d, ggml_tensor* const* nodes, int count) {
+    static ggml_status multiply(const ggml_ext_execution_context* e, const Device& d, ggml_tensor* const* nodes, int count, ggml_ext_vulkan_binding projection = {}) {
         const auto* output      = nodes[count - 1];
         const auto* concat      = output->op == GGML_OP_CONCAT ? output : nullptr;
         const auto* tail        = concat ? concat->src[1] : output;
@@ -957,9 +956,9 @@ namespace sd_vulkan_i8 {
         }
         if (concat && ggml_nbytes(concat->src[0]))
             inputs.push_back({concat->src[0]});
-        ggml_ext_vulkan_binding dst;
-        bool alias;
-        if (!output_binding(e, d, output, inputs, dst, alias, concat ? nullptr : residual))
+        auto dst   = projection;
+        bool alias = false;
+        if (!projection.size && !output_binding(e, d, output, inputs, dst, alias, concat ? nullptr : residual))
             return GGML_STATUS_FAILED;
         const uint32_t chunk_cols = op.codebook ? uint32_t(w4a8_chunk_cols(d, op)) : n;
         if (!chunk_cols)
@@ -980,8 +979,9 @@ namespace sd_vulkan_i8 {
                                              std::initializer_list<uint32_t> constants, uint32_t row_offset, uint32_t dispatch_rows) {
                 if (!dispatch_rows)
                     return GGML_STATUS_SUCCESS;
-                MatParameters pc        = {cols * (up_mat ? 2u : 1u), rows, k, op.bias ? 1u : 0u, row_offset, output_scale,
-                                           group_columns(output_cols, k, tile_cols, glu != nullptr, d.cm2 && residual && tile_rows == 128), output_stride, first};
+                const bool full_cm2     = d.cm2 && tile_rows == GEMM_TILE;
+                const uint32_t group    = group_columns(output_cols, k, tile_cols, glu != nullptr, full_cm2 && residual, full_cm2 ? dispatch_rows : 0);
+                MatParameters pc        = {cols * (up_mat ? 2u : 1u), rows, k, op.bias ? 1u : 0u, row_offset, output_scale, group, output_stride, first};
                 pipeline.constants      = constants.begin();
                 pipeline.constant_count = uint32_t(constants.size());
                 const uint32_t groups[] = {(output_cols + tile_cols - 1) / tile_cols, (dispatch_rows + tile_rows - 1) / tile_rows, 1};
@@ -999,20 +999,24 @@ namespace sd_vulkan_i8 {
                 const uint32_t tile_cols  = glu ? 64 : 128;
                 const uint32_t full_k     = k % 128 == 0 ? 128u : 64u;
                 if (!up_mat && k % (2 * full_k) == 0) {
-                    const uint32_t direct_k = direct_load_k(k, full_k);
-                    const auto paired       = residual ? SD_VK_PIPELINE(mul_mat_i8_residual_pair_cm2, 8, MatParameters)
-                                                       : SD_VK_PIPELINE(mul_mat_i8_pair_cm2, 6, MatParameters);
+                    auto paired = residual ? SD_VK_PIPELINE(mul_mat_i8_residual_pair_cm2, 8, MatParameters)
+                                           : SD_VK_PIPELINE(mul_mat_i8_pair_cm2, 6, MatParameters);
+                    if (projection.size) {
+                        paired                        = SD_VK_PIPELINE(mul_mat_i8_sage_v_cm2, 6, MatParameters);
+                        paired.required_subgroup_size = WAVE32;
+                        paired.full_subgroups         = true;
+                    }
                     // Square tiles can swap the MMA operands to stream both the residual and output
                     // in row order. On Ada this pays off around 32 MiB of FP32 residual data.
                     constexpr uint64_t row_major_bytes = 32ull * 1024 * 1024;
-                    const bool row_major = residual && direct_k && tile_cols == 128 &&
+                    const bool row_major = residual && tile_cols == 128 &&
                                            uint64_t(full_rows) * output_cols * sizeof(float) >= row_major_bytes;
-                    status = dispatch(paired, tile_cols, 128, {128, 1, glu ? 1u : 0u, tile_cols, full_k, gate_stride, gate_rows, direct_k, uint32_t(row_major)}, 0, full_rows);
+                    status = dispatch(paired, tile_cols, 128, {128, 1, glu ? 1u : 0u, tile_cols, full_k, gate_stride, gate_rows, k, uint32_t(row_major)}, 0, full_rows);
                 } else {
                     status = dispatch(pipeline, tile_cols, 128, {128, 1, glu ? 1u : 0u, tile_cols, full_k, gate_stride, gate_rows}, 0, full_rows);
                 }
                 if (status == GGML_STATUS_SUCCESS) {
-                    const bool small         = d.cm2_small && (glu || aligned_output) && rows - full_rows <= 32;
+                    const bool small         = d.cm2_small && (glu || aligned_output);
                     const uint32_t tail_cols = small || glu ? 64 : 128, tail_rows = small ? 32 : glu ? 128
                                                                                                      : 64;
                     const uint32_t tail_k = small && k % 256 == 0 ? 256u : 64u;
@@ -1376,6 +1380,19 @@ namespace sd_vulkan_i8 {
                    ? count
                    : fallback;
     }
+    bool qkv_supported(ggml_backend_dev_t dev, const ggml_tensor* mat) {
+        Device d;
+        SDI8Operation op;
+        return sizeof(sd_vulkan_shaders::mul_mat_i8_sage_v_cm2) > 4 && sd_ggml_i8_describe(mat, &op) &&
+               !op.codebook && !op.w4a4 && op.packed && op.k() % (2 * GEMM_TILE) == 0 && mat->ne[0] % GEMM_TILE == 0 &&
+               device_info(dev, d) && d.cm2 && can_matmul(d, mat);
+    }
+    ggml_status project_qkv(const ggml_ext_execution_context* e, ggml_tensor* mat, ggml_ext_vulkan_binding dst) {
+        Device d;
+        if (!device_info(ggml_backend_get_device(e->backend), d))
+            return GGML_STATUS_FAILED;
+        return multiply(e, d, &mat, 1, dst);
+    }
     bool value_supported(ggml_backend_dev_t dev, const ggml_tensor* mat, const ggml_tensor* view) {
         Device d;
         SDI8Operation op;
@@ -1425,7 +1442,7 @@ namespace sd_vulkan_i8 {
             prefix ? uint32_t(prefix->ne[value ? 2 : 1]) : 0u,
         };
         const uint32_t groups[]    = {n / 128, rows / projection_rows, 1};
-        const uint32_t constants[] = {projection_rows, 1, 0, 128, 128, uint32_t(value), 0, direct_load_k(k, 128)};
+        const uint32_t constants[] = {projection_rows, 1, 0, 128, 128, uint32_t(value), 0, k};
         auto pipeline              = pack ? SD_VK_PIPELINE(mul_mat_i8_sage_q_cm2, 8, ProjectionParameters)
                                           : SD_VK_PIPELINE(mul_mat_i8_rope_cm2, 8, ProjectionParameters);
         if (pack && value)

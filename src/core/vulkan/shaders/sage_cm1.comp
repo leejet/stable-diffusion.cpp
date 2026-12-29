@@ -143,8 +143,8 @@ void main() {
 }
 #endif
 #else
-#if defined(DIRECT_KV) && !defined(HALF_ACC)
-layout(local_size_x = 256) in;
+#ifdef DIRECT_KV
+layout(local_size_x = ATTN_THREADS) in;
 #else
 layout(local_size_x = 128) in;
 #endif

@@ -35,7 +35,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 3) const uint BM = 128;
 layout(constant_id = 4) const uint BK = 64;
 #ifdef K_STEPS
-layout(constant_id = 7) const uint DIRECT_K = 0;
+layout(constant_id = 7) const uint DIRECT_K = 128;
 #else
 const uint DIRECT_K = 0;
 #endif
@@ -199,6 +199,31 @@ int32_t dequantize_swiglu(const in uint row, const in uint col, const in int32_t
 }
 
 #endif
+#ifdef K_STEPS
+void accumulate_pair(inout coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum,
+                     inout coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum_up,
+                     uint row, uint col, uint offset, uint base) {
+    [[unroll]] for (uint step = 0; step < K_STEPS; ++step) {
+        const uint pos = base + step * BK + offset;
+        const uint k   = pos >= DIRECT_K ? pos - DIRECT_K : pos;
+        coopmat<int8_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> w;
+        coopmat<int8_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> a;
+        if (ROW_MAJOR) {
+            coopMatLoad(w, data_a, row * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a, data_w, col * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutColumnMajor);
+        } else {
+            coopMatLoad(w, data_w, col * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a, data_a, row * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        sum = coopMatMulAdd(w, a, sum);
+        if (SWIGLU) {
+            coopMatLoad(w, data_w, (col + p.n / 2) * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutRowMajor);
+            sum_up = coopMatMulAdd(w, a, sum_up);
+        }
+    }
+}
+#endif
+
 void main() {
     const uint k_size                                                   = DIRECT_K != 0 ? DIRECT_K : p.k & ~63u;
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> a_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
@@ -221,53 +246,43 @@ void main() {
     const uint col                                                              = (first_col + within_group % cols) * BM;
     coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum    = coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0);
     coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum_up = coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0);
+#ifdef K_STEPS
+    // Stagger complete K tiles. The host bounds the dot product so any order is exact.
+    const uint offset = (linear % max(1u, DIRECT_K / BK)) * BK;
+    // On Ada a partial group of eight pairs can trigger excessive unrolling
+    // of the entire loop. Isolate the remainder only for long projections.
+    const uint pair_k  = K_STEPS * BK;
+    const uint group_k = 8 * pair_k;
+    const uint main_k  = DIRECT_K <= 2 * group_k ? DIRECT_K : DIRECT_K / group_k * group_k;
+    for (uint base = 0; base < main_k; base += pair_k)
+        accumulate_pair(sum, sum_up, row, col, offset, base);
+    for (uint base = main_k; base < DIRECT_K; base += pair_k)
+        accumulate_pair(sum, sum_up, row, col, offset, base);
+#else
     if (ALIGNMENT != 0) {
         tensorLayoutNV<2> a_full = createTensorLayoutNV(2);
         tensorLayoutNV<2> w_full = createTensorLayoutNV(2);
         a_full                   = setTensorLayoutDimensionNV(a_full, p.rows, k_size);
         w_full                   = setTensorLayoutDimensionNV(w_full, p.n, k_size);
-#ifdef K_STEPS
-        // Stagger K reads across workgroups. The max_dot_k bound keeps
-        // every partial INT32 sum exact in any order of complete tiles.
-        const uint offset = (linear % max(1u, DIRECT_K / BK)) * BK;
-        // A literal trip count lets glslc unroll the paired loads before specialization.
-        for (uint base = 0; base < k_size; base += K_STEPS * BK)
-            [[unroll]]
-            for (uint step = 0; step < K_STEPS; ++step) {
-                const uint pos = base + step * BK + offset;
-                const uint k   = DIRECT_K != 0 && pos >= DIRECT_K ? pos - DIRECT_K : pos;
-#else
         for (uint k = 0; k < p.k; k += BK) {
-#endif
-                coopmat<int8_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> w;
-                coopmat<int8_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> a;
-                if (ROW_MAJOR) {
-                    coopMatLoad(w, data_a, row * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutRowMajor);
-                    coopMatLoad(a, data_w, col * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutColumnMajor);
-                } else if (DIRECT_K != 0) {
-                    coopMatLoad(w, data_w, col * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutRowMajor);
-                    coopMatLoad(a, data_a, row * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutColumnMajor);
-                } else {
-                    coopMatLoadTensorNV(w, data_w, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
-                    if (ALIGNMENT == 1) {
-                        coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_full, row, BN, k, BK), transpose);
-                    } else {
-                        coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_layout, row, BN, k, BK), transpose);
-                    }
-                }
-                sum = coopMatMulAdd(w, a, sum);
-                if (SWIGLU) {
-#ifdef SPLIT_SWIGLU
-                    coopMatLoadTensorNV(w, data_uw, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
-#else
-                    if (DIRECT_K != 0)
-                        coopMatLoad(w, data_w, (col + p.n / 2) * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutRowMajor);
-                    else
-                        coopMatLoadTensorNV(w, data_w, 0, sliceTensorLayoutNV(w_full, col + p.n / 2, BM, k, BK));
-#endif
-                    sum_up = coopMatMulAdd(w, a, sum_up);
-                }
+            coopmat<int8_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> w;
+            coopmat<int8_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> a;
+            coopMatLoadTensorNV(w, data_w, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
+            if (ALIGNMENT == 1) {
+                coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_full, row, BN, k, BK), transpose);
+            } else {
+                coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_layout, row, BN, k, BK), transpose);
             }
+            sum = coopMatMulAdd(w, a, sum);
+            if (SWIGLU) {
+#ifdef SPLIT_SWIGLU
+                coopMatLoadTensorNV(w, data_uw, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
+#else
+                coopMatLoadTensorNV(w, data_w, 0, sliceTensorLayoutNV(w_full, col + p.n / 2, BM, k, BK));
+#endif
+                sum_up = coopMatMulAdd(w, a, sum_up);
+            }
+        }
     } else {
         for (uint k = 0; k < p.k; k += BK) {
             coopmat<int8_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> w;
@@ -285,6 +300,7 @@ void main() {
             }
         }
     }
+#endif
 #ifdef ROPE
     // The layout probe verifies that each warp owns a 64x64 quadrant.
     // Exchange 16 tokens at a time so a subgroup can reduce an entire

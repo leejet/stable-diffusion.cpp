@@ -22,6 +22,8 @@ namespace sd_vulkan {
 namespace sd_vulkan_i8 {
     bool register_projection(ggml_backend_t backend);
     constexpr uint32_t projection_rows = 128;
+    bool qkv_supported(ggml_backend_dev_t device, const ggml_tensor* mat);
+    ggml_status project_qkv(const ggml_ext_execution_context* e, ggml_tensor* mat, ggml_ext_vulkan_binding dst);
     bool value_supported(ggml_backend_dev_t device, const ggml_tensor* mat, const ggml_tensor* view);
     ggml_status project_value(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, ggml_ext_vulkan_binding values);
     bool query_supported(ggml_backend_dev_t device, const ggml_tensor* mat, const ggml_tensor* view, const ggml_tensor* const* rope);
