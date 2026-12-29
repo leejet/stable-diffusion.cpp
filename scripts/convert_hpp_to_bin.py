@@ -62,7 +62,7 @@ while p < s:
             last5 = (m - c) % 5
             t = b[c:(m - last5)].decode("latin-1").split(",")[:-1]
             for n in t:
-                if len(n) <= 3:
+                if len(n) != 4:
                     break  # assuming strict "0x00,0x00," array format
                 try:
                     array_data += bytes([int(n, 16)])
