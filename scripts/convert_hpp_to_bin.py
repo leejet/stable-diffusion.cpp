@@ -69,10 +69,15 @@ while p < s:
                 try:
                     array_data += bytes([int(n, 16)])
                     c = c + 5
+                except KeyboardInterrupt as ki:
+                    error_code = ERS
+                    break
                 except:
                     break  # error, switching to byte-wise parsing
             a5 = False
             last_token = token = ""
+            if error_code:
+                break
             if c >= m:
                 continue
         l = b[c]
