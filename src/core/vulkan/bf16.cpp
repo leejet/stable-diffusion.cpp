@@ -97,7 +97,7 @@ namespace sd_vulkan_bf16 {
     // ggml's Vulkan metadata API does not expose the active CU count used by
     // ggml_vk_guess_split_k. Query it once, matching devices by PCI ID rather
     // than enumeration order (ggml can filter or reorder Vulkan devices).
-    static uint32_t* active_compute_units(ggml_backend_dev_t dev) {
+    uint32_t* active_compute_units(ggml_backend_dev_t dev) {
         ggml_backend_dev_props props{};
         ggml_backend_dev_get_props(dev, &props);
         if (!props.device_id)

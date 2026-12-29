@@ -40,7 +40,7 @@ layout(push_constant) uniform Parameters {
     float v_scale;
     float fp8_max;
 #ifdef SPLIT_INPUT
-    uint split, second_offset;
+    uint split, second_offset, second_head_stride;
 #endif
 }
 p;
@@ -48,7 +48,7 @@ p;
 float read_input(uint plane, uint token, uint channel) {
 #ifdef SPLIT_INPUT
     if (token >= p.split)
-        return second[p.second_offset + plane * p.head_stride + (token - p.split) * p.token_stride + channel];
+        return second[p.second_offset + plane * p.second_head_stride + (token - p.split) * p.token_stride + channel];
 #endif
     const uint i = p.offset + plane / p.heads * p.batch_stride + plane % p.heads * p.head_stride +
                    token * p.token_stride + channel;
@@ -66,18 +66,32 @@ const uint CHANNELS = 32;
 const uint PARTS    = 256 / CHANNELS;
 shared vec3 partial[PARTS][CHANNELS];
 
+void accumulate(inout vec3 s, float v) {
+    s.x += v;
+    if (QUANTIZE)
+        s.yz = max(s.yz, vec2(v, -v));
+}
+
 void main() {
     const uint x       = gl_LocalInvocationIndex % CHANNELS;
     const uint y       = gl_LocalInvocationIndex / CHANNELS;
     const uint channel = gl_WorkGroupID.x * CHANNELS + x;
     vec3 s             = vec3(0.0, -1.0 / 0.0, -1.0 / 0.0);
     if (channel < p.dim) {
-        for (uint t = y; t < p.tokens; t += PARTS) {
-            const float v = read_input(gl_WorkGroupID.y, t, channel);
-            s.x += v;
-            if (QUANTIZE)
-                s.yz = max(s.yz, vec2(v, -v));
-        }
+#ifdef SPLIT_INPUT
+        // Carry t across the boundary to preserve the reduction order without
+        // selecting a buffer on every load.
+        uint t = y;
+        const uint first  = p.offset + gl_WorkGroupID.y * p.head_stride + channel;
+        const uint second_base = p.second_offset + gl_WorkGroupID.y * p.second_head_stride + channel;
+        for (; t < p.split; t += PARTS)
+            accumulate(s, src[first + t * p.token_stride]);
+        for (; t < p.tokens; t += PARTS)
+            accumulate(s, second[second_base + (t - p.split) * p.token_stride]);
+#else
+        for (uint t = y; t < p.tokens; t += PARTS)
+            accumulate(s, read_input(gl_WorkGroupID.y, t, channel));
+#endif
     }
     partial[y][x] = s;
     barrier();
@@ -118,9 +132,16 @@ void main() {
     uint plane = gl_WorkGroupID.y;
     if (p.head_stride < p.token_stride) {
         // Visit adjacent heads together for token-major inputs, keeping batches separate.
-        const uint id = group + plane % p.heads * gl_NumWorkGroups.x;
-        group         = id / p.heads;
-        plane         = plane / p.heads * p.heads + id % p.heads;
+        const uint id    = group + plane % p.heads * gl_NumWorkGroups.x;
+#ifdef SPLIT_INPUT
+        // Consume all channel blocks of a head together, starting with the last projected tile.
+        const uint parts = D / 16;
+        group            = gl_NumWorkGroups.x - 1 - ((id / parts / p.heads) * parts + id % parts);
+        plane            = plane / p.heads * p.heads + (p.heads - 1 - id / parts % p.heads);
+#else
+        group = id / p.heads;
+        plane = plane / p.heads * p.heads + id % p.heads;
+#endif
     }
     const uint x       = gl_LocalInvocationIndex % 16;
     const uint y       = gl_LocalInvocationIndex / 16;

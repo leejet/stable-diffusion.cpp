@@ -2,6 +2,7 @@
 #include "attention_cm1_probe.h"
 #include "attention_cm1_wave64.h"
 #include "attention_cm1_wave64_direct.h"
+#include "attention_cm2.h"
 #include "attention_pack_v.h"
 #include "core/console_output.h"
 #include "core/ggml_compat.h"
@@ -25,6 +26,7 @@
 #include "sage_fp8_probe_k16.h"
 #include "sage_fp8_probe_k32.h"
 #include "sage_p_probe.h"
+#include "sage_pack_k_split.h"
 #include "sage_pack_qk.h"
 #include "sage_pack_v.h"
 #include "sage_pack_v_fp8.h"
@@ -135,7 +137,7 @@ namespace sd_vulkan_attention {
         return sd_vulkan::has_workgroup_f16_coopmat(device);
     }
 
-    static uint32_t probe(ggml_backend_t backend, const ggml_ext_vulkan_pipeline& pipeline) {
+    uint32_t probe(ggml_backend_t backend, const ggml_ext_vulkan_pipeline& pipeline) {
         const uint32_t wave = pipeline.required_subgroup_size;
         if (wave != WAVE32 && wave != WAVE64)
             return 0;
@@ -251,6 +253,79 @@ namespace sd_vulkan_attention {
             t = t->view_src;
         }
         return (reinterpret_cast<uintptr_t>(t->data) + offset) % alignment == 0;
+    }
+
+    namespace cm2 {
+        constexpr uint32_t tile    = 64;
+        constexpr uint32_t width   = 128;
+        constexpr uint32_t threads = 128;
+
+        struct Parameters {
+            uint32_t queries, keys, heads;
+            float scale;
+        };
+
+        static bool supports(ggml_backend_dev_t dev, const ggml_tensor* dst, void* data) {
+            const auto* q = dst->src[0];
+            const auto* k = dst->src[1];
+            const auto* v = dst->src[2];
+            float params[3];
+            std::memcpy(params, dst->op_params, sizeof(params));
+            if (dst->src[3] || dst->src[4] || dst->src[5] || dst->op_params[4] || dst->view_src ||
+                !std::isfinite(params[0]) || params[1] != 0.f || params[2] != 0.f || ggml_prec_get_acc(dst) != GGML_PREC_F32 ||
+                q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32 ||
+                q->ne[0] != width || k->ne[0] != width || q->ne[3] != 1 || k->ne[3] != 1 || q->ne[2] != k->ne[2] ||
+                !ggml_are_same_shape(k, v) || q->ne[1] <= 0 || q->ne[1] % tile || k->ne[1] <= 0 || q->ne[2] <= 0)
+                return false;
+            // ggml splits K/V when two waves divided by the grid size gives
+            // at least two partitions. Keep its reduction order on those grids.
+            const auto units = *static_cast<const uint32_t*>(data);
+            if (q->ne[1] / tile * q->ne[2] <= units)
+                return false;
+            ggml_ext_vulkan_device_info info;
+            if (!api(dev)->device_info(dev, &info) || q->ne[1] / tile > info.max_group_count[0] || q->ne[2] > info.max_group_count[1])
+                return false;
+            for (auto* t : {q, k, v, dst})
+                if (!ggml_is_contiguous(t) || !aligned(t, info.buffer_alignment) || ggml_nbytes(t) > info.max_buffer_range || ggml_nelements(t) > UINT32_MAX)
+                    return false;
+            return true;
+        }
+
+        static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+            using namespace sd_vulkan_shaders;
+            const auto* dst = nodes[0];
+            const auto* q   = dst->src[0];
+            const auto* k   = dst->src[1];
+            Parameters pc   = {uint32_t(q->ne[1]), uint32_t(k->ne[1]), uint32_t(q->ne[2]), 0.f};
+            std::memcpy(&pc.scale, dst->op_params, sizeof(pc.scale));
+            const ggml_ext_vulkan_binding bindings[] = {{q}, {k}, {dst->src[2]}, {dst}};
+            const uint32_t groups[]                  = {pc.queries / tile, pc.heads, 1};
+            const ggml_ext_vulkan_pipeline pipeline  = {"sd.attention_cm2.vulkan", attention_cm2, sizeof(attention_cm2), 4, sizeof(pc), nullptr, 0, 0, false};
+            return api(ggml_backend_get_device(e->backend))->dispatch(e->backend, &pipeline, bindings, &pc, groups);
+        }
+
+        static void register_kernel(ggml_backend_dev_t dev) {
+            const auto* service = api(dev);
+            ggml_ext_vulkan_device_info info;
+            if (!service || sizeof(sd_vulkan_shaders::attention_cm2) <= 4 || !service->device_info(dev, &info) ||
+                !info.float16 || info.max_group_invocations < threads || info.max_group_size[0] < threads ||
+                info.max_push_constants < sizeof(Parameters) ||
+                !sd_vulkan::has_workgroup_f16_coopmat(dev, GGML_TYPE_F32, threads, tile, 16, tile) ||
+                !sd_vulkan::has_workgroup_f16_coopmat(dev, GGML_TYPE_F16, threads, tile, width, tile))
+                return;
+            ggml_ext_kernel_desc desc = {};
+            desc.abi_version          = GGML_EXT_ABI_VERSION;
+            desc.user_data            = sd_vulkan_bf16::active_compute_units(dev);
+            if (!desc.user_data)
+                return;
+            desc.name                 = "sd.attention_cm2.vulkan.v1";
+            desc.op                   = GGML_OP_FLASH_ATTN_EXT;
+            desc.priority             = 200;
+            desc.supports             = supports;
+            desc.preferred            = supports;
+            desc.execute              = execute;
+            GGML_ASSERT(ggml_ext_register_kernel(dev, &desc));
+        }
     }
 
     static bool supports(ggml_backend_dev_t dev, const ggml_tensor* dst, void* user_data) {
@@ -484,7 +559,7 @@ namespace sd_vulkan_attention {
 
         struct Kernel {
             uint32_t depth;
-            bool interleaved, fp8, fp8_half, register_p, register_kv;
+            bool interleaved, fp8, fp8_half, register_p, register_kv, project_q;
             // Two bits per operand from sage_p_probe: shared, direct or reordered.
             uint32_t int8_p, half_p;
 
@@ -548,14 +623,15 @@ namespace sd_vulkan_attention {
                     bytes += GGML_PAD(size, 256);
                     return binding;
                 };
-                q          = reserve(nq * dim);
                 k          = reserve(nk * dim);
                 v          = reserve(nk * dim * (quant_v ? 1 : 2));
-                qs         = reserve(nq * sizeof(float));
                 ks         = reserve(nk * sizeof(float));
                 km         = reserve(nc * sizeof(float));
                 vs         = quant_v ? reserve(2 * nc * sizeof(float)) : km;
                 correction = int8 ? reserve(nk / 64 * dim * sizeof(int32_t)) : km;
+                // Projected FP32 values are dead before the query is packed.
+                q          = reserve(nq * dim);
+                qs         = reserve(nq * sizeof(float));
             }
         };
 
@@ -599,9 +675,11 @@ namespace sd_vulkan_attention {
         }
 
         static bool use_direct_kv(const Kernel& kernel, const ggml_tensor* dst, ggml_sage_attn_mode mode) {
-            // Packing B fragments for direct loads only pays off on long attention sequences.
+            // Include both packing passes in the crossover. The FP16 accumulator
+            // leaves more registers for prefetched V fragments on shorter sequences.
+            const int64_t min_tokens = mode == GGML_SAGE_ATTN_2_PLUS_PLUS ? 2048 : 8192;
             return kernel.depth == 32 && kernel.register_kv && (mode == GGML_SAGE_ATTN_2 || mode == GGML_SAGE_ATTN_2_PLUS_PLUS) &&
-                   dst->src[0]->ne[1] >= 8192 && dst->src[1]->ne[1] >= 8192;
+                   dst->src[0]->ne[1] >= min_tokens && dst->src[1]->ne[1] >= min_tokens;
         }
 
         static bool use_paired_kv(const Kernel& kernel, ggml_sage_attn_mode mode) {
@@ -669,23 +747,58 @@ namespace sd_vulkan_attention {
                 nodes[prefix - 1] = v;
                 return true;
             }
-
-            bool group(ggml_cgraph* graph, int before) const {
-                for (const auto* node : nodes)
-                    if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_graph_use_count(graph, node) != 1)
-                        return false;
-                auto** all = ggml_graph_nodes(graph);
-                for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
-                    int i = before - 1;
-                    while (i >= 0 && all[i] != *it)
-                        --i;
-                    if (i < 0 || (i + 1 != before && !ggml_ext_graph_delay(graph, i, 1, before)))
-                        return false;
-                    --before;
-                }
-                return true;
-            }
         };
+
+        template <size_t N>
+        static bool group_inputs(ggml_cgraph* graph, int before, const std::array<const ggml_tensor*, N>& nodes) {
+            for (const auto* node : nodes)
+                if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_graph_use_count(graph, node) != 1)
+                    return false;
+            auto** all = ggml_graph_nodes(graph);
+            for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
+                int i = before - 1;
+                while (i >= 0 && all[i] != *it)
+                    --i;
+                if (i < 0 || (i + 1 != before && !ggml_ext_graph_delay(graph, i, 1, before)))
+                    return false;
+                --before;
+            }
+            return true;
+        }
+
+        // A token join can be head-major or token-major. The two parts share
+        // the token stride but may have different strides between heads.
+        static bool token_join(const ggml_tensor* view) {
+            const auto* join = view->src[0];
+            if (view->op != GGML_OP_VIEW || !join || join->op != GGML_OP_CONCAT || view->view_src != join ||
+                view->view_offs || view->type != GGML_TYPE_F32 || view->ne[3] != 1 || join->ne[3] != 1 || !ggml_is_contiguous(join))
+                return false;
+            const int axis = join->op_params[0];
+            if (axis != 1 && axis != 2)
+                return false;
+            for (const auto* part : {join->src[0], join->src[1]}) {
+                if (!part || part->type != GGML_TYPE_F32 || !ggml_is_contiguous(part) || part->ne[axis] <= 0 ||
+                    part->view_offs % sizeof(float))
+                    return false;
+            }
+            return view->nb[0] == sizeof(float) && view->ne[0] == join->ne[0] && view->ne[1] == join->ne[axis] && view->ne[2] == join->ne[3 - axis] &&
+                   view->nb[1] == join->nb[axis] && view->nb[2] == join->nb[3 - axis];
+        }
+
+        static bool joined_kv(const ggml_tensor* dst, const Kernel& kernel) {
+            SDSageAttentionParams params;
+            if (!sd_ggml_sage_attn_describe(dst, &params) || !token_join(dst->src[1]) || !token_join(dst->src[2]))
+                return false;
+            const auto mode = kernel.select(params.mode);
+            return mode == GGML_SAGE_ATTN_2 || mode == GGML_SAGE_ATTN_2_PLUS_PLUS;
+        }
+
+        using KVJoins            = std::array<const ggml_tensor*, 4>;
+        constexpr int join_count = int(KVJoins{}.size());
+
+        static KVJoins kv_joins(const ggml_tensor* dst) {
+            return {dst->src[1]->src[0], dst->src[1], dst->src[2]->src[0], dst->src[2]};
+        }
 
         static int match_split(ggml_backend_dev_t dev, const ggml_cgraph* graph, int first, void* data) {
             auto* g = const_cast<ggml_cgraph*>(graph);
@@ -709,6 +822,7 @@ namespace sd_vulkan_attention {
             return SplitInputs::count;
         }
 
+        constexpr int projection_prefix = 2;  // Matmul and reshape before RMSNorm.
         static void optimize_rope(ggml_backend_dev_t dev, ggml_cgraph* graph, void* data) {
             auto** nodes = ggml_graph_nodes(graph);
             for (int i = 4; i < ggml_graph_n_nodes(graph); ++i) {
@@ -716,7 +830,7 @@ namespace sd_vulkan_attention {
                 if (ggml_ext_op_get(dst) != sd_ggml_sage_attn_op() || !supports(dev, dst, data))
                     continue;
                 SplitInputs split;
-                if (i >= SplitInputs::count - 1 && split.collect(dev, dst, *static_cast<const Kernel*>(data)) && split.group(graph, i))
+                if (i >= SplitInputs::count - 1 && split.collect(dev, dst, *static_cast<const Kernel*>(data)) && group_inputs(graph, i, split.nodes))
                     continue;
                 int before       = i;
                 const int inputs = pack_keys(dst, data) ? 2 : 1;
@@ -738,6 +852,16 @@ namespace sd_vulkan_attention {
                         continue;
                     before -= rope_count;
                 }
+                const auto& kernel = *static_cast<const Kernel*>(data);
+                if (!joined_kv(dst, kernel))
+                    continue;
+                if (kernel.project_q && before == i - rope_count && nodes[before + rope_view] == dst->src[0]) {
+                    const auto* view = nodes[before]->src[0];
+                    if (view->op == GGML_OP_RESHAPE && sd_vulkan_i8::query_supported(dev, view->src[0], view, nodes + before) &&
+                        group_inputs(graph, before, std::array<const ggml_tensor*, projection_prefix>{view->src[0], view}))
+                        before -= projection_prefix;
+                }
+                group_inputs(graph, before, kv_joins(dst));
             }
         }
 
@@ -769,6 +893,68 @@ namespace sd_vulkan_attention {
             return pack_keys(dst, data, true) && rope_chain(dev, nodes, dst->src[1]) && independent(dst->src[0], rope_count) ? single_rope_count : 0;
         }
 
+        static int match_joined_kv(ggml_backend_dev_t dev, const ggml_cgraph* graph, int first, void* data) {
+            auto* g = const_cast<ggml_cgraph*>(graph);
+            if (first + join_count >= ggml_graph_n_nodes(g))
+                return 0;
+            auto** nodes       = ggml_graph_nodes(g) + first;
+            int prefix         = join_count;
+            const auto& kernel = *static_cast<const Kernel*>(data);
+            if (kernel.project_q && first + join_count + projection_prefix + rope_count < ggml_graph_n_nodes(g) &&
+                sd_vulkan_i8::query_supported(dev, nodes[join_count], nodes[join_count + 1], nodes + join_count + projection_prefix))
+                prefix += projection_prefix;
+            int count = prefix + 1;
+            if (nodes[prefix]->op == GGML_OP_RMS_NORM) {
+                if (match_rope(dev, graph, first + prefix, data) != single_rope_count ||
+                    (prefix > join_count && nodes[prefix + rope_view] != nodes[prefix + rope_count]->src[0]))
+                    return 0;
+                count += rope_count;
+            }
+            const auto* dst = nodes[count - 1];
+            if (dst->op != GGML_OP_CUSTOM || !supports(dev, dst, data) || !joined_kv(dst, *static_cast<const Kernel*>(data)))
+                return 0;
+            const auto inputs = kv_joins(dst);
+            if (!std::equal(inputs.begin(), inputs.end(), nodes))
+                return 0;
+            // Inputs that alias the eliminated joins cannot be read by the projection.
+            if (prefix > join_count) {
+                for (const auto* op : {nodes[join_count], nodes[prefix + weight_node], nodes[prefix + rotate_node]})
+                    for (const auto* input : op->src)
+                        for (auto* src = input; src; src = src->view_src)
+                            if (std::find(inputs.begin(), inputs.end(), src) != inputs.end())
+                                return 0;
+            }
+            // Neither join is materialized, even for other inputs of this fusion.
+            for (const auto* input : inputs)
+                if (ggml_graph_use_count(graph, input) != 1)
+                    return 0;
+            return count;
+        }
+
+        static size_t value_bytes(const ggml_tensor* mat) {
+            return ggml_nbytes(mat) + ggml_nbytes(mat) / sd_vulkan_i8::projection_rows;
+        }
+
+        static int match_value(ggml_backend_dev_t dev, const ggml_cgraph* graph, int first, void* data) {
+            const int count = match_joined_kv(dev, graph, first + projection_prefix, data);
+            if (count != join_count + projection_prefix + single_rope_count)
+                return 0;
+            auto** nodes     = ggml_graph_nodes(const_cast<ggml_cgraph*>(graph)) + first;
+            const auto* dst  = nodes[projection_prefix + count - 1];
+            const auto* join = dst->src[2]->src[0];
+            if (join->op_params[0] != 2 || join->src[1] != nodes[1] ||
+                ((nodes[0]->flags | nodes[1]->flags) & GGML_TENSOR_FLAG_OUTPUT) ||
+                ggml_graph_use_count(graph, nodes[0]) != 1 || ggml_graph_use_count(graph, nodes[1]) != 1 ||
+                !sd_vulkan_i8::value_supported(dev, nodes[0], nodes[1]))
+                return 0;
+            SDSageAttentionParams params;
+            ggml_ext_vulkan_device_info info;
+            if (!api(dev)->device_info(dev, &info) || !sd_ggml_sage_attn_describe(dst, &params))
+                return 0;
+            const Workspace w(dst, *static_cast<const Kernel*>(data), params.mode);
+            return value_bytes(nodes[0]) <= info.max_buffer_range - w.q.offset ? count + projection_prefix : 0;
+        }
+
         static int match_output(ggml_backend_dev_t dev, const ggml_cgraph* graph, int first, void* data) {
             if (!reshape_half(graph, first))
                 return 0;
@@ -785,7 +971,10 @@ namespace sd_vulkan_attention {
                 count -= 2;
             if (!sd_ggml_sage_attn_describe(nodes[count - 1], &params))
                 return GGML_STATUS_FAILED;
-            *bytes = Workspace(nodes[count - 1], *static_cast<const Kernel*>(data), params.mode).bytes;
+            const Workspace w(nodes[count - 1], *static_cast<const Kernel*>(data), params.mode);
+            *bytes = w.bytes;
+            if (ggml_ext_op_get(nodes[0]) == sd_ggml_i8_op())
+                *bytes = std::max(w.bytes, w.q.offset + value_bytes(nodes[0]));
             return GGML_STATUS_SUCCESS;
         }
 
@@ -815,10 +1004,27 @@ namespace sd_vulkan_attention {
             const uint32_t padded                  = padded_dim(dim);
             const ggml_ext_vulkan_binding packed[] = {w.q, w.k, w.v};
             const ggml_ext_vulkan_binding aux[]    = {w.qs, w.ks, w.correction};
-            const bool split                       = count == SplitInputs::count;
-            const bool packed_q                    = count >= both_rope_count || (count == single_rope_count && nodes[rope_view] == q);
-            const bool packed_k                    = count >= both_rope_count || (count == single_rope_count && nodes[rope_view] == k);
-            if (packed_q) {
+            const bool project_v                   = ggml_ext_op_get(nodes[0]) == sd_ggml_i8_op();
+            auto* const values                     = nodes;
+            if (project_v) {
+                nodes += projection_prefix;
+                count -= projection_prefix;
+            }
+            const bool joined = nodes[0]->op == GGML_OP_CONCAT;
+            if (joined) {
+                nodes += join_count;
+                count -= join_count;
+            }
+            const bool project_q = joined && count == single_rope_count + projection_prefix;
+            auto* const query    = nodes;
+            if (project_q) {
+                nodes += projection_prefix;
+                count -= projection_prefix;
+            }
+            const bool split    = count == SplitInputs::count;
+            const bool packed_q = count >= both_rope_count || (count == single_rope_count && nodes[rope_view] == q);
+            const bool packed_k = count >= both_rope_count || (count == single_rope_count && nodes[rope_view] == k);
+            if (packed_q && !project_q) {
                 auto status = sd_vulkan_rope::pack_query(e, nodes + count - single_rope_count, w.q, w.qs, split);
                 if (status != GGML_STATUS_SUCCESS)
                     return status;
@@ -830,11 +1036,15 @@ namespace sd_vulkan_attention {
                 if (status != GGML_STATUS_SUCCESS)
                     return status;
             }
-            for (int i = 0; i < 3; ++i) {
+            // Pack the most recent projection before another matrix displaces it from cache.
+            for (int pass = 0; pass < 3; ++pass) {
+                const int i = project_q && !project_v ? 2 - pass : pass;
                 if ((i == 0 && packed_q) || (i == 1 && packed_k))
                     continue;
                 const auto* t                       = dst->src[i];
-                const auto* first                   = split ? t->src[0]->src[0]->src[0] : t;
+                const auto* join                    = joined && i != 0 ? t->src[0] : nullptr;
+                const auto* first                   = join ? join->src[0] : split ? t->src[0]->src[0]->src[0]
+                                                                                  : t;
                 const ggml_ext_vulkan_binding input = {first};
                 ggml_ext_vulkan_buffer_info info;
                 if (!service->buffer_info(e->backend, &input, &info))
@@ -843,19 +1053,35 @@ namespace sd_vulkan_attention {
                     uint32_t dim, tokens, heads, offset;
                     uint32_t token_stride, head_stride, batch_stride;
                     float v_scale, fp8_max;
-                    uint32_t split, second_offset;
+                    uint32_t split, second_offset, second_head_stride;
                 };
-                PackParams pc                        = {dim, uint32_t(t->ne[1]), uint32_t(t->ne[2]), uint32_t(info.shader_offset / t->nb[0]),
-                                                        uint32_t(t->nb[1] / t->nb[0]), uint32_t(t->nb[2] / t->nb[0]), uint32_t(t->nb[3] / t->nb[0]),
-                                                        params.v_scale, fp8_max, 0, 0};
-                const ggml_ext_vulkan_binding second = {split ? t->src[0]->src[1]->src[0] : nullptr};
-                if (split) {
+                PackParams pc                  = {dim, uint32_t(t->ne[1]), uint32_t(t->ne[2]), uint32_t(info.shader_offset / t->nb[0]),
+                                                  uint32_t(t->nb[1] / t->nb[0]), uint32_t(t->nb[2] / t->nb[0]), uint32_t(t->nb[3] / t->nb[0]),
+                                                  params.v_scale, fp8_max, 0, 0, 0};
+                ggml_ext_vulkan_binding second = {join ? join->src[1] : split ? t->src[0]->src[1]->src[0]
+                                                                              : nullptr};
+                const bool parts               = second.tensor != nullptr;
+                const bool tiled_value         = i == 2 && project_v;
+                if (tiled_value) {
+                    second            = {nullptr, e->workspace, w.q.offset, value_bytes(values[0])};
+                    const auto status = sd_vulkan_i8::project_value(e, values, second);
+                    if (status != GGML_STATUS_SUCCESS)
+                        return status;
+                }
+                if (parts) {
                     ggml_ext_vulkan_buffer_info other;
                     if (!service->buffer_info(e->backend, &second, &other))
                         return GGML_STATUS_FAILED;
-                    pc.token_stride  = uint32_t(first->nb[2] / sizeof(float));
-                    pc.split         = uint32_t(first->ne[2]);
-                    pc.second_offset = other.shader_offset / 4;
+                    const int axis = join ? join->op_params[0] : 2;
+                    pc.split       = uint32_t(first->ne[axis]);
+                    if (join) {
+                        pc.head_stride        = uint32_t(first->nb[3 - axis] / sizeof(float));
+                        pc.second_head_stride = uint32_t(join->src[1]->nb[3 - axis] / sizeof(float));
+                    } else {
+                        pc.token_stride       = uint32_t(first->nb[axis] / sizeof(float));
+                        pc.second_head_stride = pc.head_stride;
+                    }
+                    pc.second_offset = uint32_t(other.shader_offset / sizeof(float));
                 }
                 const bool key             = i == 1;
                 const bool value           = i == 2;
@@ -864,18 +1090,27 @@ namespace sd_vulkan_attention {
                 const uint32_t planes      = uint32_t(t->ne[2] * t->ne[3]);
                 const auto stats           = value ? w.vs : w.km;
                 if (key || (value && quant_v)) {
+                    auto stats_pc = pc;
+                    if (tiled_value) {
+                        // FP8 consumes only the absolute peak. Reduce the appended maxima with the unprojected prefix.
+                        const uint32_t rows = pc.tokens - pc.split;
+                        stats_pc.second_offset += rows * pc.token_stride;
+                        stats_pc.tokens = pc.split + rows / sd_vulkan_i8::projection_rows;
+                    }
                     const uint32_t stats_constants[]         = {constants[0], value, padded};
-                    const ggml_ext_vulkan_pipeline pipeline  = {split ? "sd.sage_stats_split.vulkan" : "sd.sage_stats.vulkan", split ? sage_stats_split : sage_stats, split ? sizeof(sage_stats_split) : sizeof(sage_stats), split ? 3u : 2u, sizeof(pc), stats_constants, 3, 0, false};
+                    const ggml_ext_vulkan_pipeline pipeline  = {parts ? "sd.sage_stats_split.vulkan" : "sd.sage_stats.vulkan", parts ? sage_stats_split : sage_stats, parts ? sizeof(sage_stats_split) : sizeof(sage_stats), parts ? 3u : 2u, sizeof(pc), stats_constants, 3, 0, false};
                     const ggml_ext_vulkan_binding bindings[] = {input, stats, second};
                     const uint32_t groups[]                  = {(dim + 31) / 32, planes, 1};
-                    auto status                              = service->dispatch(e->backend, &pipeline, bindings, &pc, groups);
+                    auto status                              = service->dispatch(e->backend, &pipeline, bindings, &stats_pc, groups);
                     if (status != GGML_STATUS_SUCCESS)
                         return status;
                 }
 
                 const ggml_ext_vulkan_binding bindings[] = {input, stats, packed[i], aux[i], second};
                 ggml_ext_vulkan_pipeline pipeline        = {"sd.sage_pack_qk.vulkan", sage_pack_qk, sizeof(sage_pack_qk), 4, sizeof(pc), constants, value ? 4u : 5u, WAVE32, true};
-                if (split) {
+                if (join && key) {
+                    pipeline = {"sd.sage_pack_k_split.vulkan", sage_pack_k_split, sizeof(sage_pack_k_split), 5, sizeof(pc), constants, 5, WAVE32, true};
+                } else if (parts) {
                     pipeline = {"sd.sage_pack_v_fp8_split.vulkan", sage_pack_v_fp8_split, sizeof(sage_pack_v_fp8_split), 5, sizeof(pc), constants, 4, 32, true};
                 } else if (value) {
                     pipeline.name       = native_fp8 ? "sd.sage_pack_v_fp8.vulkan" : "sd.sage_pack_v.vulkan";
@@ -889,6 +1124,11 @@ namespace sd_vulkan_attention {
                     return status;
             }
 
+            if (project_q) {
+                const auto status = sd_vulkan_i8::project_query(e, query, w.q, w.qs);
+                if (status != GGML_STATUS_SUCCESS)
+                    return status;
+            }
             struct AttentionParams {
                 uint32_t dim, queries, keys, heads, queries_per_kv;
                 float scale, v_scale;
@@ -899,7 +1139,7 @@ namespace sd_vulkan_attention {
             const uint32_t constants[]               = {padded, kernel.interleaved, kernel.probability_layout(mode), k16 ? paired_kv : packed_output, packed_output};
             const uint32_t constant_count            = 2u + uint32_t(native_fp8) + uint32_t(k16) + uint32_t(packed_output);
             const ggml_ext_vulkan_binding bindings[] = {w.q, w.k, w.v, w.qs, w.ks, w.vs, w.correction, {output}};
-            const uint32_t rows                      = direct_kv ? 128 : 64;
+            const uint32_t rows                      = direct_kv && mode == GGML_SAGE_ATTN_2 ? 128 : 64;
             const uint32_t groups[]                  = {(pc.queries + rows - 1) / rows, uint32_t(q->ne[2] * q->ne[3]), 1};
             auto dispatch                            = [&](const char* name, const auto& k16, const auto& k32) {
                 const ggml_ext_vulkan_pipeline pipeline = {name, kernel.depth == 32 ? k32 : k16, kernel.depth == 32 ? sizeof(k32) : sizeof(k16),
@@ -924,7 +1164,7 @@ namespace sd_vulkan_attention {
             }
         }
 
-        static void register_kernel(ggml_backend_t backend) {
+        static void register_kernel(ggml_backend_t backend, bool project_q) {
             using namespace sd_vulkan_shaders;
             auto dev            = ggml_backend_get_device(backend);
             const auto* service = api(dev);
@@ -983,7 +1223,7 @@ namespace sd_vulkan_attention {
             }
             std::unique_lock<std::mutex> lock(layouts_mutex);
             auto* kernel = &kernels.emplace(dev, Kernel{depth, bits == 4, (fp8 & depth) != 0, (fp8_half & depth) != 0,
-                                                        (fragments & 1) != 0, fragments == 3,
+                                                        (fragments & 1) != 0, fragments == 3, project_q,
                                                         probabilities & layout_mask, (probabilities >> SAGE_LAYOUT_BITS) & layout_mask})
                                 .first->second;
             lock.unlock();
@@ -1024,6 +1264,18 @@ namespace sd_vulkan_attention {
                 desc.op    = GGML_OP_CONT;
                 desc.match = match_split;
                 GGML_ASSERT(ggml_ext_register_kernel(dev, &desc));
+                desc.name  = "sd.concat_sage_attn.vulkan.v1";
+                desc.op    = GGML_OP_CONCAT;
+                desc.match = match_joined_kv;
+                GGML_ASSERT(ggml_ext_register_kernel(dev, &desc));
+                if (project_q) {
+                    desc.name      = "sd.project_sage_attn.vulkan.v1";
+                    desc.op        = GGML_OP_CUSTOM;
+                    desc.custom_op = sd_ggml_i8_op();
+                    desc.priority  = 400;
+                    desc.match     = match_value;
+                    GGML_ASSERT(ggml_ext_register_kernel(dev, &desc));
+                }
             }
         }
     }
@@ -1055,8 +1307,10 @@ bool sd_ggml_vulkan_attention_v_cast_supported(ggml_backend_dev_t device, const 
 
 void sd_ggml_register_vulkan_attention(ggml_backend_t backend) {
     using namespace sd_vulkan_attention;
-    sage::register_kernel(backend);
+    const bool project_q = sd_vulkan_i8::register_projection(backend);
+    sage::register_kernel(backend, project_q);
     auto device            = ggml_backend_get_device(backend);
+    cm2::register_kernel(device);
     uint32_t shared_memory = 0;
     if (!available(device, shared_memory) || std::getenv("SD_VULKAN_DISABLE_CM1_ATTN"))
         return;

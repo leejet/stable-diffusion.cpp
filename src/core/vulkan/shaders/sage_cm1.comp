@@ -143,7 +143,7 @@ void main() {
 }
 #endif
 #else
-#ifdef DIRECT_KV
+#if defined(DIRECT_KV) && !defined(HALF_ACC)
 layout(local_size_x = 256) in;
 #else
 layout(local_size_x = 128) in;
@@ -198,6 +198,9 @@ layout(binding = 7, std430) writeonly buffer HalfOutput {
 };
 #elif defined(NATIVE_FP8) && DEPTH == 32
 layout(constant_id = 3) const bool HALF_OUTPUT = false;
+layout(binding = 7, std430) writeonly buffer Pairs {
+    vec2 dst2[];
+};
 layout(binding = 7, std430) writeonly buffer HalfOutput {
     uint dst16[];
 };
@@ -614,7 +617,7 @@ void main() {
             continue;
         }
 #elif defined(NATIVE_FP8) && DEPTH == 32
-        if (HALF_OUTPUT) {
+        if (HALF_OUTPUT || p.dim == D) {
             // K32 accumulators own adjacent pairs separated by eight columns.
             [[unroll]] for (uint d = 0; d < D / 16; ++d) {
                 [[unroll]] for (uint i = 0; i < COLS; i += 2) {
@@ -624,7 +627,10 @@ void main() {
                         const vec2 s = v_stats[kv * D + channel + j];
                         pair[j]      = result[d][element(r, i + j)] / sum[r] * s.y + s.x;
                     }
-                    dst16[(out_base + channel) / 2] = packHalf2x16(pair);
+                    if (HALF_OUTPUT)
+                        dst16[(out_base + channel) / 2] = packHalf2x16(pair);
+                    else
+                        dst2[(out_base + channel) / 2] = pair;
                 }
             }
             continue;

@@ -90,7 +90,8 @@ float rms_weight(float scale, float value, float weight) {
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
-    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
+    // Visit the last rows of the preceding projection while they are still in cache.
+    for (uint row = gl_NumWorkGroups.x - 1 - gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
 #ifdef RMS_AFFINE
         const uint blocks = (K + SD_RMS_THREADS - 1) / SD_RMS_THREADS;
         float inv_std;
