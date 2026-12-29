@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <numeric>
@@ -1045,56 +1046,56 @@ namespace sd {
             const int64_t output_width  = output_shape[0];
             const int64_t output_height = output_shape[1];
             const int64_t input_plane   = input_width * input_height;
-            const int64_t output_plane  = output_width * output_height;
             const int64_t plane_count   = input.numel() / input_plane;
 
             auto x_contributors = make_interpolate_contributors(input_width, output_width, mode, antialias);
             auto y_contributors = make_interpolate_contributors(input_height, output_height, mode, antialias);
 
-            // The filter is separable: filter the input rows along x, then combine the filtered rows along y.
-            // Only rows that the y filter reads are needed.
-            int64_t first_row = input_height, last_row = -1;
-            for (const auto& y_axis : y_contributors) {
-                first_row = std::min(first_row, y_axis.front().index);
-                last_row  = std::max(last_row, y_axis.back().index);
+            // Ranges [first, last) of input columns that the x filter reads.
+            std::vector<char> used(static_cast<size_t>(input_width + 1), 0);
+            for (const auto& x_axis : x_contributors) {
+                for (const auto& xc : x_axis) {
+                    used[static_cast<size_t>(xc.index)] = 1;
+                }
             }
-            const int64_t grain = std::max<int64_t>(1, 16384 / output_width);
-            const std::unique_ptr<double[]> filtered(new double[static_cast<size_t>((last_row - first_row + 1) * output_width)]);
+            std::vector<std::pair<int64_t, int64_t>> column_ranges;
+            for (int64_t first = 0, last = 0; first < input_width; first = last + 1) {
+                last = std::find(used.begin() + first, used.end(), 0) - used.begin();
+                if (last > first) {
+                    column_ranges.push_back({first, last});
+                }
+            }
 
-            for (int64_t plane = 0; plane < plane_count; ++plane) {
-                const T* source = input.data() + plane * input_plane;
-                T* target       = output.data() + plane * output_plane;
+            // The filter is separable: combine the input rows along y first, then filter the combined row along x.
+            // As a std::function, the loop is compiled once for both the serial and the parallel path. GCC 13 made a
+            // much slower copy when it inlined the loop here.
+            const std::function<void(int64_t, int64_t)> resize_rows = [&](int64_t begin, int64_t end) {
+                std::vector<double> combined(static_cast<size_t>(input_width));
+                for (int64_t row = begin; row < end; ++row) {
+                    const T* input_rows = input.data() + row / output_height * input_plane;
+                    T* output_row       = output.data() + row * output_width;
 
-                parallel_for(first_row, last_row + 1, grain, [&](int64_t begin, int64_t end) {
-                    for (int64_t row = begin; row < end; ++row) {
-                        const T* source_row  = source + row * input_width;
-                        double* filtered_row = filtered.get() + (row - first_row) * output_width;
-                        for (int64_t x = 0; x < output_width; ++x) {
-                            double value = 0.0;
-                            for (const auto& xc : x_contributors[static_cast<size_t>(x)]) {
-                                value += static_cast<double>(source_row[xc.index]) * xc.weight;
-                            }
-                            filtered_row[x] = value;
-                        }
+                    for (const auto& range : column_ranges) {
+                        std::fill(combined.begin() + range.first, combined.begin() + range.second, 0.0);
                     }
-                });
-
-                parallel_for(0, output_height, grain, [&](int64_t begin, int64_t end) {
-                    std::vector<double> values(static_cast<size_t>(output_width));
-                    for (int64_t y = begin; y < end; ++y) {
-                        std::fill(values.begin(), values.end(), 0.0);
-                        for (const auto& yc : y_contributors[static_cast<size_t>(y)]) {
-                            const double* filtered_row = filtered.get() + (yc.index - first_row) * output_width;
-                            for (int64_t x = 0; x < output_width; ++x) {
-                                values[static_cast<size_t>(x)] += filtered_row[x] * yc.weight;
+                    for (const auto& yc : y_contributors[static_cast<size_t>(row % output_height)]) {
+                        const T* input_row = input_rows + yc.index * input_width;
+                        for (const auto& range : column_ranges) {
+                            for (int64_t x = range.first; x < range.second; ++x) {
+                                combined[static_cast<size_t>(x)] += static_cast<double>(input_row[x]) * yc.weight;
                             }
                         }
-                        for (int64_t x = 0; x < output_width; ++x) {
-                            target[y * output_width + x] = static_cast<T>(values[static_cast<size_t>(x)]);
-                        }
                     }
-                });
-            }
+                    for (int64_t x = 0; x < output_width; ++x) {
+                        double value = 0.0;
+                        for (const auto& xc : x_contributors[static_cast<size_t>(x)]) {
+                            value += combined[static_cast<size_t>(xc.index)] * xc.weight;
+                        }
+                        output_row[x] = static_cast<T>(value);
+                    }
+                }
+            };
+            parallel_for(0, plane_count * output_height, std::max<int64_t>(1, 16384 / output_width), resize_rows);
 
             return output;
         }
