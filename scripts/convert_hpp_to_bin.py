@@ -10,7 +10,7 @@ parser = argparse.ArgumentParser(description="Converts embedded in *.hpo tokeniz
 parser.add_argument("-i", "--input-hpp", required=True, help="input file, format is strictly \"name[] = {0x00,0x01,0x02};\"")
 parser.add_argument("-o", "--output-bin", required=True, help="decoded binary file")
 parser.add_argument("-b", "--buffer-size", type=int, default=655360, required=False, help="parser buffer size, needs 10x free memory")
-parser.add_argument("-x", "--xxd-compat", action="store_true", required=False, help="xxd compatibility mode, relaxed syntax, 6 times slower")
+parser.add_argument("-x", "--xxd-compat", action="store_true", required=False, help="xxd compatibility mode (xxd -i in out), relaxed syntax, 6 times slower")
 args = parser.parse_args()
 BUFSIZE = max(1, args.buffer_size)
 ERP = f"\n{sys.argv[0]}: "
