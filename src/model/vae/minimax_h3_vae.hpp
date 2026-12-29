@@ -270,7 +270,7 @@ namespace MiniMaxH3VAE {
                                                   batch_size);
             auto qkv            = ggml_ext_chunk(ctx->ggml_ctx, qkv_projection, 3, 0, false);
             auto rotate         = [&](ggml_tensor* t) {
-                auto out = ggml_qknorm_rope_ext(ctx->ggml_ctx, t, nullptr, pe, 1e-5f, false);
+                auto out = ggml_qknorm_rope_ext(ctx->ggml_ctx, t, nullptr, pe, 1e-5f, GGML_ROPE_TYPE_NEOX, true);
                 if (ctx->backend && ggml_backend_supports_op(ctx->backend, out)) {
                     return out;
                 }
