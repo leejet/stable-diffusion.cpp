@@ -9,6 +9,105 @@
 #include "core/tensor.hpp"
 #include "core/util.h"
 
+// H3 distributes excess overlap in whole latent cells, starting at the first seam.
+inline std::vector<int> h3_tile_starts(int length, int tile, int min_overlap) {
+    if (length <= tile) {
+        return {0};
+    }
+    const int span     = length - tile;
+    const int max_step = tile - min_overlap;
+    const int gaps     = (span + max_step - 1) / max_step;
+    const int step     = span / gaps;
+    const int shorter  = gaps - span % gaps;
+    std::vector<int> starts(gaps + 1);
+    for (int i = 1; i <= gaps; ++i) {
+        starts[i] = i * step + std::max(0, i - shorter);
+    }
+    return starts;
+}
+
+template <typename Fn>
+inline sd::Tensor<float> process_h3_spatial_tiles(const sd::Tensor<float>& input,
+                                                  int scale,
+                                                  bool decode,
+                                                  int tile_size_x,
+                                                  int tile_size_y,
+                                                  float min_overlap,
+                                                  Fn&& on_processing,
+                                                  bool silent) {
+    const int in_scale  = decode ? 1 : scale;
+    const int out_scale = decode ? scale : 1;
+    const int width     = input.shape()[0] / in_scale;
+    const int height    = input.shape()[1] / in_scale;
+    const int tw        = std::min(width, tile_size_x);
+    const int th        = std::min(height, tile_size_y);
+    const auto xs       = h3_tile_starts(width, tw, int(tw * min_overlap));
+    const auto ys       = h3_tile_starts(height, th, int(th * min_overlap));
+    const int count     = static_cast<int>(xs.size() * ys.size());
+    if (!silent) {
+        LOG_VERBOSE("num tiles : %d, %d ", (int)xs.size(), (int)ys.size());
+        pretty_progress(0, count, 0.f);
+    }
+
+    sd::Tensor<float> output;
+    for (size_t i = 0; i < ys.size(); ++i) {
+        const int y         = ys[i];
+        const int overlap_y = i ? (ys[i - 1] + th - y) * out_scale : 0;
+        const int keep_h    = (i + 1 < ys.size() ? ys[i + 1] - y : th) * out_scale;
+        auto row            = sd::ops::slice(input, 1, y * in_scale, (y + th) * in_scale);
+        sd::Tensor<float> left;
+        for (size_t j = 0; j < xs.size(); ++j) {
+            const int64_t t0    = ggml_time_ms();
+            const int x         = xs[j];
+            const int overlap_x = j ? (xs[j - 1] + tw - x) * out_scale : 0;
+            const int keep_w    = (j + 1 < xs.size() ? xs[j + 1] - x : tw) * out_scale;
+            auto tile           = on_processing(sd::ops::slice(row, 0, x * in_scale, (x + tw) * in_scale));
+            if (tile.empty()) {
+                return {};
+            }
+            GGML_ASSERT(tile.shape()[0] == tw * out_scale && tile.shape()[1] == th * out_scale);
+            if (output.empty()) {
+                auto shape = tile.shape();
+                shape[0]   = width * out_scale;
+                shape[1]   = height * out_scale;
+                output.resize(std::move(shape));
+            }
+
+            // Blend from the original neighbors, top first and then left. Stash the
+            // raw bottom strip in the output where the next tile row will read it.
+            const int64_t w = tile.shape()[0];
+            const int64_t h = tile.shape()[1];
+            for (int64_t p = 0; p < tile.numel() / (w * h); ++p) {
+                for (int iy = 0; iy < h; ++iy) {
+                    const int64_t offset = (p * h + iy) * w;
+                    const float* src     = tile.data() + offset;
+                    float* dst           = output.data() + ((p * height + y) * out_scale + iy) * output.shape()[0] + x * out_scale;
+                    if (iy < std::min(overlap_y, keep_h)) {
+                        const float a = float(iy) / overlap_y;
+                        for (int ix = 0; ix < keep_w; ++ix) {
+                            dst[ix] = dst[ix] * (1.f - a) + src[ix] * a;
+                        }
+                    } else {
+                        std::copy_n(src, keep_w, dst);
+                    }
+                    if (overlap_x && iy < keep_h) {
+                        const float* prev = left.data() + offset + w - overlap_x;
+                        for (int ix = 0; ix < std::min(overlap_x, keep_w); ++ix) {
+                            const float a = float(ix) / overlap_x;
+                            dst[ix]       = prev[ix] * (1.f - a) + dst[ix] * a;
+                        }
+                    }
+                }
+            }
+            left = std::move(tile);
+            if (!silent) {
+                pretty_progress(i * xs.size() + j + 1, count, (ggml_time_ms() - t0) / 1000.f);
+            }
+        }
+    }
+    return output;
+}
+
 enum class VAETemporalDirection {
     ENCODE,
     DECODE,

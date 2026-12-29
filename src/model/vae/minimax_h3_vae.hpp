@@ -467,10 +467,7 @@ namespace MiniMaxH3VAE {
             auto post_quant = std::dynamic_pointer_cast<Conv3d>(blocks["post_quant_conv"]);
             auto decoder    = std::dynamic_pointer_cast<Decoder>(blocks["decoder"]);
             auto pixels     = decoder->forward(ctx, post_quant->forward(ctx, latent), pe);
-            pixels          = ggml_add(ctx->ggml_ctx,
-                                       ggml_mul(ctx->ggml_ctx, pixels, pixel_std),
-                                       pixel_mean);
-            return ggml_clamp(ctx->ggml_ctx, pixels, 0.f, 1.f);
+            return ggml_add(ctx->ggml_ctx, ggml_mul(ctx->ggml_ctx, pixels, pixel_std), pixel_mean);
         }
     };
 
@@ -604,6 +601,13 @@ namespace MiniMaxH3VAE {
             return result;
         }
 
+        // Clipping individual tiles changes the pixels at spatial and temporal seams.
+        static void clamp_pixels(sd::Tensor<float>& pixels) {
+            for (float& value : pixels.values()) {
+                value = std::clamp(value, 0.f, 1.f);
+            }
+        }
+
         sd::Tensor<float> decode(int n_threads,
                                  const sd::Tensor<float>& x,
                                  sd_tiling_params_t tiling_params,
@@ -627,6 +631,7 @@ namespace MiniMaxH3VAE {
                                              decoded.shape()[2] - 1,
                                              decoded.shape()[2]);
                 }
+                clamp_pixels(decoded);
                 return decoded;
             }
 
@@ -689,6 +694,7 @@ namespace MiniMaxH3VAE {
                 }
                 start += count;
             }
+            clamp_pixels(result);
             return result;
         }
 

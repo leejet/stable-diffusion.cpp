@@ -138,6 +138,10 @@ protected:
             }
             return output_tile;
         };
+        if (sd_version_is_minimax_h3(version) && !circular_x && !circular_y) {
+            return process_h3_spatial_tiles(input, scale, decode_graph, p_tile_size_x, p_tile_size_y,
+                                            tile_overlap_factor, on_processing, silent);
+        }
         return ::process_tiles_2d(input,
                                   output_width,
                                   output_height,
