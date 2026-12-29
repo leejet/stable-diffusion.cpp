@@ -7,9 +7,6 @@
 #include "streaming_writer.h"
 #include "tensor_storage.h"
 
-struct ggml_context;
-struct gguf_context;
-
 bool is_gguf_file(const std::string& file_path);
 bool read_gguf_file(const std::string& file_path,
                     std::vector<TensorStorage>& tensor_storages,
@@ -37,9 +34,7 @@ public:
 private:
     std::vector<TensorWritePlan> tensors_;
     std::vector<uint64_t> tensor_offsets_;
-    uint64_t file_size_     = 0;
-    ggml_context* meta_ctx_ = nullptr;
-    gguf_context* gguf_ctx_ = nullptr;
+    uint64_t file_size_ = 0;
 };
 
 #endif  // __SD_MODEL_IO_GGUF_IO_H__
