@@ -122,6 +122,7 @@ For community edit adapters and other optional extensions, these are the base-mo
 | `wan22-i2v` | 3.5 | 20 | 1280 × 720 | [Source](https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/wan/configs/wan_i2v_A14B.py)  |
 | `wan22-s2v` | 4.5 | 20 | — | [Source](https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/wan/configs/wan_s2v_14B.py) The official S2V pipeline derives output dimensions from the input. |
 | `wan22-t2v` | 3 | 20 | 1280 × 720 | [Source](https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/wan/configs/wan_t2v_A14B.py)  |
+| `wan22-vace` | 6 | 20 | 1280 × 720 | [Source](https://raw.githubusercontent.com/aigc-apps/VideoX-Fun/main/videox_fun/pipeline/pipeline_wan2_2_vace_fun.py) Fun defaults (guidance_scale 6, shift 5, boundary 0.875); also see the [model card](https://huggingface.co/alibaba-pai/Wan2.2-VACE-Fun-A14B). |
 | `wan22-ti2v-5b` | 5 | 20 | 1280 × 704 | [Source](https://raw.githubusercontent.com/Wan-Video/Wan2.2/main/wan/configs/wan_ti2v_5B.py)  |
 | `z-image` | 4 | 20 | 720 × 1280 | [Source](https://huggingface.co/Tongyi-MAI/Z-Image)  |
 | `z-image-l2p` | — | — | — | [Source](https://huggingface.co/zhen-nan/L2P) No numerical inference recommendations in the author’s model card; previous test values were removed. |
