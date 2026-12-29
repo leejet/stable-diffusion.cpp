@@ -106,15 +106,25 @@ namespace SD_CUDA_NAMESPACE {
             if (i >= count4)
                 return;
             const int64_t col = i % columns4, row = i / columns4;
-            const int64_t token = row % tokens, head = row / tokens % heads, batch = row / (tokens * heads);
+            int64_t token = row % tokens, head = row / tokens % heads;
+            const int64_t batch = row / (tokens * heads);
+            int64_t out         = i;
+#if defined(SD_CUDA_VENDOR_HIP)
+            // Keep adjacent waves on consecutive input heads when transposing V.
+            if constexpr (Permuted) {
+                token = row / heads % tokens;
+                head  = row % heads;
+                out   = ((batch * heads + head) * tokens + token) * columns4 + col;
+            }
+#endif
             const bool from_prefix   = token < prefix_tokens;
             const int64_t src_tokens = from_prefix ? prefix_tokens : tokens - prefix_tokens;
             const int64_t src_token  = from_prefix ? token : token - prefix_tokens;
             const int64_t src_row    = Permuted ? (batch * src_tokens + src_token) * heads + head
                                                 : (batch * heads + head) * src_tokens + src_token;
             const float4 value       = (from_prefix ? prefix : current)[src_row * columns4 + col];
-            dst[2 * i]               = __floats2half2_rn(value.x, value.y);
-            dst[2 * i + 1]           = __floats2half2_rn(value.z, value.w);
+            dst[2 * out]             = __floats2half2_rn(value.x, value.y);
+            dst[2 * out + 1]         = __floats2half2_rn(value.z, value.w);
         }
         template <bool Scaled>
         static __global__ void cast_strided(const float* src, half2* dst, int64_t dim, int64_t ne1, int64_t ne2, int64_t count, int64_t stride1, int64_t stride2, int64_t stride3, float scale) {

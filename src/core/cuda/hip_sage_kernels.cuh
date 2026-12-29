@@ -60,6 +60,20 @@ namespace sd_hip::sage {
         }
     };
 
+    // Both halves of a single-batch token join have the same token stride.
+    // Their head strides can differ when tokens are the inner dimension.
+    struct Prefix {
+        const float* data;
+        size_t head;
+        int tokens;
+
+        __device__ const float* address(const Input& tail, int plane, int row, int c) const {
+            if (row < tokens)
+                return data + plane * head + row * tail.token + c;
+            return static_cast<const float*>(tail.data) + plane * tail.head + (row - tokens) * tail.token + c;
+        }
+    };
+
     struct Problem {
         Input q, k, v;
         float* out;
@@ -109,8 +123,8 @@ namespace sd_hip::sage {
         }
     }
 
-    template <int D, Kernel Mode, bool ValuesOnly = false>
-    static __global__ void channel_stats(Problem p, Workspace w, int first = 0) {
+    template <int D, Kernel Mode, bool ValuesOnly = false, bool Split = false>
+    static __global__ void channel_stats(Problem p, Workspace w, int first = 0, Prefix prefix = {}) {
         const int plane = blockIdx.y;
         const int chunk = blockIdx.x / (D / wave32::lanes);
         const int c     = blockIdx.x % (D / wave32::lanes) * wave32::lanes + threadIdx.x % wave32::lanes;
@@ -122,7 +136,7 @@ namespace sd_hip::sage {
             const int end     = min(p.lk, (chunk + 1) * chunk_size);
 #pragma unroll 4
             for (int i = chunk * chunk_size + threadIdx.x / wave32::lanes; i < end; i += stats_waves) {
-                const float x = input.load(first + plane, p.hk, i, c);
+                const float x = Split ? *prefix.address(input, first + plane, i, c) : input.load(first + plane, p.hk, i, c);
                 sum += x;
                 lo = fminf(lo, x);
                 hi = fmaxf(hi, x);
@@ -188,8 +202,8 @@ namespace sd_hip::sage {
         (Key ? w.k_scale : w.q_scale)[index] = scale;
     }
 
-    template <int D, bool Key>
-    static __global__ void quantize_rows(Problem p, Workspace w, int padded, int first = 0) {
+    template <int D, bool Key, bool Split = false>
+    static __global__ void quantize_rows(Problem p, Workspace w, int padded, int first = 0, Prefix prefix = {}) {
         constexpr int width = D / wave32::outputs;
         const int plane     = blockIdx.y;
         const int lane      = threadIdx.x % width;
@@ -203,7 +217,9 @@ namespace sd_hip::sage {
         if (row < (Key ? p.lk : p.lq)) {
             const size_t offset = input.offset(first + plane, heads, row, c);
             if (c + wave32::outputs <= p.dim) {
-                if (input.f16) {
+                if constexpr (Split) {
+                    __builtin_memcpy(&x, prefix.address(input, first + plane, row, c), sizeof(x));
+                } else if (input.f16) {
                     using Half8 = _Float16 __attribute__((ext_vector_type(wave32::outputs)));
                     Half8 h;
                     __builtin_memcpy(&h, static_cast<const _Float16*>(input.data) + offset, sizeof(h));
@@ -453,8 +469,8 @@ namespace sd_hip::sage {
 
     // Retain a full column of V across the block until its FP8 scale is known.
     // A lane holds groups of eight tokens in the order consumed by WMMA.
-    template <int Channels, int Threads, int Packs>
-    static __global__ __launch_bounds__(Threads) void quantize_fp8_values(Problem p, Workspace w, int padded) {
+    template <int Channels, int Threads, int Packs, bool Split>
+    static __global__ __launch_bounds__(Threads) void quantize_fp8_values(Problem p, Workspace w, int padded, Prefix prefix) {
         const int plane      = blockIdx.y;
         const int tid        = threadIdx.x;
         const int c          = blockIdx.x * Channels + tid % Channels;
@@ -468,7 +484,7 @@ namespace sd_hip::sage {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int token = row + j * stride + i;
-                const float x   = token < p.lk ? in[token * p.v.token] : 0.f;
+                const float x   = token < p.lk ? (Split ? *prefix.address(p.v, plane, token, c) : in[token * p.v.token]) : 0.f;
                 values[j][i]    = x;
                 peak            = fmaxf(peak, fabsf(x));
             }
@@ -495,24 +511,24 @@ namespace sd_hip::sage {
         }
     }
 
-    template <int D>
-    static void pack_fp8_values(hipStream_t stream, Problem p, Workspace w, int nk) {
+    template <int D, bool Split = false>
+    static void pack_fp8_values(hipStream_t stream, Problem p, Workspace w, int nk, Prefix prefix = {}) {
         const int kv = p.hk * p.batch;
         // Each block covers Threads / Channels * 8 * Packs tokens.
         if (nk <= 2048)
-            quantize_fp8_values<16, 256, 16><<<dim3(D / 16, kv), 256, 0, stream>>>(p, w, nk);
+            quantize_fp8_values<16, 256, 16, Split><<<dim3(D / 16, kv), 256, 0, stream>>>(p, w, nk, prefix);
         else if (nk <= 4352)
-            quantize_fp8_values<16, 512, 17><<<dim3(D / 16, kv), 512, 0, stream>>>(p, w, nk);
+            quantize_fp8_values<16, 512, 17, Split><<<dim3(D / 16, kv), 512, 0, stream>>>(p, w, nk, prefix);
         else if (nk <= 8192)
-            quantize_fp8_values<16, 1024, 16><<<dim3(D / 16, kv), 1024, 0, stream>>>(p, w, nk);
+            quantize_fp8_values<16, 1024, 16, Split><<<dim3(D / 16, kv), 1024, 0, stream>>>(p, w, nk, prefix);
         else if (nk <= 16384)
-            quantize_fp8_values<8, 1024, 16><<<dim3(D / 8, kv), 1024, 0, stream>>>(p, w, nk);
+            quantize_fp8_values<8, 1024, 16, Split><<<dim3(D / 8, kv), 1024, 0, stream>>>(p, w, nk, prefix);
         else
-            quantize_fp8_values<4, 1024, 16><<<dim3(D / 4, kv), 1024, 0, stream>>>(p, w, nk);
+            quantize_fp8_values<4, 1024, 16, Split><<<dim3(D / 4, kv), 1024, 0, stream>>>(p, w, nk, prefix);
     }
 
-    template <int D>
-    static void quantize_fp8(hipStream_t stream, Problem p, Workspace w, int nq, int nk) {
+    template <int D, bool Split = false>
+    static void quantize_fp8(hipStream_t stream, Problem p, Workspace w, int nq, int nk, Prefix key = {}, Prefix value = {}) {
         constexpr int rows = 256 / (D / 8);
         const int kv       = p.hk * p.batch;
         const int chunks   = (p.lk + chunk_size - 1) / chunk_size;
@@ -529,16 +545,16 @@ namespace sd_hip::sage {
         for (int first = 0; first < kv; first += group) {
             const int count = std::min(group, kv - first);
             // The FP16 path computes only K statistics. V is reduced during packing.
-            channel_stats<D, Kernel::FP16><<<dim3(chunks * (D / 32), count), 256, 0, stream>>>(p, part, first);
+            channel_stats<D, Kernel::FP16, false, Split><<<dim3(chunks * (D / 32), count), 256, 0, stream>>>(p, part, first, key);
             if (chunks > 1)
                 reduce_stats<D, Kernel::FP16><<<count, D, 0, stream>>>(p, part, chunks);
-            quantize_rows<D, true><<<dim3(nk / rows, count), 256, 0, stream>>>(p, part, nk, first);
+            quantize_rows<D, true, Split><<<dim3(nk / rows, count), 256, 0, stream>>>(p, part, nk, first, key);
             part.k += count * nk * D;
             part.k_scale += count * nk;
             part.k_mean += count * D;
         }
 
-        pack_fp8_values<D>(stream, p, w, nk);
+        pack_fp8_values<D, Split>(stream, p, w, nk, value);
     }
 
     template <int D>
@@ -566,11 +582,16 @@ namespace sd_hip::sage {
         transpose_values<D, Mode><<<dim3(nk / tile * (D / wave32::lanes), kv), transpose_threads, 0, stream>>>(p, w, nk);
     }
 
-    template <int D, Kernel Mode>
-    static void launch(hipStream_t stream, Problem p, Workspace w) {
+    template <int D, Kernel Mode, bool Split = false>
+    static void launch(hipStream_t stream, Problem p, Workspace w, Prefix key = {}, Prefix value = {}) {
         const int nq = padded_queries(p.lq);
         const int nk = padded_keys(p.lk);
-        quantize<D, Mode>(stream, p, w, nq, nk);
+        if constexpr (Split) {
+            static_assert(Mode == Kernel::FP8);
+            quantize_fp8<D, true>(stream, p, w, nq, nk, key, value);
+        } else {
+            quantize<D, Mode>(stream, p, w, nq, nk);
+        }
         attention<D, Mode><<<dim3((nq + query_block - 1) / query_block, p.hq * p.batch), attention_threads, 0, stream>>>(p, w, nq, nk);
     }
 

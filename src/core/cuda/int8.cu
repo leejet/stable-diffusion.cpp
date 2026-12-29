@@ -15,6 +15,7 @@ struct SDI8CudaGemmPlan;
 #endif
 #include <algorithm>
 #include <climits>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 
@@ -404,8 +405,10 @@ namespace SD_CUDA_NAMESPACE {
         }
 
 #if defined(SD_CUDA_VENDOR_HIP)
-        static __device__ __forceinline__ float dequantize_gated_residual(int32_t accum, float row_scale, float weight_scale, float gate, float residual) {
-            const float value = __fmul_rn(__fmul_rn(float(accum), row_scale), weight_scale);
+        static __device__ __forceinline__ float dequantize_gated_residual(int32_t accum, float row_scale, float weight_scale, float output_scale, float gate, float residual) {
+            // Keep the separate dequantize, scale and gate rounding points under HIP fast math.
+#pragma clang fp reassociate(off)
+            const float value = float(accum) * row_scale * weight_scale * output_scale;
             return __fadd_rn(__fmul_rn(value, gate), residual);
         }
 
@@ -413,6 +416,7 @@ namespace SD_CUDA_NAMESPACE {
             const int4* accum,
             const float* scales,
             const float4* weight_scales,
+            float output_scale,
             const float4* gates,
             const float4* residual,
             float4* dst,
@@ -429,10 +433,10 @@ namespace SD_CUDA_NAMESPACE {
             const float4 w      = weight_scales[col];
             const float4 g      = gates[col];
             const float4 r      = residual[index];
-            dst[index]          = make_float4(dequantize_gated_residual(a.x, scale, w.x, g.x, r.x),
-                                              dequantize_gated_residual(a.y, scale, w.y, g.y, r.y),
-                                              dequantize_gated_residual(a.z, scale, w.z, g.z, r.z),
-                                              dequantize_gated_residual(a.w, scale, w.w, g.w, r.w));
+            dst[index]          = make_float4(dequantize_gated_residual(a.x, scale, w.x, output_scale, g.x, r.x),
+                                              dequantize_gated_residual(a.y, scale, w.y, output_scale, g.y, r.y),
+                                              dequantize_gated_residual(a.z, scale, w.z, output_scale, g.z, r.z),
+                                              dequantize_gated_residual(a.w, scale, w.w, output_scale, g.w, r.w));
         }
 #endif
 
@@ -818,14 +822,17 @@ namespace SD_CUDA_NAMESPACE {
 
 #if defined(SD_CUDA_VENDOR_HIP)
         static bool match_gated_residual(const ggml_tensor* mat, const ggml_tensor* mul, const ggml_tensor* add, const SDI8Operation& op) {
-            if (mat->ne[0] % 4 || mul->op != GGML_OP_MUL || mul->src[0] != mat || add->op != GGML_OP_ADD || !aligned(op.weight_scale, 16))
+            if (mat->ne[0] % 4 || mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD || !aligned(op.weight_scale, 16))
+                return false;
+            const auto* projected = mul->src[0];
+            if (projected != mat && (projected->op != GGML_OP_SCALE || projected->src[0] != mat || projected->op_params[1] != 0 || projected->view_src))
                 return false;
             const auto* gate     = mul->src[1];
             const auto* residual = residual_input(mul, add);
-            if (!gate || gate == mat || gate->ne[0] != mat->ne[0] || ggml_nelements(gate) != mat->ne[0] ||
-                !residual || residual == mat || residual == mul)
+            if (!gate || gate == mat || gate == projected || gate->ne[0] != mat->ne[0] || ggml_nelements(gate) != mat->ne[0] ||
+                !residual || residual == mat || residual == projected || residual == mul)
                 return false;
-            for (const auto* tensor : {mat, mul, add, gate, residual}) {
+            for (const auto* tensor : {mat, projected, mul, add, gate, residual}) {
                 if (tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor) || !aligned(tensor, 16) ||
                     (tensor != gate && !ggml_are_same_shape(mat, tensor)))
                     return false;
@@ -841,15 +848,17 @@ namespace SD_CUDA_NAMESPACE {
                 const auto* mul = ggml_graph_node(graph, i);
                 if (mul->op != GGML_OP_MUL)
                     continue;
-                const auto* mat = mul->src[0];
-                const auto* add = ggml_graph_node(graph, i + 1);
+                const auto* projected = mul->src[0];
+                const auto* mat       = projected->op == GGML_OP_SCALE ? projected->src[0] : projected;
+                const auto* add       = ggml_graph_node(graph, i + 1);
                 SDI8Operation op;
                 if (!sd_ggml_i8_describe(mat, &op) || !op.weight_scale || op.bias ||
                     !match_gated_residual(mat, mul, add, op) || !supports(device, mat, nullptr))
                     continue;
                 for (int j = i - 2; j >= 0 && j >= i - 32; --j) {
                     if (ggml_graph_node(graph, j) == mat) {
-                        ggml_ext_graph_delay(graph, j, 1, i);
+                        if (projected == mat || ggml_graph_node(graph, j + 1) == projected)
+                            ggml_ext_graph_delay(graph, j, projected == mat ? 1 : 2, i);
                         break;
                     }
                 }
@@ -886,8 +895,10 @@ namespace SD_CUDA_NAMESPACE {
             }
 #endif
 #if defined(SD_CUDA_VENDOR_HIP)
-            if (first + 2 < ggml_graph_n_nodes(g) && match_gated_residual(mat, next, ggml_graph_node(g, first + 2), op))
-                return 3;
+            const int mul = first + (next->op == GGML_OP_SCALE ? 2 : 1);
+            if (mul + 1 < ggml_graph_n_nodes(g) && ggml_graph_node(g, mul)->src[0] == ggml_graph_node(g, mul - 1) &&
+                match_gated_residual(mat, ggml_graph_node(g, mul), ggml_graph_node(g, mul + 1), op))
+                return mul - first + 2;
 #endif
             if (!op.bias && next->op == GGML_OP_CONCAT && next->src[1] == mat && next->src[0] != mat && next->op_params[0] == 1 &&
                 next->type == GGML_TYPE_F32 && mat->ne[2] == 1 && mat->ne[3] == 1 &&
@@ -996,9 +1007,10 @@ namespace SD_CUDA_NAMESPACE {
             p->device   = cuda_device_info(device);
             if (!mat)
                 p->kind = QUANTIZE;
+            else if (count >= 3 && dst->op == GGML_OP_ADD)
+                p->kind = GATED_RESIDUAL;
             else if (count == 3)
-                p->kind = dst->op == GGML_OP_ADD ? GATED_RESIDUAL : nodes[1]->op == GGML_OP_UNARY ? GELU_QUANTIZE
-                                                                                                  : SWIGLU_QUANTIZE;
+                p->kind = nodes[1]->op == GGML_OP_UNARY ? GELU_QUANTIZE : SWIGLU_QUANTIZE;
             else
                 p->kind = count == 1 ? MAT : dst->op == GGML_OP_CONCAT ? CONCAT
                                                                        : GATED;
@@ -1314,7 +1326,7 @@ namespace SD_CUDA_NAMESPACE {
             const bool mat   = w4op ? true : sd_ggml_i8_describe(nodes[0], &op);
             if (w4op)
                 op = *w4op;
-            const auto* residual = p.kind == GATED_RESIDUAL ? residual_input(nodes[1], dst) : nullptr;
+            const auto* residual = p.kind == GATED_RESIDUAL ? residual_input(nodes[count - 2], dst) : nullptr;
 #ifdef SD_CUDA_I8_CUTLASS
             if (p.kind == GELU_QUANTIZE) {
                 if (overlaps(dst, op.input) || overlaps(dst, op.weight) || overlaps(dst, op.weight_scale))
@@ -1467,9 +1479,12 @@ namespace SD_CUDA_NAMESPACE {
                     const unsigned gy = unsigned(std::min<int64_t>(p.rows, 65535)), gz = unsigned((p.rows + 65534) / 65535);
 #if defined(SD_CUDA_VENDOR_HIP)
                     if (p.kind == GATED_RESIDUAL) {
+                        float output_scale = 1.f;
+                        if (nodes[1]->op == GGML_OP_SCALE)
+                            std::memcpy(&output_scale, nodes[1]->op_params, sizeof(output_scale));
                         dequantize_gated_residual_vec4<<<dim3(unsigned((p.n + 1023) / 1024), gy, gz), 256, 0, stream>>>(
-                            reinterpret_cast<const int4*>(accum), scales, reinterpret_cast<const float4*>(ws),
-                            static_cast<const float4*>(nodes[1]->src[1]->data), static_cast<const float4*>(residual->data),
+                            reinterpret_cast<const int4*>(accum), scales, reinterpret_cast<const float4*>(ws), output_scale,
+                            static_cast<const float4*>(nodes[count - 2]->src[1]->data), static_cast<const float4*>(residual->data),
                             reinterpret_cast<float4*>(gemm_output), p.n / 4, p.rows);
                     } else
 #endif

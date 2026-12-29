@@ -2,6 +2,7 @@
 #include "core/ggml_extensions.h"
 #include "rope.h"
 #include "runtime.h"
+#include "sage_concat.h"
 #include "sageattention/hip/rotary.cuh"
 
 #include <climits>
@@ -92,12 +93,43 @@ namespace sd_hip {
         return true;
     }
 
+    static bool concat_candidate(const ggml_tensor* dst, void* data) {
+        SDSageAttentionParams params;
+        if (dst->op != GGML_OP_CUSTOM || !sd_ggml_sage_attn_describe(dst, &params) ||
+            sage_kernel(params.mode, data) != sage::Kernel::FP8 || !sage_supports(nullptr, dst, data))
+            return false;
+        const auto p = sage_problem(dst, params);
+        const int nk = sage::padded_keys(p.lk);
+        return sage::use_fp8_packing<sage::large_dim>(p, nk) || sage::use_fp8_packing<sage::small_dim>(p, nk);
+    }
+
+    static int concat_match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void* data) {
+        auto* g = const_cast<ggml_cgraph*>(graph);
+        if (first + 4 >= ggml_graph_n_nodes(g))
+            return 0;
+        auto** nodes = ggml_graph_nodes(g) + first;
+        return concat_candidate(nodes[4], data) && concat_inputs_match(nodes) ? 5 : 0;
+    }
+
+    static sage::Prefix split_input(sage::Input& input, const ggml_tensor* join) {
+        const int axis     = join->op_params[0];
+        const auto* prefix = join->src[0];
+        const auto* tail   = join->src[1];
+        const size_t token = axis == 1 ? tail->ne[0] : tail->ne[0] * tail->ne[1];
+        input              = {tail->data, token, tail->nb[3 - axis] / sizeof(float), tail->nb[3] / sizeof(float), false};
+        return {static_cast<const float*>(prefix->data), prefix->nb[3 - axis] / sizeof(float), int(prefix->ne[axis])};
+    }
+
     // Move the Q and K chains past independent input views. GGML still checks
     // aliases and external consumers before omitting intermediate allocations.
-    static void rotary_optimize(ggml_backend_dev_t, ggml_cgraph* graph, void* data) {
-        for (int i = 8; i < ggml_graph_n_nodes(graph); ++i) {
+    static void sage_optimize(ggml_backend_dev_t, ggml_cgraph* graph, void* data) {
+        for (int i = 4; i < ggml_graph_n_nodes(graph); ++i) {
             auto* dst = ggml_graph_node(graph, i);
-            if (!rotary_candidate(dst, data))
+            if (concat_candidate(dst, data) && token_concat_view(dst->src[1]) && token_concat_view(dst->src[2])) {
+                delay_key_concat(graph, i, dst);
+                continue;
+            }
+            if (i < 8 || !rotary_candidate(dst, data))
                 continue;
             int before = i;
             for (int side = 1; side >= 0; --side) {
@@ -167,10 +199,17 @@ namespace sd_hip {
         if (!execution->workspace || !cuda_context(execution->backend, &context) || !sd_ggml_sage_attn_describe(nodes[count - 1], &params))
             return GGML_STATUS_FAILED;
         const auto kernel = sage_kernel(params.mode, data);
-        const auto p      = sage_problem(nodes[count - 1], params);
+        auto p            = sage_problem(nodes[count - 1], params);
         const auto stream = static_cast<hipStream_t>(context.stream);
         sage::Workspace w(p, kernel, static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace)));
-        if (count == 9 || count == 5) {
+        if (nodes[0]->op == GGML_OP_CONCAT) {
+            const auto key   = split_input(p.k, nodes[0]);
+            const auto value = split_input(p.v, nodes[2]);
+            if (p.dim == sage::small_dim)
+                sage::launch<sage::small_dim, sage::Kernel::FP8, true>(stream, p, w, key, value);
+            else
+                sage::launch<sage::large_dim, sage::Kernel::FP8, true>(stream, p, w, key, value);
+        } else if (count == 9 || count == 5) {
             const auto q = count == 9 ? rotary_input(nodes) : sage::RotaryInput{};
             const auto k = rotary_input(nodes + count - 5);
             if (kernel == sage::Kernel::INT8)
@@ -217,8 +256,14 @@ namespace sd_hip {
             desc.custom_op = nullptr;
             desc.priority  = 300;
             desc.supports  = nullptr;
-            desc.optimize  = rotary_optimize;
+            desc.optimize  = sage_optimize;
             desc.match     = rotary_match;
+            GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+
+            desc.name     = "sd.concat_sage_attn.hip.v1";
+            desc.op       = GGML_OP_CONCAT;
+            desc.optimize = nullptr;
+            desc.match    = concat_match;
             GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
         }
     }
