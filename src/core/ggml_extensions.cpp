@@ -23,6 +23,7 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group) {
 }
 
 #ifndef SD_USE_UPSTREAM_GGML
+#include "core/vae_fusion.h"
 #include "core/cpu/registration.h"
 #include "core/indexed_modulation.h"
 #include "ggml-ext.h"
@@ -292,6 +293,81 @@ bool sd_ggml_vae_pad_3d_describe(const ggml_tensor* node, SDVAEPad3DParams* para
         return false;
     std::memcpy(params, attributes, sizeof(*params));
     return true;
+}
+
+static bool valid_previous_frame(const ggml_tensor* x, const ggml_tensor* prev) {
+    return prev->type == GGML_TYPE_F32 && ggml_is_contiguous(prev) && prev->ne[2] == 1 &&
+           prev->ne[0] == x->ne[0] && prev->ne[1] == x->ne[1] && prev->ne[3] == x->ne[3];
+}
+
+static bool norm_pack3d_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 1 && count != 2)
+        return false;
+    const auto* x = inputs[0];
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || ggml_is_empty(x) ||
+        (count == 2 && !valid_previous_frame(x, inputs[1])))
+        return false;
+    int64_t elements = x->ne[3];
+    for (int i = 0; i < 3; ++i) {
+        if (x->ne[i] > INT32_MAX / elements - 2)
+            return false;
+        elements *= x->ne[i] + 2;
+    }
+    *out = {GGML_TYPE_F16, {x->ne[0] + 2, x->ne[1] + 2, x->ne[2] + 2, x->ne[3]}};
+    return true;
+}
+
+// The leading frame can come from the previous tile instead of repeating the first frame.
+static bool conv3d_replicate_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 3 && count != 4)
+        return false;
+    const auto* w = inputs[0];
+    const auto* x = inputs[1];
+    const auto* b = inputs[2];
+    const bool packed = ggml_ext_op_get(x) == sd_ggml_norm_pack3d_op();
+    if (count == 4 && (packed || !valid_previous_frame(x, inputs[3])))
+        return false;
+    if (w->type != GGML_TYPE_F16 || x->type != (packed ? GGML_TYPE_F16 : GGML_TYPE_F32) || b->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || !ggml_is_contiguous(b) ||
+        w->ne[0] != 3 || w->ne[1] != 3 || w->ne[2] != 3 || !ggml_is_vector(b) ||
+        b->ne[0] <= 0 || w->ne[3] <= 0 || w->ne[3] % b->ne[0] != 0)
+        return false;
+    const auto ic = w->ne[3] / b->ne[0];
+    if (x->ne[3] % ic || x->ne[3] / ic > INT64_MAX / b->ne[0])
+        return false;
+    const int border = packed ? 2 : 0;
+    *out = {GGML_TYPE_F32, {x->ne[0] - border, x->ne[1] - border, x->ne[2] - border, x->ne[3] / ic * b->ne[0]}};
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_conv3d_replicate_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.conv3d_replicate.v1", 0, conv3d_replicate_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+ggml_ext_op_t sd_ggml_norm_conv3d_replicate_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.norm_conv3d_replicate.v1", sizeof(float), conv3d_replicate_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+ggml_ext_op_t sd_ggml_norm_pack3d_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.norm_pack3d.v1", sizeof(float), norm_pack3d_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
 }
 
 static bool audio_activation1d_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {

@@ -1,0 +1,176 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+#extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef PACK
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint pixels = 8;
+layout(constant_id = 2) const uint channels = 128;
+layout(constant_id = 3) const uint block_size = 128;
+layout(constant_id = 4) const bool shuffle_rms = false;
+layout(binding = 0) readonly buffer X { float x[]; };
+#ifdef PACK
+layout(constant_id = 5) const bool cached = false;
+layout(constant_id = 6) const bool shifted = false;
+layout(binding = 1) writeonly buffer Y { float16_t y[]; };
+layout(binding = 2) readonly buffer Previous { float previous[]; };
+#else
+layout(constant_id = 5) const bool pad_silu = false;
+layout(constant_id = 6) const bool add_bias = false;
+layout(constant_id = 7) const bool silu = false;
+layout(binding = 1) writeonly buffer Y { float y[]; };
+layout(binding = 2) readonly buffer Bias { float bias[]; };
+#endif
+layout(push_constant) uniform Parameters {
+    uint spatial, src, dst, frame_size;
+    float eps;
+    uint b, divisor, stride;
+} p;
+
+const uint lanes = gl_WorkGroupSize.x / pixels;
+const uint slots = channels > block_size ? 2 * block_size : block_size;
+const uint items = slots / lanes;
+shared float partial[pixels][slots + 1];
+shared float sums[pixels][block_size / 32];
+shared float scales[pixels];
+
+float square(uint row, uint c) {
+    float v = partial[row][c];
+    float sum = v * v;
+    // Native RMSNorm accumulates both values per lane before the subgroup reduction.
+    if (channels > block_size) {
+        float b = partial[row][c + block_size];
+        sum += b * b;
+    }
+    return sum;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint pixel = tid % pixels;
+    uint channel = tid / pixels;
+#ifdef PACK
+    uint w = gl_NumWorkGroups.x * pixels, h = gl_NumWorkGroups.y - 2;
+    uint row = gl_WorkGroupID.y, frame = gl_WorkGroupID.z;
+    uint col = gl_WorkGroupID.x * pixels;
+    bool border = row == 0 || row == h + 1;
+    bool prev = cached && frame == 0;
+    uint t = clamp(frame, 1u, gl_NumWorkGroups.z - 2) - 1;
+    uint pos = t * p.frame_size + (row - 1) * w + col + pixel;
+#else
+    float v[items];
+    uint pos = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * pixels + pixel;
+#endif
+    // Read adjacent positions together. The packed output uses the same tile
+    // transposed so adjacent lanes can store contiguous channels.
+    [[unroll]] for (uint i = 0; i < items; ++i) {
+        uint c = channel + i * lanes;
+#ifdef PACK
+        float a = 0.0;
+        if (!border && c < channels)
+            a = prev ? previous[p.b + c * p.frame_size + pos] : x[p.src + c * p.stride + pos];
+        partial[pixel][c] = a;
+#else
+        float a = pos < p.spatial && c < channels ? x[p.src + c * p.stride + pos] : 0.0;
+        if (add_bias && c < channels)
+            a += bias[p.b + c];
+        v[i] = a;
+        partial[pixel][c] = a;
+#endif
+    }
+    barrier();
+
+    // ggml's four-values-per-lane RMSNorm uses a different reduction tree.
+    if (shuffle_rms) {
+        uint lane = gl_SubgroupInvocationID;
+        for (uint row = gl_SubgroupID; row < pixels; row += gl_NumSubgroups) {
+            precise float sum = (square(row, lane) + square(row, lane + 64)) +
+                                (square(row, lane + 32) + square(row, lane + 96));
+            [[unroll]] for (uint stride = 16; stride > 0; stride >>= 1)
+                sum += subgroupShuffle(sum, lane ^ stride);
+            if (lane == 0)
+                scales[row] = inversesqrt(sum / float(p.divisor) + p.eps);
+        }
+    } else {
+        // Preserve the native RMSNorm subgroup reduction order.
+        uint groups = block_size / gl_SubgroupSize;
+        uint lane = gl_SubgroupInvocationID;
+        for (uint i = gl_SubgroupID; i < pixels * groups; i += gl_NumSubgroups) {
+            uint row = i / groups;
+            uint group = i % groups;
+            float sum = subgroupAdd(square(row, group * gl_SubgroupSize + lane));
+            if (subgroupElect())
+                sums[row][group] = sum;
+        }
+        barrier();
+        for (uint row = gl_SubgroupID; row < pixels; row += gl_NumSubgroups) {
+            float sum = 0.0;
+            if (groups <= 4) {
+                [[unroll]] for (uint i = 0; i < groups; ++i)
+                    sum += sums[row][i];
+            } else {
+                sum = subgroupAdd(lane < groups ? sums[row][lane] : 0.0);
+            }
+            if (subgroupElect())
+                // Match native division. A constant reciprocal can round differently on RADV.
+                scales[row] = inversesqrt(sum / float(p.divisor) + p.eps);
+        }
+    }
+    barrier();
+#ifdef PACK
+    pixel = tid / lanes;
+    channel = tid % lanes;
+    uint pitch = shifted ? w : w + 2;
+    uint span = (h + 2) * pitch;
+    uint plane = shifted ? 3 * span : span;
+    uint base = frame * plane + row * pitch;
+    uint volume = gl_NumWorkGroups.z * plane;
+    [[unroll]] for (uint i = 0; i < items; ++i) {
+        uint c = channel + i * lanes;
+        if (c < channels) {
+            float value = partial[pixel][c];
+            if (!prev && !border) {
+                float a = value * scales[pixel];
+                value = a / (1.0 + exp(-a));
+            }
+            uint dst = (c / 16 * volume + base) * 16 + c % 16;
+            uint x = col + pixel;
+            if (shifted) {
+                // Scatter to the three tap planes without recomputing the activation.
+                y[dst + (span + x) * 16] = float16_t(value);
+                y[dst + (x + 1 == w ? 0 : x + 1) * 16] = x + 1 == w ? float16_t(0) : float16_t(value);
+                y[dst + (2 * span + (x == 0 ? w - 1 : x - 1)) * 16] = x == 0 ? float16_t(0) : float16_t(value);
+            } else {
+                y[dst + (x + 1) * 16] = float16_t(value);
+                if (col == 0 && pixel < 2)
+                    y[dst + pixel * (w + 1) * 16] = float16_t(0);
+            }
+        }
+    }
+#else
+    if (pos < p.spatial) {
+        [[unroll]] for (uint i = 0; i < items; ++i) {
+            uint c = channel + i * lanes;
+            if (c < channels) {
+                float a = v[i] * scales[pixel];
+                if (pad_silu) {
+                    float value = a / (1.0 + exp(-a));
+                    uint dst = p.dst + c * (p.spatial + 2 * p.frame_size) + p.frame_size + pos;
+                    y[dst] = value;
+                    if (pos < p.frame_size)
+                        y[dst - p.frame_size] = value;
+                    if (pos >= p.spatial - p.frame_size)
+                        y[dst + p.frame_size] = value;
+                } else {
+                    y[p.dst + c * p.spatial + pos] = silu ? a / (1.0 + exp(-a)) : a;
+                }
+            }
+        }
+    }
+#endif
+}

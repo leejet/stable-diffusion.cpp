@@ -47,6 +47,9 @@ struct SDVAEPad3DParams {
 ggml_ext_op_t sd_ggml_vae_pad_3d_op();
 bool sd_ggml_vae_pad_3d_describe(const ggml_tensor* node, SDVAEPad3DParams* params);
 
+ggml_ext_op_t sd_ggml_conv3d_replicate_op();
+ggml_ext_op_t sd_ggml_norm_pack3d_op();
+
 struct SDVAEFrameNormParams {
     int32_t groups;
     float eps;

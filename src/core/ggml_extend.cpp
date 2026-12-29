@@ -8,6 +8,9 @@
 
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_runner.h"
+#ifndef SD_USE_UPSTREAM_GGML
+#include "core/vae_fusion.h"
+#endif
 
 #if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
 #include "core/vulkan/projection.hpp"
@@ -620,11 +623,51 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
     };
     x = conv_with_fallback(runner_ctx, x, w, s1, p1, d1, direct, !force_prec_f32, conv);
 
+#ifndef SD_USE_UPSTREAM_GGML
+    if (backend && x->op == GGML_OP_CONV_3D && b && b->ne[0] == OC && scale == 1.f &&
+        s0 == 1 && s1 == 1 && s2 == 1 && d0 == 1 && d1 == 1 && d2 == 1 && p0 == 1 && p1 == 1 && p2 == 0) {
+        ggml_tensor* previous = nullptr;
+        if (auto* source = sd_depth_replicate_source(x->src[1], &previous)) {
+            sd_ggml_register_extensions(backend);
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA) || defined(GGML_USE_VULKAN)
+            const void* eps = nullptr;
+            if (auto* raw = sd_silu_pixel_norm_input(source, &eps)) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
+                ggml_tensor* args[] = {raw, previous};
+                auto* packed = ggml_ext_op_create(ctx, sd_ggml_norm_pack3d_op(), args, previous ? 2 : 1, eps);
+                if (packed && ggml_backend_supports_op(backend, packed)) {
+                    ggml_tensor* inputs[] = {w, packed, b};
+                    auto* norm = ggml_ext_op_create(ctx, sd_ggml_conv3d_replicate_op(), inputs, 3, nullptr);
+                    if (norm && ggml_are_same_shape(norm, x) && ggml_backend_supports_op(backend, norm))
+                        return norm;
+                }
+#endif
+#if defined(GGML_USE_VULKAN)
+                ggml_tensor* inputs[] = {w, raw, b, previous};
+                auto* norm            = ggml_ext_op_create(ctx, sd_ggml_norm_conv3d_replicate_op(), inputs, previous ? 4 : 3, eps);
+                if (norm && ggml_are_same_shape(norm, x) && ggml_backend_supports_op(backend, norm))
+                    return norm;
+#endif
+            }
+#endif
+            ggml_tensor* inputs[] = {w, source, b, previous};
+            auto* fused           = ggml_ext_op_create(ctx, sd_ggml_conv3d_replicate_op(), inputs, previous ? 4 : 3, nullptr);
+            if (fused && ggml_are_same_shape(fused, x) && ggml_backend_supports_op(backend, fused))
+                return fused;
+        }
+    }
+#endif
+
     if (scale != 1.f) {
         x = ggml_ext_scale(runner_ctx, x, 1.f / scale);
     }
     if (b != nullptr) {
         b = ggml_reshape_4d(ctx, b, 1, 1, 1, b->ne[0]);  // [OC, 1, 1, 1]
+#if defined(GGML_USE_VULKAN) && !defined(SD_USE_UPSTREAM_GGML)
+        // An in-place write cannot start a Vulkan bias + residual or PixelNorm fusion.
+        if (x->op == GGML_OP_CONV_3D && sd_backend_is(backend, "Vulkan"))
+            return ggml_add(ctx, x, b);
+#endif
         x = ggml_add_inplace(ctx, x, b);
     }
     return x;

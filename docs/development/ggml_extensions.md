@@ -572,6 +572,118 @@ CUDA VMM so native scratch addresses remain valid for the backend lifetime;
 legacy scratch pools retain the existing fragment path. HIP and MUSA do not yet
 provide this plan executor. sd.cpp's CUDA registrations opt in to reusable replay.
 
+## Video VAE convolution and normalization
+
+The direct Conv3D extension handles contiguous FP16 filters and FP32 input
+and output on CUDA SM80+ and HIP wave32 devices with FP16 WMMA. It requires
+a 3×3×3 filter, unit stride and dilation, an input channel count divisible
+by 16 and an even output width. Each pair of horizontal outputs shares four
+input samples. The kernel masks the last position and output channel tiles.
+Small grids that would use native split-K stay on the native path to keep
+the same reduction order.
+
+The extension packs the input into FP16 graph scratch. It can read the
+temporal padding directly from the edge frames and apply channel bias
+when storing the convolution output. For streaming graphs the left edge
+can also come from a single cached FP32 frame from the preceding tile.
+HIP also packs the filters in 64-channel panels in scratch. Both halves of an
+RDNA3 wave read the same 16 K values and produce even and odd output rows.
+RDNA4 splits K between the two halves and produces contiguous rows.
+
+When the output volume per channel is divisible by eight, RDNA4 can
+use vector stores and a tile spanning 128 positions. Four waves share
+input fragments through LDS, preserve tap order and accumulate in FP32.
+For output channel counts divisible by 128, each wave consumes a full
+64-channel filter panel. Otherwise two waves split a panel and mask
+the channel tail. Other volumes keep the 64-by-64 kernel.
+
+CUDA computes 64 positions per block. When the output channel count
+is a multiple of 128, each pair of warps processes 64 channels and
+the block reuses its input tile across 128 channels. Other channel
+counts keep 64-channel blocks with masked tails. The even width allows
+each lane to write adjacent pairs of FP32 results.
+
+CUDA and HIP pack replicated inputs one row per block when the width
+is a multiple of four. Both can add a contiguous FP32 residual of the
+same shape after applying the bias. The planner keeps separate operations
+for broadcast adds, in-place adds, self-adds and convolution results
+with other consumers.
+
+Streaming video decoders can use the GPU tile output path without
+spatial tiling. Disjoint chunks go directly to their final host frame
+ranges. FP32 results retain the channel layout and host normalization.
+For byte output, the backend normalizes and interleaves pixels before
+readback, with a packing buffer sized for one chunk. The host path
+remains available when the backend or memory budget cannot support it.
+
+PixelNorm fusion recognizes a pair of transposes around RMSNorm. The
+kernel reads adjacent spatial positions and preserves the backend's
+reduction order. CUDA, HIP and Vulkan can combine normalization with a
+following SiLU. Vulkan can also fuse temporal edge replication.
+On Vulkan a separate Conv3D bias addition can fold into
+the normalization or the following residual addition. The graph planner
+checks that the intermediate values have no other consumers.
+
+On CUDA and HIP, PixelNorm followed by SiLU can write the padded FP16
+input for replicated Conv3D directly. The graph owns this buffer so it
+can release the FP32 input before allocating the convolution output.
+The kernel uses groups of four channels per lane and at most eight
+groups of 32 lanes. The convolution still checks its own channel and
+layout constraints. For a temporal cache slice, a separate fusion
+computes just the requested frames in FP32. A shared activation keeps
+its original consumers, and the cached frame never passes through FP16.
+
+Vulkan can combine the two temporal concatenations in one pass when
+the preceding activation cannot absorb them. On AMD and NVIDIA devices
+with 32-lane subgroups and FP16 16×16×16 cooperative matrices, a replicated
+3×3×3 convolution can instead add the temporal edges while packing
+the input. This path uses graph scratch for the padded input and
+reordered weights. It preserves the native halo kernel's FP16 reduction
+order and adds the bias in FP32 before storing the output. The AMD
+shader unrolls the filter rows for throughput. The NVIDIA shader loops
+over them to reduce pipeline compilation time.
+
+When PixelNorm and SiLU feed this convolution, Vulkan can normalize
+eight positions per workgroup and write the activation directly into
+the interleaved FP16 input. The shader uses 64 lanes per position and
+the native RMSNorm reduction order for up to 1024 channels. Above
+512 channels, each reduction lane sums two squared values before the
+subgroup reduction. The standalone normalization halves the number of
+positions per workgroup to bound shared memory use. The packer copies
+a preceding tile's cached frame without applying normalization again.
+When only a temporal slice needs the original activation, a separate
+FP32 pass computes that slice. Shared activations retain their other
+consumers. When only a same-shape residual addition uses the convolution
+result, the shader can add the residual in FP32 after the bias, before
+writing the output. Broadcast and in-place additions stay separate.
+
+This kernel needs one batch, unit stride and dilation, input and output
+channel counts divisible by 16, a frame area divisible by 16 and a total
+volume divisible by 64. When the width is a multiple of 16, the packer
+adds one column of zeros on each side. Otherwise it stores the three
+horizontal taps in separate planes so a 16-position matrix load can
+cross rows without reading padding. This layout uses three times the
+original width in scratch. For widths divisible by eight, the fused
+packer can scatter each normalized activation to all three planes.
+Other widths keep normalization separate.
+
+Each wave computes 64 positions and uses the largest of 128, 64, 48,
+32 or 16 output channels that divides the channel count. Waves process
+channel tiles in pairs to reuse the input while keeping the active set
+of filters small. Large spatial grids use the third dispatch dimension
+when the first dimension exceeds the device limit. The weight transpose
+uses 6,912 bytes of shared memory
+per workgroup for eight filters of 16 channels and 27 FP16 values per
+channel. Grids that may use split-K reduction keep the native convolution
+to preserve rounding.
+
+CUDA, HIP and Vulkan can also collapse three consecutive permutations and
+contiguous copies in depth-to-space into one pass. The kernel supports
+two or four horizontal subpixels, with either horizontal or vertical
+subpixels varying fastest in the input channel. It derives the spatial
+and temporal factors from the reshapes. Other permutations, shared
+intermediates and non-FP32 tensors retain the original operations.
+
 ## HIP WMMA attention
 
 For unmasked flash attention with unit K/V scale, contiguous FP32 token

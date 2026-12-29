@@ -22,6 +22,9 @@ namespace SD_CUDA_NAMESPACE {
     void register_vae_frame_norm(ggml_backend_dev_t device);
     void register_audio_activation1d(ggml_backend_dev_t device);
 #if !defined(SD_CUDA_VENDOR_MUSA)
+    void register_conv3d(ggml_backend_dev_t device);
+    void register_pixel_norm(ggml_backend_dev_t device);
+    void register_depth_to_space(ggml_backend_dev_t device);
     void register_swiglu_f16(ggml_backend_dev_t device);
 #endif
 #if defined(SD_CUDA_VENDOR_HIP)
@@ -54,6 +57,9 @@ namespace SD_CUDA_NAMESPACE {
         register_vae_frame_norm(device);
         register_audio_activation1d(device);
 #if !defined(SD_CUDA_VENDOR_MUSA)
+        register_conv3d(device);
+        register_pixel_norm(device);
+        register_depth_to_space(device);
         register_swiglu_f16(device);
 #endif
 #if defined(SD_CUDA_VENDOR_HIP)

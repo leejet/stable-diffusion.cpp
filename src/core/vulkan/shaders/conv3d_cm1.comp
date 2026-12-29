@@ -1,0 +1,93 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32) in;
+layout(binding = 0, std430) readonly buffer Weights { uvec4 weights[]; };
+layout(binding = 1, std430) readonly buffer Input { uvec4 x[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+layout(binding = 3, std430) readonly buffer Bias { float bias[]; };
+layout(binding = 4, std430) readonly buffer Residual { float residual[]; };
+layout(push_constant) uniform Parameters {
+    uint w, h, d, ic, oc, src_offset, weight_offset, out_offset, previous_offset, bias_offset, residual_offset;
+} p;
+
+#define FILTER coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define INPUT  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ACC    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define RESULT coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+layout(constant_id = 0) const uint rows = 8;
+layout(constant_id = 1) const uint cols = 4;
+layout(constant_id = 2) const bool add_residual = false;
+layout(constant_id = 3) const bool shifted = false;
+
+void main() {
+    // Pair channel tiles to share input without streaming the entire filter
+    // bank for every spatial tile. An unpaired final tile keeps its own row.
+    uint first = gl_WorkGroupID.y / 2 * 2;
+    uint count = min(2u, gl_NumWorkGroups.y - first);
+    uint volume = p.w * p.h * p.d;
+    uint tiles = volume / (cols * 16);
+    uint index = gl_WorkGroupID.z * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (index >= tiles)
+        return;
+    uint id = index + (gl_WorkGroupID.y - first) * tiles;
+    uint row = (first + id % count) * rows * 16;
+    uint col = id / count * cols * 16;
+    uint pitch = shifted ? p.w : p.w + 2;
+    uint span = pitch * (p.h + 2);
+    uint plane = shifted ? 3 * span : span;
+    uint tap_stride = shifted ? span : 1;
+    ACC sums[rows * cols];
+    [[unroll]] for (uint i = 0; i < rows * cols; ++i)
+        sums[i] = ACC(0);
+    uint base[cols];
+    [[unroll]] for (uint i = 0; i < cols; ++i) {
+        uint pos = col + i * 16;
+        base[i] = pos / p.w / p.h * plane + pos / p.w % p.h * pitch + pos % p.w;
+    }
+
+    // Match the native halo kernel's FP16 reduction order. Each position
+    // or filter row holds 16 consecutive channels in two uvec4 values.
+    for (uint k = 0; k < p.ic / 16; ++k) {
+        uint start = k * (p.d + 2) * plane;
+#ifdef UNROLL_TAPS
+        [[unroll]]
+#else
+        [[dont_unroll]]
+#endif
+        for (uint z = 0; z < 9; ++z) {
+            uint offset = start + z / 3 * plane + z % 3 * pitch;
+            [[unroll]] for (uint j = 0; j < 3; ++j) {
+                FILTER a[rows];
+                INPUT b[cols];
+                uint filter_base = ((k * 27 + z * 3 + j) * p.oc + row) * 2;
+                [[unroll]] for (uint i = 0; i < rows; ++i)
+                    coopMatLoad(a[i], weights, filter_base + i * 32, 2, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint i = 0; i < cols; ++i)
+                    coopMatLoad(b[i], x, 2 * (offset + j * tap_stride + base[i]), 2, gl_CooperativeMatrixLayoutColumnMajor);
+                [[unroll]] for (uint i = 0; i < rows; ++i)
+                    [[unroll]] for (uint l = 0; l < cols; ++l)
+                        sums[i * cols + l] = coopMatMulAdd(a[i], b[l], sums[i * cols + l]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0; i < rows; ++i) {
+        RESULT b;
+        coopMatLoad(b, bias, p.bias_offset + row + i * 16, 0, gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint l = 0; l < cols; ++l) {
+            RESULT result = RESULT(sums[i * cols + l]) + b;
+            uint pos = (row + i * 16) * volume + col + l * 16;
+            if (add_residual) {
+                RESULT skip;
+                coopMatLoad(skip, residual, p.residual_offset + pos, volume, gl_CooperativeMatrixLayoutRowMajor);
+                result += skip;
+            }
+            coopMatStore(result, y, p.out_offset + pos, volume, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+}

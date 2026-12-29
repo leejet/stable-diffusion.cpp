@@ -13,7 +13,7 @@ namespace SD_CUDA_NAMESPACE {
 
     static DeviceTiles device_tiles(const sd::VAETileLayout& l) {
         return {l, static_cast<float*>(l.tile->data), static_cast<const float*>(l.latent->data),
-                static_cast<float*>(l.canvas->data), l.tail ? static_cast<float*>(l.tail->data) : nullptr,
+                l.canvas ? static_cast<float*>(l.canvas->data) : nullptr, l.tail ? static_cast<float*>(l.tail->data) : nullptr,
                 l.packed ? static_cast<uint8_t*>(l.packed->data) : nullptr,
                 l.weights ? static_cast<const float*>(l.weights->data) : nullptr};
     }

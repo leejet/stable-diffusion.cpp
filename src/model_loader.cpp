@@ -18,6 +18,7 @@
 
 #include "core/file_access.h"
 #include "core/util.h"
+#include "model_io/bf16_conversion.h"
 #include "model_io/gguf_io.h"
 #include "model_io/safetensors_io.h"
 #include "model_io/torch_legacy_io.h"
@@ -1464,11 +1465,13 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         return true;
                     };
 
-                    char* read_buf    = nullptr;
-                    char* target_buf  = nullptr;
-                    char* convert_buf = nullptr;
-                    if (dst_tensor->buffer == nullptr || ggml_backend_buffer_is_host(dst_tensor->buffer)) {
-                        if (tensor_storage.type == dst_tensor->type) {
+                    char* read_buf      = nullptr;
+                    char* target_buf    = nullptr;
+                    char* convert_buf   = nullptr;
+                    const bool host     = dst_tensor->buffer == nullptr || ggml_backend_buffer_is_host(dst_tensor->buffer);
+                    const bool in_place = host && model_io::can_convert_bf16_in_place(tensor_storage, dst_tensor->type);
+                    if (host) {
+                        if (tensor_storage.type == dst_tensor->type || in_place) {
                             GGML_ASSERT(ggml_nbytes(dst_tensor) == tensor_storage.nbytes());
                             if (tensor_storage.is_f64 || tensor_storage.is_i64) {
                                 read_buffer.resize(tensor_storage.nbytes_to_read());
@@ -1514,7 +1517,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                         f8_e5m2_to_f16_vec((uint8_t*)read_buf, (uint16_t*)target_buf, tensor_storage.nelements());
 #endif
                     }
-                    if (tensor_storage.type != dst_tensor->type) {
+                    if (in_place) {
+                        model_io::convert_bf16_to_f16_in_place(target_buf, tensor_storage.nelements());
+                    } else if (tensor_storage.type != dst_tensor->type) {
                         if (convert_buf == nullptr) {
                             LOG_ERROR("read tensor data failed: too less memory for conversion");
                             failed = true;
@@ -1541,7 +1546,7 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                     t1 = ggml_time_ms();
                     convert_time_ms.fetch_add(t1 - t0);
 
-                    if (dst_tensor->buffer != nullptr && !ggml_backend_buffer_is_host(dst_tensor->buffer)) {
+                    if (!host) {
                         t0 = ggml_time_ms();
 
                         std::lock_guard<std::mutex> lock(backend_tensor_set_mutex);

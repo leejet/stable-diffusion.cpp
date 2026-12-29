@@ -1,0 +1,20 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer Bias { float bias[]; };
+layout(binding = 2) readonly buffer Residual { float residual[]; };
+layout(binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Parameters {
+    uint spatial, src, b, skip, dst;
+} p;
+
+void main() {
+    uint pos = gl_GlobalInvocationID.x;
+    if (pos >= p.spatial)
+        return;
+    uint channel = gl_WorkGroupID.y;
+    uint i = channel * p.spatial + pos;
+    precise float sum = x[p.src + i] + bias[p.b + channel] + residual[p.skip + i];
+    y[p.dst + i] = sum;
+}
