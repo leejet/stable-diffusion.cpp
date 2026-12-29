@@ -1051,27 +1051,50 @@ namespace sd {
             auto x_contributors = make_interpolate_contributors(input_width, output_width, mode, antialias);
             auto y_contributors = make_interpolate_contributors(input_height, output_height, mode, antialias);
 
-            parallel_for(0, plane_count * output_height, std::max<int64_t>(1, 16384 / output_width), [&](int64_t begin, int64_t end) {
-                for (int64_t row = begin; row < end; ++row) {
-                    const int64_t plane               = row / output_height;
-                    const int64_t y                   = row % output_height;
-                    const int64_t input_plane_offset  = plane * input_plane;
-                    const int64_t output_plane_offset = plane * output_plane;
-                    const auto& y_axis                = y_contributors[static_cast<size_t>(y)];
-                    for (int64_t x = 0; x < output_width; ++x) {
-                        const auto& x_axis = x_contributors[static_cast<size_t>(x)];
-                        double value       = 0.0;
-                        for (const auto& yc : y_axis) {
-                            const int64_t input_row_offset = input_plane_offset + yc.index * input_width;
-                            for (const auto& xc : x_axis) {
-                                value += static_cast<double>(input.data()[input_row_offset + xc.index]) *
-                                         xc.weight * yc.weight;
+            // The filter is separable: filter the input rows along x, then combine the filtered rows along y.
+            // Only rows that the y filter reads are needed.
+            int64_t first_row = input_height, last_row = -1;
+            for (const auto& y_axis : y_contributors) {
+                first_row = std::min(first_row, y_axis.front().index);
+                last_row  = std::max(last_row, y_axis.back().index);
+            }
+            const int64_t grain = std::max<int64_t>(1, 16384 / output_width);
+            const std::unique_ptr<double[]> filtered(new double[static_cast<size_t>((last_row - first_row + 1) * output_width)]);
+
+            for (int64_t plane = 0; plane < plane_count; ++plane) {
+                const T* source = input.data() + plane * input_plane;
+                T* target       = output.data() + plane * output_plane;
+
+                parallel_for(first_row, last_row + 1, grain, [&](int64_t begin, int64_t end) {
+                    for (int64_t row = begin; row < end; ++row) {
+                        const T* source_row  = source + row * input_width;
+                        double* filtered_row = filtered.get() + (row - first_row) * output_width;
+                        for (int64_t x = 0; x < output_width; ++x) {
+                            double value = 0.0;
+                            for (const auto& xc : x_contributors[static_cast<size_t>(x)]) {
+                                value += static_cast<double>(source_row[xc.index]) * xc.weight;
+                            }
+                            filtered_row[x] = value;
+                        }
+                    }
+                });
+
+                parallel_for(0, output_height, grain, [&](int64_t begin, int64_t end) {
+                    std::vector<double> values(static_cast<size_t>(output_width));
+                    for (int64_t y = begin; y < end; ++y) {
+                        std::fill(values.begin(), values.end(), 0.0);
+                        for (const auto& yc : y_contributors[static_cast<size_t>(y)]) {
+                            const double* filtered_row = filtered.get() + (yc.index - first_row) * output_width;
+                            for (int64_t x = 0; x < output_width; ++x) {
+                                values[static_cast<size_t>(x)] += filtered_row[x] * yc.weight;
                             }
                         }
-                        output.data()[output_plane_offset + y * output_width + x] = static_cast<T>(value);
+                        for (int64_t x = 0; x < output_width; ++x) {
+                            target[y * output_width + x] = static_cast<T>(values[static_cast<size_t>(x)]);
+                        }
                     }
-                }
-            });
+                });
+            }
 
             return output;
         }
