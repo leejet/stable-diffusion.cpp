@@ -7,15 +7,17 @@ def isAl_Num(l):
     return (l >= 65 and l <= 90) or (l >= 97 and l <= 122) or (l >= 48 and l <= 57) or 95 == l
 
 parser = argparse.ArgumentParser(description="Converts embedded in *.hpo tokenizers into binary form.")
-parser.add_argument("-i", "--input-hpp", required=True)
-parser.add_argument("-o", "--output-bin", required=True)
-parser.add_argument("-b", "--buffer-size", type=int, default=655360, required=False)
+parser.add_argument("-i", "--input-hpp", required=True, help="input file, format is strictly \"name[] = {0x00,0x01,0x02};\"")
+parser.add_argument("-o", "--output-bin", required=True, help="decoded binary file")
+parser.add_argument("-b", "--buffer-size", type=int, default=655360, required=False, help="parser buffer size, needs 10x free memory")
+parser.add_argument("-x", "--xxd-compat", action="store_true", required=False, help="xxd compatibility mode, relaxed syntax, 6 times slower")
 args = parser.parse_args()
 BUFSIZE = max(1, args.buffer_size)
 ERP = f"\n{sys.argv[0]}: "
 IFL = f"\"{args.input_hpp}\""
 ERS = 5  # syntax error
 TFL = f"{args.output_bin}_sd_tmp"
+NXD = not args.xxd_compat
 if not (os.path.exists(args.input_hpp) and os.path.isfile(args.input_hpp)):
     print(f"{ERP}{IFL} is not a file\n")
     quit(1)
@@ -53,7 +55,7 @@ while p < s:
         error_code = 4
         break
     while c < m:
-        if a5:
+        if a5 and NXD:
             try:
                 array_data += bytes([int(last_token, 16)])
             except:
@@ -131,7 +133,7 @@ while p < s:
                 array_name = ""
                 is_array = False
                 a5 = False
-            elif 32 == l and is_array:
+            elif 32 == l and is_array and NXD:
                 print(f"{ERP}array should not contain spaces\n")
                 error_code = ERS
                 break
