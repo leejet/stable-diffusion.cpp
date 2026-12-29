@@ -1,5 +1,9 @@
 #version 460
 
+#ifdef K_STEPS
+#extension GL_EXT_control_flow_attributes : require
+#endif
+
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
@@ -39,9 +43,17 @@ layout(binding = 2, std430) readonly buffer WS {
 layout(binding = 3, std430) readonly buffer AS {
     float data_as[];
 };
+#ifdef RESIDUAL
+layout(constant_id = 5) const uint GATE_STRIDE = 0;
+layout(constant_id = 6) const uint GATE_ROWS   = 0;
+layout(binding = 4, std430) readonly buffer Indices {
+    uint ids[];
+};
+#else
 layout(binding = 4, std430) readonly buffer B {
     float data_b[];
 };
+#endif
 // Store FP32 bit patterns without changing the integer accumulator fragment layout.
 layout(binding = 5, std430) writeonly buffer D {
     int32_t data_d[];
@@ -69,13 +81,15 @@ int32_t dequantize(const in uint row, const in uint col, const in int32_t acc, c
         return 0;
     }
     precise float value = float(acc) * data_as[r] * data_ws[c];
+#ifdef RESIDUAL
+    const uint gate_row = GATE_ROWS == 0 ? 0 : min(ids[r], GATE_ROWS - 1);
+    value *= p.output_scale;
+    value *= data_g[gate_row * GATE_STRIDE + c];
+    value += data_r[r * p.n + c];
+#else
     if (p.has_bias != 0) {
         value += data_b[c];
     }
-#ifdef RESIDUAL
-    value *= p.output_scale;
-    value *= data_g[c];
-    value += data_r[r * p.n + c];
 #endif
     return floatBitsToInt(value);
 }
@@ -122,25 +136,33 @@ void main() {
         tensorLayoutNV<2> w_full = createTensorLayoutNV(2);
         a_full                   = setTensorLayoutDimensionNV(a_full, p.rows, k_size);
         w_full                   = setTensorLayoutDimensionNV(w_full, p.n, k_size);
+#ifdef K_STEPS
+        // A literal trip count lets glslc unroll the paired loads before specialization.
+        for (uint base = 0; base < p.k; base += K_STEPS * BK)
+            [[unroll]]
+            for (uint step = 0; step < K_STEPS; ++step) {
+                const uint k = base + step * BK;
+#else
         for (uint k = 0; k < p.k; k += BK) {
-            coopmat<int8_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> w;
-            coopmat<int8_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> a;
-            coopMatLoadTensorNV(w, data_w, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
-            if (ALIGNMENT == 1) {
-                coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_full, row, BN, k, BK), transpose);
-            } else {
-                coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_layout, row, BN, k, BK), transpose);
-            }
-            sum = coopMatMulAdd(w, a, sum);
-            if (SWIGLU) {
+#endif
+                coopmat<int8_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> w;
+                coopmat<int8_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> a;
+                coopMatLoadTensorNV(w, data_w, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
+                if (ALIGNMENT == 1) {
+                    coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_full, row, BN, k, BK), transpose);
+                } else {
+                    coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_layout, row, BN, k, BK), transpose);
+                }
+                sum = coopMatMulAdd(w, a, sum);
+                if (SWIGLU) {
 #ifdef SPLIT_SWIGLU
-                coopMatLoadTensorNV(w, data_uw, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
+                    coopMatLoadTensorNV(w, data_uw, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
 #else
                 coopMatLoadTensorNV(w, data_w, 0, sliceTensorLayoutNV(w_full, col + p.n / 2, BM, k, BK));
 #endif
-                sum_up = coopMatMulAdd(w, a, sum_up);
+                    sum_up = coopMatMulAdd(w, a, sum_up);
+                }
             }
-        }
     } else {
         for (uint k = 0; k < p.k; k += BK) {
             coopmat<int8_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> w;

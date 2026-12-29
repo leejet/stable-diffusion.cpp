@@ -20,6 +20,29 @@ use the same compiler and executor. The C API keeps the rendered source in
    the context, and current RAM and device budgets. It chooses where to keep
    weights and respects explicit backend and split settings. Models first
    encountered inside an iteration join the plan when their loader executes.
+   When a component can move to another discrete GPU with a positive budget,
+   the plan first executes the graph once as a dry run (`sd::DryRun`).
+   Each `GGMLRunner::compute()` builds and measures its graph, tracks the
+   weights it reads and returns zeros without allocating compute buffers.
+   The measurement includes live runner caches and newly staged outputs.
+   Only successful calls publish cache shapes, which expire at runner end.
+   The conditioning cache is bypassed. GPU VAE tiling measures one spatial tile
+   with all its temporal chunks and the rolling window, without allocating
+   device buffers or launching tile kernels. It retries on the host if needed.
+   A layout that does not fit reports an allocation failure when the caller
+   supports a smaller retry or enters an `sd::DryRun::Fallback` scope.
+   Without a fallback, an over-budget graph still contributes its estimate.
+   If neither the whole graph nor its segments can be measured, the dry run
+   fails. Measurement checks host memory without reclaiming it. Layer splits
+   charge weights to their planned backends without moving resident copies.
+   The executor runs an operation's `dry_run` hook when present. Saves skip
+   file writes. Media encoders still produce bytes for downstream decoders.
+   Events stay quiet
+   and logs drop to debug level. An incomplete automatic dry run keeps the
+   full weight size and at least the default compute reserve for each model.
+   An explicit `--dry-run` always measures the graph, including when auto-fit
+   is disabled. It propagates errors to the caller and returns a void DGL
+   result after planning. It skips the normal execution step.
 3. **Execute the graph.** The executor evaluates the bound calls in source
    order and releases intermediate values after their last use. As execution
    advances, the model manager uses the plan's next-use information to reclaim
@@ -32,6 +55,10 @@ prepare its model files before execution. The
 the annotations and applies the destination and host policies. It submits the
 authorized targets to the [shared downloader](../../examples/common/download.h),
 which handles HTTPS, retries, checkpoints, integrity checks, and progress.
+The server also uses the adapter without automatic downloads. It reports the
+state of each declared file without network access and downloads the selected
+files in separate jobs on a dedicated worker, so a download never holds the
+generation context.
 
 ## Built-ins, operations and models
 
@@ -70,6 +97,13 @@ durations of one second or more use seconds. Both use two decimal places, as in
 The duration covers the operation after argument evaluation, including any
 on-demand weight preparation, preprocessing and postprocessing within the
 call. A cache hit reports the time spent serving that invocation.
+
+By default, the executor logs the total elapsed time at INFO level after each
+successful graph execution, for example `DGL execution completed in 9.58 s`. This
+includes pruning expired resources, creating and releasing the run plan, and
+all work performed by the script. Compilation, host input binding and C API
+result conversion fall outside the timed interval. The `log_execution_time`
+context option controls this message independently of built-in timings.
 
 ## What the context retains
 

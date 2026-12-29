@@ -1,0 +1,70 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#ifndef BF16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "rms_limits.h"
+#ifdef BF16
+#include "bf16_rne.glsl"
+#else
+#include "f16_rne.glsl"
+#endif
+
+layout(local_size_x = SD_RMS_THREADS) in;
+layout(constant_id = 0) const uint ITERS = 1;
+layout(binding = 0) readonly buffer X {
+    float x[];
+};
+layout(binding = 1) readonly buffer Weight {
+    float weight[];
+};
+layout(binding = 2) writeonly buffer Output {
+#ifdef BF16
+    uint16_t dst[];
+#else
+    float16_t dst[];
+#endif
+};
+layout(push_constant) uniform Parameters {
+    uint cols;
+    float eps;
+}
+p;
+
+shared float partial[SD_RMS_THREADS / 32];
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint base = gl_WorkGroupID.x * p.cols;
+    float values[ITERS];
+    float sum = 0.0;
+    [[unroll]] for (uint i = 0; i < ITERS; ++i) {
+        const uint col = tid + i * SD_RMS_THREADS;
+        values[i]      = col < p.cols ? x[base + col] : 0.0;
+        sum += values[i] * values[i];
+    }
+
+    // Match the two subgroup reductions of the native Vulkan RMSNorm.
+    sum = subgroupAdd(sum);
+    if (subgroupElect())
+        partial[gl_SubgroupID] = sum;
+    barrier();
+    sum = subgroupAdd(gl_SubgroupInvocationID < gl_NumSubgroups ? partial[gl_SubgroupInvocationID] : 0.0);
+
+    const float scale = inversesqrt(sum / float(p.cols) + p.eps);
+    [[unroll]] for (uint i = 0; i < ITERS; ++i) {
+        const uint col = tid + i * SD_RMS_THREADS;
+        if (col < p.cols) {
+            const float v = scale * values[i] * weight[col];
+#ifdef BF16
+            dst[base + col] = uint16_t(bf16_rne(floatBitsToUint(v)));
+#else
+            dst[base + col] = unpackFloat2x16(f16_rne(v)).x;
+#endif
+        }
+    }
+}

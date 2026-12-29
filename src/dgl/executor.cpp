@@ -12,6 +12,16 @@
 
 namespace sd::dgl {
 
+    using Clock = std::chrono::steady_clock;
+
+    static void log_duration(const char* name, Clock::time_point start) {
+        const auto elapsed      = Clock::now() - start;
+        const bool show_seconds = elapsed >= std::chrono::seconds(1);
+        const double duration   = show_seconds ? std::chrono::duration<double>(elapsed).count()
+                                               : std::chrono::duration<double, std::milli>(elapsed).count();
+        LOG_INFO("%s completed in %.2f %s", name, duration, show_seconds ? "s" : "ms");
+    }
+
     class Executor {
         struct Frame {
             Values values;
@@ -99,7 +109,7 @@ namespace sd::dgl {
                     }
                     frame.discard_captures(block.captures);
                     auto result = body(expr->body, {std::move(captures), block.references, frame.call_path}, true);
-                    if (state_.plan)
+                    if (state_.plan && !state_.dry_run)
                         state_.plan->enter(expr.get(), frame.call_path, true);
                     return result;
                 }
@@ -227,13 +237,16 @@ namespace sd::dgl {
                 if (operation.resource())
                     failure = SD_STATUS_LOAD_FAILED;
                 state_.events.check_cancelled();
-                const auto start = operation.log_duration ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                Value value      = operation.resource() ? (state_.plan ? state_.plan->load_resource(expr.get(), *bound.operation, args) : state_.context.load(*bound.operation, args, true))
-                                                        : operation.execute(args, state_);
+                const bool timed    = operation.log_duration && !state_.dry_run;
+                const auto start    = timed ? Clock::now() : Clock::time_point{};
+                const auto& execute = state_.dry_run && operation.dry_run ? operation.dry_run : operation.execute;
+                Value value         = operation.resource() ? (state_.plan ? state_.plan->load_resource(expr.get(), *bound.operation, args) : state_.context.load(*bound.operation, args, true))
+                                                           : execute(args, state_);
                 if (operation.resource()) {
                     if (state_.plan)
-                        state_.plan->resource_loaded(expr.get(), value);
-                    state_.context.finish_resource_loading(value);
+                        state_.plan->resource_loaded(expr.get(), value, state_.dry_run);
+                    if (!state_.dry_run)
+                        state_.context.finish_resource_loading(value);
                 }
                 state_.events.check_cancelled();
                 auto output_type = operation.output.same_type_as.empty()
@@ -241,13 +254,8 @@ namespace sd::dgl {
                                        : args.at(operation.output.same_type_as).type();
                 if (!accepts(output_type, value.type()))
                     throw std::runtime_error("built-in function '" + expr->name + "' returned the wrong type");
-                if (operation.log_duration) {
-                    const auto elapsed      = std::chrono::steady_clock::now() - start;
-                    const bool show_seconds = elapsed >= std::chrono::seconds(1);
-                    const double duration   = show_seconds ? std::chrono::duration<double>(elapsed).count()
-                                                           : std::chrono::duration<double, std::milli>(elapsed).count();
-                    LOG_INFO("%s completed in %.2f %s", bound.operation->first.c_str(), duration, show_seconds ? "s" : "ms");
-                }
+                if (timed)
+                    log_duration(bound.operation->first.c_str(), start);
                 return value;
             } catch (const std::bad_alloc&) {
                 throw;
@@ -272,7 +280,7 @@ namespace sd::dgl {
             for (const auto& statement : statements) {
                 if (!statement.value)
                     return Value::void_value();
-                if (entry && state_.plan)
+                if (entry && state_.plan && !state_.dry_run)
                     state_.plan->enter(statement.value.get(), frame.call_path);
                 auto value = expression(statement.value, frame);
                 if (statement.form == Statement::Form::Return || statement.form == Statement::Form::Result)
@@ -290,11 +298,13 @@ namespace sd::dgl {
         }
     };
 
-    Value run(const Graph& graph, RunState& state, Values inputs) {
+    static Value run_impl(const Graph& graph, RunState& state, Values inputs) {
         state.metadata = state.context.embed_metadata ? graph.source : "";
         state.context.prune_expired_resources();
         sd::ParallelScope tensor_scope(state.context.tensor_executor());
-        RunPlan plan(graph, state);
+        RunPlan plan(graph, state, &inputs);
+        if (state.context.dry_run)
+            return Value::void_value();
         state.plan = &plan;
         try {
             auto result = Executor(graph, state).body("main", graph.syntax.entry, std::move(inputs));
@@ -304,6 +314,23 @@ namespace sd::dgl {
             state.plan = nullptr;
             throw;
         }
+    }
+
+    void dry_run(const Graph& graph, RunState& state, RunPlan& plan, Values inputs) {
+        RunEvents events(RunEvents::Quiet{}, state.events);
+        RunEventsScope events_scope(events);
+        RunState dry{state.context, events, &plan, {}, true};
+        sd::ScopedLogsToDebug logs;
+        Executor(graph, dry).body("main", graph.syntax.entry, std::move(inputs));
+    }
+
+    Value run(const Graph& graph, RunState& state, Values inputs) {
+        if (!state.context.log_execution_time)
+            return run_impl(graph, state, std::move(inputs));
+        const auto start = Clock::now();
+        auto result      = run_impl(graph, state, std::move(inputs));
+        log_duration("DGL execution", start);
+        return result;
     }
 
 }  // namespace sd::dgl

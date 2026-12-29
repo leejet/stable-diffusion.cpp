@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "sageattention/attn.cuh"
 #include "sageattention/attn_fp8.cuh"
@@ -26,6 +27,7 @@ namespace sd_cuda::sage {
         Fp8,
         Fp8PlusPlus,
         Int8,
+        Fp4,
     };
 
     // FP32 or FP16 [head_dim][len][heads][batch] with element strides for the token, head and
@@ -36,6 +38,7 @@ namespace sd_cuda::sage {
         int64_t token    = 0;
         int64_t head     = 0;
         int64_t batch    = 0;
+        const int* order = nullptr;
     };
 
     // q, k and v are read in place. head_dim is the real head dimension; the kernels zero-pad
@@ -63,6 +66,9 @@ namespace sd_cuda::sage {
         int mask_planes           = 0;
         float scale               = 0.0f;
         float v_scale             = 1.0f;
+        bool query_quantized      = false;
+        bool key_quantized        = false;
+        int value_groups          = 1;
     };
 
     inline int pad_to(int value, int multiple) {
@@ -84,12 +90,15 @@ namespace sd_cuda::sage {
         size_t q_scale    = 0;
         size_t k_scale    = 0;
         size_t k_mean     = 0;
+        size_t q_mean     = 0;
+        size_t delta      = 0;
+        int delta_rows    = 0;
         size_t v          = 0;
         size_t v_scale    = 0;
         size_t v_mean     = 0;
         size_t stats      = 0;
         size_t counters   = 0;
-        size_t output     = 0;
+        size_t output     = SIZE_MAX;
         size_t mask_class = 0;
         size_t size       = 0;
 
@@ -97,18 +106,38 @@ namespace sd_cuda::sage {
             const size_t D         = padded_head_dim(p.head_dim);
             const size_t q_planes  = size_t(p.hq) * p.batch;
             const size_t kv_planes = size_t(p.hk) * p.batch;
-            q                      = reserve(D * p.lq * q_planes);
-            k                      = reserve(D * p.lk * kv_planes);
-            q_scale                = reserve(size_t(pad_to(p.lq, 128)) / 32 * 8 * q_planes * sizeof(float));
-            k_scale                = reserve(size_t(pad_to(p.lk, 64)) / 64 * 4 * kv_planes * sizeof(float));
-            k_mean                 = reserve(D * kv_planes * sizeof(float));
+            if (kernel == Kernel::Fp4) {
+                const size_t nq = pad_to(p.lq, 128) * q_planes;
+                const size_t nk = pad_to(p.lk, 128) * kv_planes;
+                q               = reserve(D * nq / 2);
+                k               = reserve(D * nk / 2);
+                v               = reserve(D * nk / 2);
+                q_scale         = reserve(D * nq / 16);
+                k_scale         = reserve(D * nk / 16);
+                v_scale         = reserve(D * nk / 16);
+                q_mean          = reserve(D * (nq / 128) * sizeof(float));
+                k_mean          = reserve(D * kv_planes * sizeof(float));
+                stats           = reserve(D * 3 * stat_chunks(p) * kv_planes * sizeof(float));
+                counters        = reserve(kv_planes * sizeof(uint32_t));
+                // Stream the query-block corrections in batches to bound quadratic scratch space.
+                constexpr int max_delta_elements = 64 * 1024 * 1024 / sizeof(float);
+                const int stride                 = pad_to(p.lk, 128);
+                delta_rows                       = std::min(int(nq / 128), std::max(1, max_delta_elements / stride));
+                delta                            = reserve(size_t(delta_rows) * stride * sizeof(float));
+                return;
+            }
+            q       = reserve(D * p.lq * q_planes);
+            k       = reserve(D * p.lk * kv_planes);
+            q_scale = reserve(size_t(pad_to(p.lq, 128)) / 32 * 8 * q_planes * sizeof(float));
+            k_scale = reserve(size_t(pad_to(p.lk, 64)) / 64 * 4 * kv_planes * sizeof(float));
+            k_mean  = reserve(D * kv_planes * sizeof(float));
             // INT8 and FP8 V, or the FP16 copy of V for the FP16 PV kernel.
             v        = reserve(D * pad_to(p.lk, 64) * kv_planes * (kernel == Kernel::Fp16Pv ? sizeof(half) : 1));
             v_scale  = reserve(D * kv_planes * sizeof(float));
             v_mean   = reserve(D * kv_planes * sizeof(float));
             stats    = reserve(D * 3 * 2 * stat_chunks(p) * kv_planes * sizeof(float));
             counters = reserve(2 * kv_planes * sizeof(uint32_t));
-            if (kernel != Kernel::Int8)
+            if (kernel == Kernel::Fp16Pv || (kernel != Kernel::Int8 && p.head_dim != int(D)))
                 output = reserve(D * p.lq * q_planes * sizeof(half));
             if (p.mask && !p.mask_class)
                 mask_class = reserve(size_t(p.mask_planes) * mask_q_blocks(p) * mask_k_tiles(p));
@@ -147,6 +176,13 @@ namespace sd_cuda::sage {
 
     static __device__ __forceinline__ float load(const Input& t, size_t offset) {
         return t.f16 ? __half2float(static_cast<const half*>(t.data)[offset]) : static_cast<const float*>(t.data)[offset];
+    }
+
+    template <bool REORDER>
+    static __device__ __forceinline__ int input_token(const Input& input, int plane, int length, int token) {
+        if constexpr (REORDER)
+            return input.order[size_t(plane) * length + token];
+        return token;
     }
 
     // Converts the padded FP16 output to FP32 [rows][head_dim].
@@ -219,17 +255,18 @@ namespace sd_cuda::sage {
         float* v_scale;
         ValueQuant value;
         float fp8_max;
+        int first_plane = 0;
     };
 
     // blockIdx.z 0 reduces K to its channel mean; 1 reduces V to the per-channel INT8 mean and
     // scale of V - mean, or the FP8 scale of V. Each block covers one token chunk of a plane
     // and the last block of the plane combines the chunk partials in a fixed order.
-    template <int D>
+    template <int D, bool ValueOnly = false>
     static __global__ void __launch_bounds__(256) sage_kv_stats(const StatsArgs a) {
         constexpr int ROWS = 256 / D;
-        const bool value   = blockIdx.z == 1;
+        const bool value   = ValueOnly || blockIdx.z == 1;
         const Input& in    = value ? a.v : a.k;
-        const int plane    = blockIdx.y;
+        const int plane    = blockIdx.y + a.first_plane;
         const int channel  = threadIdx.x % D;
         const int row      = threadIdx.x / D;
         const int chunks   = gridDim.x;
@@ -339,13 +376,14 @@ namespace sd_cuda::sage {
         const float* k_mean;
         const float* v_scale;
         const float* v_mean;
+        int first_plane;
     };
 
     // Per-thread INT8 groups matching upstream sageattention/triton/quant_per_thread.py: eight
     // groups of four tokens per 32 queries, one warp per group. With ROTATE, every token is
     // multiplied by the shared orthogonal Hadamard rotation; QK^T is unchanged while channel
     // outliers are spread before taking amax.
-    template <int D, bool ROTATE>
+    template <int D, bool ROTATE, bool REORDER>
     static __device__ __forceinline__ void sage_quantize_query(const QuantArgs& a, int plane, int block) {
         constexpr int VALUES = D / 8;
         const int group      = threadIdx.x / 32;
@@ -357,7 +395,7 @@ namespace sd_cuda::sage {
             const int index   = lane + i * 32;
             const int channel = index % D;
             const int token   = block * 32 + index / D * 8 + group;
-            values[i]         = token < a.lq && channel < a.head_dim ? load(a.q, base + size_t(token) * a.q.token + channel) : 0.0f;
+            values[i]         = token < a.lq && channel < a.head_dim ? load(a.q, base + size_t(input_token<REORDER>(a.q, plane, a.lq, token)) * a.q.token + channel) : 0.0f;
         }
         if constexpr (ROTATE) {
 #pragma unroll
@@ -385,7 +423,7 @@ namespace sd_cuda::sage {
 
     // Four per-thread groups of 16 keys per 64-key tile after K smoothing; two warps share a
     // group and combine their maxima through shared memory.
-    template <int D, bool ROTATE>
+    template <int D, bool ROTATE, bool REORDER>
     static __device__ __forceinline__ void sage_quantize_key(const QuantArgs& a, int plane, int block) {
         constexpr int VALUES = D / 4;
         const int warp       = threadIdx.x / 32;
@@ -400,7 +438,7 @@ namespace sd_cuda::sage {
             const int channel = index % D;
             const int row     = warp % 2 * 8 + index / D;
             const int token   = block * 64 + row / 2 * 8 + group * 2 + row % 2;
-            values[i]         = token < a.lk && channel < a.head_dim ? load(a.k, base + size_t(token) * a.k.token + channel) - mean[channel] : 0.0f;
+            values[i]         = token < a.lk && channel < a.head_dim ? load(a.k, base + size_t(input_token<REORDER>(a.k, plane, a.lk, token)) * a.k.token + channel) - mean[channel] : 0.0f;
         }
         if constexpr (ROTATE) {
 #pragma unroll
@@ -434,7 +472,7 @@ namespace sd_cuda::sage {
 
     // V [plane][head_dim][padded_kv] in the permuted, transposed token order that the 8-bit
     // MMA consumes: INT8 of V - mean, or FP8 E4M3.
-    template <int D, ValueQuant VALUE>
+    template <int D, ValueQuant VALUE, bool REORDER>
     static __device__ __forceinline__ void sage_quantize_value(const QuantArgs& a, int plane, int block) {
         __shared__ uint8_t tile[32][D + 4];
         const int first    = block * 32;
@@ -447,7 +485,7 @@ namespace sd_cuda::sage {
             const int channel = i % D;
             float value       = 0.0f;
             if (token < a.lk && channel < a.head_dim) {
-                value = load(a.v, base + size_t(token) * a.v.token + channel);
+                value = load(a.v, base + size_t(input_token<REORDER>(a.v, plane, a.lk, token)) * a.v.token + channel);
                 if constexpr (VALUE == ValueQuant::Int8)
                     value -= mean[channel];
                 value /= scale[channel];
@@ -467,21 +505,21 @@ namespace sd_cuda::sage {
     }
 
     // Quantizes Q, K and V in one launch; blocks are laid out as all Q blocks, then K, then V.
-    template <int D, bool ROTATE, ValueQuant VALUE>
+    template <int D, bool ROTATE, ValueQuant VALUE, bool REORDER>
     static __global__ void __launch_bounds__(256) sage_quantize_qkv(const QuantArgs a) {
         int block = blockIdx.x;
         if (block < a.q_blocks * a.q_planes) {
-            sage_quantize_query<D, ROTATE>(a, block / a.q_blocks, block % a.q_blocks);
+            sage_quantize_query<D, ROTATE, REORDER>(a, block / a.q_blocks, block % a.q_blocks);
             return;
         }
         block -= a.q_blocks * a.q_planes;
         if (block < a.k_blocks * a.kv_planes) {
-            sage_quantize_key<D, ROTATE>(a, block / a.k_blocks, block % a.k_blocks);
+            sage_quantize_key<D, ROTATE, REORDER>(a, block / a.k_blocks, block % a.k_blocks);
             return;
         }
         if constexpr (VALUE != ValueQuant::None) {
             block -= a.k_blocks * a.kv_planes;
-            sage_quantize_value<D, VALUE>(a, block / a.v_blocks, block % a.v_blocks);
+            sage_quantize_value<D, VALUE, REORDER>(a, a.first_plane + block / a.v_blocks, block % a.v_blocks);
         }
     }
 
@@ -604,20 +642,23 @@ namespace sd_cuda::sage {
 
     // Reduces K, and V unless value is None, to the statistics the quantizers need.
     template <int D>
-    static void run_stats(cudaStream_t stream, const Problem& p, char* data, const Workspace& work, const Buffers& b, ValueQuant value, float fp8_max) {
+    static void run_stats(cudaStream_t stream, const Problem& p, char* data, const Workspace& work, const Buffers& b, ValueQuant value, float fp8_max, int first = 0, int count = 0) {
         const int kv_planes = p.hk * p.batch;
         const int chunks    = Workspace::stat_chunks(p);
         const int tensors   = value == ValueQuant::None ? 1 : 2;
         auto* counters      = reinterpret_cast<uint32_t*>(data + work.counters);
-        if (chunks > 1)
+        if (chunks > 1 && first == 0)
             cudaMemsetAsync(counters, 0, size_t(tensors) * kv_planes * sizeof(uint32_t), stream);
         const StatsArgs args = {p.k, p.v, p.hk, p.head_dim, p.lk, reinterpret_cast<float*>(data + work.stats), counters,
-                                b.k_mean, b.v_mean, b.v_scale, value, fp8_max};
-        sage_kv_stats<D><<<dim3(chunks, kv_planes, tensors), 256, 0, stream>>>(args);
+                                b.k_mean, b.v_mean, b.v_scale, value, fp8_max, first};
+        if (p.key_quantized)
+            sage_kv_stats<D, true><<<dim3(chunks, count ? count : kv_planes), 256, 0, stream>>>(args);
+        else
+            sage_kv_stats<D><<<dim3(chunks, kv_planes, tensors), 256, 0, stream>>>(args);
     }
 
-    template <int D, bool ROTATE, ValueQuant VALUE>
-    static void run_quantize(cudaStream_t stream, const Problem& p, const Buffers& b) {
+    template <int D, bool ROTATE, ValueQuant VALUE, bool REORDER = false>
+    static void run_quantize(cudaStream_t stream, const Problem& p, const Buffers& b, int first = 0, int count = 0) {
         const int padded = pad_to(p.lk, 64);
         QuantArgs args   = {};
         args.q           = p.q;
@@ -630,10 +671,11 @@ namespace sd_cuda::sage {
         args.hk          = p.hk;
         args.padded_kv   = padded;
         args.q_blocks    = pad_to(p.lq, 128) / 32;
-        args.k_blocks    = padded / 64;
+        args.k_blocks    = p.key_quantized ? 0 : padded / 64;
         args.v_blocks    = padded / 32;
-        args.q_planes    = p.hq * p.batch;
-        args.kv_planes   = p.hk * p.batch;
+        args.q_planes    = p.query_quantized ? 0 : p.hq * p.batch;
+        args.kv_planes   = count ? count : p.hk * p.batch;
+        args.first_plane = first;
         args.q_out       = b.q;
         args.k_out       = b.k;
         args.v_out       = b.v;
@@ -644,7 +686,28 @@ namespace sd_cuda::sage {
         args.v_mean      = b.v_mean;
         const int blocks = args.q_blocks * args.q_planes + args.k_blocks * args.kv_planes +
                            (VALUE == ValueQuant::None ? 0 : args.v_blocks * args.kv_planes);
-        sage_quantize_qkv<D, ROTATE, VALUE><<<blocks, 256, 0, stream>>>(args);
+        sage_quantize_qkv<D, ROTATE, VALUE, REORDER><<<blocks, 256, 0, stream>>>(args);
+    }
+
+    inline int fp8_value_groups(const Problem& p, int l2_bytes, int sm_count) {
+        if (!p.query_quantized || !p.key_quantized || p.v.f16 || l2_bytes <= 0 || sm_count <= 0)
+            return 1;
+
+        // Keep V and its packed output in L2 between passes. Smaller working sets
+        // already see cache hits and do not amortize the extra launches.
+        constexpr size_t min_input_caches = 3;
+        const int planes                  = p.hk * p.batch;
+        const size_t input_bytes          = size_t(p.head_dim) * p.lk * sizeof(float);
+        if (input_bytes * planes < min_input_caches * l2_bytes)
+            return 1;
+        const size_t packed_bytes = size_t(padded_head_dim(p.head_dim)) * pad_to(p.lk, 64);
+        const int fit             = int(l2_bytes / (input_bytes + packed_bytes));
+        if (fit == 0)
+            return 1;
+
+        // Even the smallest group should supply one statistics block per SM.
+        const int groups = 1 + (planes - 1) / fit;
+        return int64_t(planes / groups) * Workspace::stat_chunks(p) >= sm_count ? groups : 1;
     }
 
     template <int D, bool PLUS_PLUS, bool ROTATE>
@@ -652,18 +715,30 @@ namespace sd_cuda::sage {
         const int lq = p.lq, lk = p.lk, padded = pad_to(lk, 64);
         const int hq = p.hq, hk = p.hk, batch = p.batch;
         const Buffers b(data, work);
-        auto* out = reinterpret_cast<half*>(data + work.output);
-        // The smaller V range keeps the FP16 instruction accumulator finite in SageAttention2++.
-        run_stats<D>(stream, p, data, work, b, ValueQuant::Fp8, PLUS_PLUS ? 2.25f : 448.0f);
-        run_quantize<D, ROTATE, ValueQuant::Fp8>(stream, p, b);
-        auto kernel = sageattention::qk_int_sv_f8_attn_kernel<128, 64, 32, 64, D,
-                                                              sageattention::DataType::kInt8, sageattention::QuantGranularity::kPerThread,
-                                                              sageattention::QuantGranularity::kPerThread, float, true, half,
-                                                              sageattention::ComputeUnit::kCudaCore, sageattention::MaskMode::kNone, false, true, false, PLUS_PLUS>;
-        kernel<<<dim3(pad_to(lq, 128) / 128, hq, batch), dim3(32, 4), 256 * D, stream>>>(
-            b.q, b.k, b.v, out, nullptr, b.q_scale, b.k_scale, b.v_scale, nullptr, lq, lk, hq / hk,
-            D * lq * hq, D, D * lq, D * lk * hk, D, D * lk,
-            D * padded * hk, D * padded, padded, D * lq * hq, D * hq, D, p.scale);
+        const int planes = p.hk * p.batch;
+        const int groups = p.value_groups;
+        for (int i = 0; i < groups; ++i) {
+            const int first = i * (planes / groups) + std::min(i, planes % groups);
+            const int count = planes / groups + (i < planes % groups);
+            // The smaller V range keeps the FP16 instruction accumulator finite in SageAttention2++.
+            run_stats<D>(stream, p, data, work, b, ValueQuant::Fp8, PLUS_PLUS ? 2.25f : 448.0f, first, count);
+            run_quantize<D, ROTATE, ValueQuant::Fp8>(stream, p, b, first, count);
+        }
+        auto launch = [&](auto* out) {
+            using Output = std::remove_pointer_t<decltype(out)>;
+            auto kernel  = sageattention::qk_int_sv_f8_attn_kernel<128, 64, 32, 64, D,
+                                                                   sageattention::DataType::kInt8, sageattention::QuantGranularity::kPerThread,
+                                                                   sageattention::QuantGranularity::kPerThread, float, true, Output,
+                                                                   sageattention::ComputeUnit::kCudaCore, sageattention::MaskMode::kNone, false, true, false, PLUS_PLUS>;
+            kernel<<<dim3(pad_to(lq, 128) / 128, hq, batch), dim3(32, 4), 256 * D, stream>>>(
+                b.q, b.k, b.v, out, nullptr, b.q_scale, b.k_scale, b.v_scale, nullptr, lq, lk, hq / hk,
+                D * lq * hq, D, D * lq, D * lk * hk, D, D * lk,
+                D * padded * hk, D * padded, padded, D * lq * hq, D * hq, D, p.scale);
+        };
+        if (work.output == SIZE_MAX)
+            launch(p.out);
+        else
+            launch(reinterpret_cast<half*>(data + work.output));
     }
 
     template <int D>
@@ -707,12 +782,12 @@ namespace sd_cuda::sage {
         return true;
     }
 
-    template <int D, bool ROTATE>
+    template <int D, bool ROTATE, bool REORDER = false>
     static sageattention::Int8AttnParams prepare_int8(cudaStream_t stream, const Problem& p, char* data, const Workspace& work) {
         const int padded = pad_to(p.lk, 64);
         const Buffers b(data, work);
         run_stats<D>(stream, p, data, work, b, ValueQuant::Int8, 0.0f);
-        run_quantize<D, ROTATE, ValueQuant::Int8>(stream, p, b);
+        run_quantize<D, ROTATE, ValueQuant::Int8, REORDER>(stream, p, b);
 
         sageattention::Int8AttnParams params = {};
         params.Q                             = b.q;
@@ -731,6 +806,7 @@ namespace sd_cuda::sage {
         params.padded_kv                     = uint32_t(padded);
         params.out_dim                       = uint32_t(p.head_dim);
         params.sm_scale                      = p.scale;
+        params.output_order                  = p.q.order;
         return params;
     }
 
@@ -760,11 +836,25 @@ namespace sd_cuda::sage {
         return launch_int8_kernel<D, CTA_Q, sageattention::Int8MaskMode::kFull>(stream, params, lq, hq, batch);
     }
 
+}  // namespace sd_cuda::sage
+
+#if __CUDACC_VER_MAJOR__ * 1000 + __CUDACC_VER_MINOR__ * 10 >= 12080
+#include "sage_fp4.cuh"
+#endif
+
+namespace sd_cuda::sage {
+
     template <int D>
     static bool run(cudaStream_t stream, const Problem& p, Kernel kernel, bool rotate, char* data) {
         const Workspace work(p, kernel);
         bool launched = true;
         switch (kernel) {
+            case Kernel::Fp4:
+#if __CUDACC_VER_MAJOR__ * 1000 + __CUDACC_VER_MINOR__ * 10 >= 12080
+                if constexpr (D <= 128)
+                    return run_fp4<D>(stream, p, data, work);
+#endif
+                return false;
             case Kernel::Int8:
                 launched = rotate ? run_int8<D, true>(stream, p, data, work) : run_int8<D, false>(stream, p, data, work);
                 break;
@@ -793,7 +883,7 @@ namespace sd_cuda::sage {
         }
         if (!launched)
             return false;
-        if (kernel == Kernel::Int8)
+        if (work.output == SIZE_MAX)
             return true;
         const int count   = p.head_dim * p.lq * p.hq * p.batch;
         const float scale = kernel == Kernel::Fp16Pv ? 1.0f / p.v_scale : 1.0f;

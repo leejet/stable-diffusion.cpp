@@ -1,7 +1,7 @@
 #ifndef __SD_CORE_CUDA_CONVROT_KERNEL_H__
 #define __SD_CORE_CUDA_CONVROT_KERNEL_H__
 #include <cstdint>
-#include "runtime.h"
+#include "convrot_layout.h"
 namespace SD_CUDA_NAMESPACE {
     namespace sd_convrot {
         static __device__ __forceinline__ float warp_reduce_sum(float x) {
@@ -38,6 +38,12 @@ namespace SD_CUDA_NAMESPACE {
             c = index == 1 ? -c : c;
             d = index == 0 ? -d : d;
             return __fadd_rn(__fadd_rn(__fadd_rn(a, b), c), d);
+        }
+
+        constexpr float h256_scale = 1.f / 16.f;  // 1 / sqrt(rotation_group)
+
+        static __device__ __forceinline__ float gelu_tanh(float value) {
+            return 0.5f * value * (1.0f + tanhf(0.7978845608028654f * value * (1.0f + 0.044715f * value * value)));
         }
 
         static __device__ __forceinline__ float situ(float gate, float up) {
@@ -79,7 +85,7 @@ namespace SD_CUDA_NAMESPACE {
             }
         }
 
-        template <bool swiglu, bool dequantize = false, bool normalize = false, bool scaled = false, bool warp_rotation = false, typename T = float, bool sigmoid_gate = false, bool rms_modulation = false, bool modulate = false, bool situ_gate = false, bool gelu = false, bool rms_vec = false, bool rotate = true>
+        template <bool swiglu, bool dequantize = false, bool normalize = false, bool scaled = false, bool warp_rotation = false, typename T = float, bool sigmoid_gate = false, bool rms_modulation = false, bool modulate = false, bool situ_gate = false, bool gelu = false, bool rms_vec = false, bool rotate = true, bool head_gate = false>
         __global__ void quantize(
             const T* src,
             int8_t* dst,
@@ -97,9 +103,11 @@ namespace SD_CUDA_NAMESPACE {
             float input_scale              = 1.0f,
             float input_bias               = 0.0f,
             const float* rms_weight        = nullptr,
-            const float* rms_shift         = nullptr) {
-            constexpr int group_size       = 256;
-            constexpr float rotation_scale = rotate ? (1.0f / 16.0f) : 1.0f;
+            const float* rms_shift         = nullptr,
+            const int32_t* modulation_ids  = nullptr,
+            int64_t modulation_stride      = 0) {
+            constexpr int group_size       = rotation_group;
+            constexpr float rotation_scale = rotate ? h256_scale : 1.0f;
             static_assert(rotate || swiglu || warp_rotation);
 
             const int64_t row = blockIdx.x;
@@ -109,22 +117,27 @@ namespace SD_CUDA_NAMESPACE {
             }
 
             extern __shared__ float values[];
-            __shared__ float maxima[32];
+            __shared__ float maxima[logical_warp];
             const T* src_row = src + row * src_stride;
             int8_t* dst_row  = dst + row * dst_stride;
 
             [[maybe_unused]] float rms_scale = 1.0f;
             if constexpr (rms_modulation) {
-                __shared__ float sums[32];
+                if (modulation_ids) {
+                    const int64_t offset = modulation_ids[row] * modulation_stride;
+                    modulation += offset;
+                    rms_shift += offset;
+                }
+                __shared__ float sums[logical_warp];
                 // Match the unfused RMSNorm reduction across a smaller physical block.
-                const int reduction_threads = rms_vec ? k / 4 : 1024;
-                for (int virtual_tid = tid; virtual_tid < reduction_threads; virtual_tid += blockDim.x) {
+                const int active_threads = rms_vec ? k / (sizeof(float4) / sizeof(float)) : reduction_threads;
+                for (int virtual_tid = tid; virtual_tid < active_threads; virtual_tid += blockDim.x) {
                     float partial = 0.0f;
                     if constexpr (rms_vec) {
                         const float4 a = reinterpret_cast<const float4*>(src_row)[virtual_tid];
                         partial        = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
                     } else {
-                        for (int64_t i = virtual_tid; i < k; i += 1024) {
+                        for (int64_t i = virtual_tid; i < k; i += reduction_threads) {
                             const float value = src_row[i];
                             partial += value * value;
                         }
@@ -136,7 +149,7 @@ namespace SD_CUDA_NAMESPACE {
                 }
                 __syncthreads();
                 const int lane  = tid % 32;
-                const float sum = warp_reduce_sum(lane < reduction_threads / 32 ? sums[lane] : 0.f);
+                const float sum = warp_reduce_sum(lane < active_threads / logical_warp ? sums[lane] : 0.f);
                 rms_scale       = rsqrtf(sum / k + eps);
             }
 
@@ -149,6 +162,10 @@ namespace SD_CUDA_NAMESPACE {
                         const int64_t i = group * group_size + j * 32 + lane;
                         if constexpr (!swiglu) {
                             float value = src_row[i];
+                            if constexpr (head_gate) {
+                                const unsigned head_dim = unsigned(k) / unsigned(up_stride);
+                                value                   = __fmul_rn(value, up[row * up_stride + unsigned(i) / head_dim]);
+                            }
                             if constexpr (rms_modulation) {
                                 value = __fmul_rn(value, rms_scale);
                                 if constexpr (!rms_vec) {
@@ -165,7 +182,7 @@ namespace SD_CUDA_NAMESPACE {
                                 value = __fmaf_rn(value, input_scale, input_bias);
                             }
                             if constexpr (gelu) {
-                                value = 0.5f * value * (1.0f + tanhf(0.7978845608028654f * value * (1.0f + 0.044715f * value * value)));
+                                value = gelu_tanh(value);
                             }
                             v[j] = value * rotation_scale;
                         } else {
@@ -205,7 +222,7 @@ namespace SD_CUDA_NAMESPACE {
                 constexpr int group_threads   = group_size / 4;
                 constexpr int groups_per_wave = 1024 / group_threads;
                 if constexpr (normalize) {
-                    __shared__ float2 sums[32];
+                    __shared__ float2 sums[logical_warp];
                     float2 mean_var = make_float2(0.0f, 0.0f);
                     for (int64_t i = tid; i < k; i += 1024) {
                         const float value = src_row[i];
@@ -214,7 +231,7 @@ namespace SD_CUDA_NAMESPACE {
                     }
                     mean_var             = block_sum(mean_var, sums);
                     const float mean     = mean_var.x / k;
-                    const float variance = mean_var.y / k - mean * mean;
+                    const float variance = fmaxf(0.0f, mean_var.y / k - mean * mean);
                     const float inv_std  = rsqrtf(variance + eps);
                     for (int64_t i = tid; i < k; i += 1024) {
                         const float normalized = __fmul_rn(__fsub_rn(src_row[i], mean), inv_std);

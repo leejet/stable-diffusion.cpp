@@ -118,13 +118,22 @@ namespace SD_CUDA_NAMESPACE {
             if (index >= count)
                 return;
             const int64_t col = index % dim, row = index / dim;
-            const int64_t i1 = row % ne1, i2 = row / ne1 % ne2, i3 = row / (ne1 * ne2);
+            int64_t i1 = row % ne1, i2 = row / ne1 % ne2, i3 = row / (ne1 * ne2);
+            int64_t output = index;
+#if defined(SD_CUDA_VENDOR_HIP)
+            // Traverse the input in head order to keep consecutive waves on nearby pages.
+            if constexpr (Scaled) {
+                i1     = row / ne2 % ne1;
+                i2     = row % ne2;
+                output = ((i3 * ne2 + i2) * ne1 + i1) * dim + col;
+            }
+#endif
             float4 value = *reinterpret_cast<const float4*>(src + col + i1 * stride1 + i2 * stride2 + i3 * stride3);
             if constexpr (Scaled) {
                 value = make_float4(__fmul_rn(value.x, scale), __fmul_rn(value.y, scale), __fmul_rn(value.z, scale), __fmul_rn(value.w, scale));
             }
-            dst[index / 2]     = __floats2half2_rn(value.x, value.y);
-            dst[index / 2 + 1] = __floats2half2_rn(value.z, value.w);
+            dst[output / 2]     = __floats2half2_rn(value.x, value.y);
+            dst[output / 2 + 1] = __floats2half2_rn(value.z, value.w);
         }
         static bool overlaps(const ggml_tensor* a, const ggml_tensor* b) {
             const auto x = reinterpret_cast<uintptr_t>(a->data), y = reinterpret_cast<uintptr_t>(b->data);

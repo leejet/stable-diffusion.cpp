@@ -12,7 +12,7 @@
 
 struct GGMLRunnerContext;
 
-// SAGE, INT8, and SOL use the selected CUDA kernel where supported and flash
+// SAGE variants, INT8, SOL, and SPARK use the selected CUDA kernel where supported and flash
 // attention for the remaining layers.
 enum class SDAttentionType {
     DEFAULT,
@@ -20,6 +20,11 @@ enum class SDAttentionType {
     SAGE,
     INT8,
     SOL,
+    SPARK,
+    SAGE1,
+    SAGE2,
+    SAGE2_PLUS_PLUS,
+    SAGE3,
 };
 
 constexpr uint32_t GGML_PRECISION_F32_VULKAN = 1u << 0;
@@ -201,12 +206,12 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
                                     ggml_tensor* k,
                                     ggml_tensor* v,
                                     int64_t n_head,
-                                    ggml_tensor* mask         = nullptr,
-                                    bool skip_reshape         = false,
-                                    SDAttentionType attn_type = SDAttentionType::DEFAULT,
-                                    float kv_scale            = 1.0f,
-                                    bool* used_flash_attn     = nullptr,
-                                    int64_t sol_exact_prefix  = 0);
+                                    ggml_tensor* mask           = nullptr,
+                                    bool skip_reshape           = false,
+                                    SDAttentionType attn_type   = SDAttentionType::DEFAULT,
+                                    float kv_scale              = 1.0f,
+                                    bool* used_flash_attn       = nullptr,
+                                    int64_t sparse_exact_prefix = -1);
 
 struct GGMLAttentionTile {
     ggml_tensor* input;  // contiguous rows of inputs[input_index]
@@ -279,6 +284,23 @@ ggml_tensor* ggml_ext_mul_mat_i8_tensorwise(GGMLRunnerContext* runner_ctx,
                                             ggml_tensor* relative_scale = nullptr);
 
 ggml_tensor* ggml_ext_quantize_i8_convrot(GGMLRunnerContext* runner_ctx, ggml_tensor* input, int group_size);
+
+inline ggml_sage_attn_mode sd_sage_attn_mode(SDAttentionType type) {
+    switch (type) {
+        case SDAttentionType::SAGE1:
+            return GGML_SAGE_ATTN_1;
+        case SDAttentionType::SAGE2:
+            return GGML_SAGE_ATTN_2;
+        case SDAttentionType::SAGE2_PLUS_PLUS:
+            return GGML_SAGE_ATTN_2_PLUS_PLUS;
+        case SDAttentionType::SAGE3:
+            return GGML_SAGE_ATTN_3;
+        case SDAttentionType::INT8:
+            return GGML_SAGE_ATTN_INT8;
+        default:
+            return GGML_SAGE_ATTN_AUTO;
+    }
+}
 
 // Q/K/V: F32 or F16 [D, tokens, heads, batch] with contiguous rows and any higher strides.
 // Output: F32 [D, query heads, query tokens, batch]. CUDA-only inference. The optional

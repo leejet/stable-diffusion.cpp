@@ -14,7 +14,8 @@ see `CONTRIBUTING.md`.
 
 Before analyzing or modifying the repository:
 
-1. Read this file.
+1. Read this file. If `AGENTS.local.md` exists in the repository root, read
+   and follow its additional instructions for this checkout.
 2. Use `rg` / `rg --files` or directory listing commands to confirm the current
    tree before relying on a path.
 3. Start from `src/` and relevant `docs/` for runtime behavior.
@@ -144,6 +145,21 @@ DGL guide or examples when a built-in changes behavior.
 Follow `CONTRIBUTING.md` for formatting, naming, PR expectations, dependency
 update policy, and security rules. For tokenizer additions, follow its embedded-data
 allowlist and default to an external `tokenizer.json`.
+
+### Reviewing Optimizations
+
+Follow the guidance on [numeric constants](CONTRIBUTING.md#numeric-constants)
+and [performance optimizations](CONTRIBUTING.md#performance-optimizations).
+
+* Treat user-provided models, commands, and hardware as benchmark cases.
+  Review the full diff for assumptions specific to those cases. Trace new
+  numeric literals, named constants, and helper checks to their source.
+  Check that derived values are computed and fixed limits are justified.
+* If an optimization needs a model-specific exception, explain why
+  the general path is insufficient and get the user's approval before adding it.
+* Include the verification results, remaining model-specific exceptions,
+  and untested configurations in the handoff. Explain new shape restrictions
+  and give the measurements behind tuning thresholds.
 
 ---
 

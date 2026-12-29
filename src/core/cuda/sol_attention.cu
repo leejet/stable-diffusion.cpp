@@ -8,6 +8,8 @@
 #include <cuda_bf16.h>
 #include <algorithm>
 #include <climits>
+#include <cub/block/block_radix_sort.cuh>
+#include <cub/device/device_segmented_radix_sort.cuh>
 #include "sage_kernels.cuh"
 
 namespace sd_cuda {
@@ -72,6 +74,7 @@ namespace sd_cuda {
         return static_cast<const float*>(input.data)[plane + size_t(token) * input.token + channel];
     }
 
+    template <bool REORDER = false>
     static __global__ void sol_pack_query(sage::Input q, nv_bfloat16* packed, const float* k_mean, float* proxy_log_norm, int length, int padded, int heads, float scale) {
         const int token    = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
         const int lane     = threadIdx.x % 32;
@@ -81,7 +84,7 @@ namespace sd_cuda {
         float shift        = 0.f;
 #pragma unroll
         for (int channel = lane; channel < SOL_DIM; channel += 32) {
-            const float value     = token < length ? sol_load_input(q, plane, token, channel) : 0.f;
+            const float value     = token < length ? sol_load_input(q, plane, sage::input_token<REORDER>(q, blockIdx.y, length, token), channel) : 0.f;
             packed[dst + channel] = __float2bfloat16(value);
             shift                 = fmaf(value, mean[channel], shift);
         }
@@ -202,7 +205,8 @@ namespace sd_cuda {
         }
     }
 
-    static __device__ __forceinline__ void sol_update_proxy(SolTile (&scores)[8], SolTile (&output)[16], float (&row_max)[2], float (&row_sum)[2], nv_bfloat16* probabilities, const nv_bfloat16* values, int stride, int start, int length, const int* exact) {
+    template <bool WEIGHTED>
+    static __device__ __forceinline__ void sol_update_proxy(SolTile (&scores)[8], SolTile (&output)[16], float (&row_max)[2], float (&row_sum)[2], nv_bfloat16* probabilities, const nv_bfloat16* values, int stride, int start, int length, const int* exact, const float* bias) {
         float maximum[2] = {-INFINITY, -INFINITY};
 #pragma unroll
         for (int n = 0; n < 8; ++n) {
@@ -210,8 +214,10 @@ namespace sd_cuda {
             for (int i = 0; i < 4; ++i) {
                 const int column = n * 8 + SolTile::get_j(i);
                 const bool valid = (start + column) * SOL_BLOCK < length && !exact[column];
-                scores[n].x[i]   = valid ? scores[n].x[i] : -INFINITY;
-                maximum[i / 2]   = fmaxf(maximum[i / 2], scores[n].x[i]);
+                if constexpr (WEIGHTED)
+                    scores[n].x[i] += bias[column];
+                scores[n].x[i] = valid ? scores[n].x[i] : -INFINITY;
+                maximum[i / 2] = fmaxf(maximum[i / 2], scores[n].x[i]);
             }
         }
         float alpha[2], sums[2] = {0.f, 0.f};
@@ -229,8 +235,12 @@ namespace sd_cuda {
             for (int i = 0; i < 4; ++i) {
                 const int column = n * 8 + SolTile::get_j(i);
                 const float p    = scores[n].x[i] == -INFINITY ? 0.f : exp2f(scores[n].x[i] - row_max[i / 2]);
-                const int count  = min(SOL_BLOCK, max(0, length - (start + column) * SOL_BLOCK));
-                sums[i / 2] += p * count;
+                if constexpr (WEIGHTED) {
+                    sums[i / 2] += p;
+                } else {
+                    const int count = min(SOL_BLOCK, max(0, length - (start + column) * SOL_BLOCK));
+                    sums[i / 2] += p * count;
+                }
                 probabilities[SolTile::get_i(i) * SOL_BLOCK + column] = __float2bfloat16(p);
             }
         }
@@ -259,6 +269,7 @@ namespace sd_cuda {
         __syncwarp();
     }
 
+    template <bool WEIGHTED = false>
     static __global__ __launch_bounds__(128) void sol_route(
         const nv_bfloat16* q,
         const nv_bfloat16* kc,
@@ -272,7 +283,9 @@ namespace sd_cuda {
         int padded_blocks,
         int heads,
         int exact_prefix_blocks,
-        float scale) {
+        float scale,
+        const float* bias,
+        const int* order) {
 #if __CUDA_ARCH__ >= 800
         const int warp        = threadIdx.y;
         const int lane        = threadIdx.x;
@@ -294,36 +307,51 @@ namespace sd_cuda {
         __shared__ nv_bfloat16 probabilities[SOL_BLOCK * SOL_BLOCK];
         __shared__ float score_sums[4][SOL_BLOCK];
         __shared__ int exact[SOL_BLOCK];
-        const float threshold = thresholds[size_t(blockIdx.y) * blocks + blockIdx.x];
+        const float threshold = WEIGHTED ? 0.f : thresholds[size_t(blockIdx.y) * blocks + blockIdx.x];
         for (int group = 0; group < blocks; group += SOL_BLOCK) {
+            if constexpr (WEIGHTED) {
+                const int remaining = min(SOL_BLOCK, blocks - group);
+                const uint32_t lo   = route[group / 32];
+                const uint32_t hi   = remaining > 32 ? route[group / 32 + 1] : 0;
+                const uint64_t bits = uint64_t(lo) | (uint64_t(hi) << 32);
+                if (bits == (UINT64_MAX >> (SOL_BLOCK - remaining)))
+                    continue;
+                if (tid < SOL_BLOCK)
+                    exact[tid] = (bits >> tid) & 1;
+                __syncthreads();
+            }
             SolTile scores[8];
             sol_scores(qt, kc + (size_t(blockIdx.y) * padded_blocks + group) * SOL_DIM, scores, scale);
+            if constexpr (!WEIGHTED) {
 #pragma unroll
-            for (int n = 0; n < 8; ++n) {
+                for (int n = 0; n < 8; ++n) {
 #pragma unroll
-                for (int column = 0; column < 2; ++column) {
-                    float sum = scores[n].x[column] + scores[n].x[column + 2];
-                    sum += __shfl_xor_sync(0xffffffff, sum, 4);
-                    sum += __shfl_xor_sync(0xffffffff, sum, 8);
-                    sum += __shfl_xor_sync(0xffffffff, sum, 16);
-                    if (lane < 4) {
-                        score_sums[warp][n * 8 + 2 * lane + column] = sum;
+                    for (int column = 0; column < 2; ++column) {
+                        float sum = scores[n].x[column] + scores[n].x[column + 2];
+                        sum += __shfl_xor_sync(0xffffffff, sum, 4);
+                        sum += __shfl_xor_sync(0xffffffff, sum, 8);
+                        sum += __shfl_xor_sync(0xffffffff, sum, 16);
+                        if (lane < 4) {
+                            score_sums[warp][n * 8 + 2 * lane + column] = sum;
+                        }
                     }
                 }
+                __syncthreads();
+                if (tid < SOL_BLOCK) {
+                    const int block     = group + tid;
+                    const float score   = (score_sums[0][tid] + score_sums[1][tid] + score_sums[2][tid] + score_sums[3][tid]) / q_len;
+                    const bool selected = block < blocks && (block < exact_prefix_blocks || score > threshold || abs(int(blockIdx.x) - block) <= 1);
+                    exact[tid]          = selected;
+                    const auto bits     = __ballot_sync(0xffffffff, selected);
+                    if (lane == 0 && block < blocks)
+                        route[block / 32] = bits;
+                }
+                __syncthreads();
             }
-            __syncthreads();
-            if (tid < SOL_BLOCK) {
-                const int block     = group + tid;
-                const float score   = (score_sums[0][tid] + score_sums[1][tid] + score_sums[2][tid] + score_sums[3][tid]) / q_len;
-                const bool selected = block < blocks && (block < exact_prefix_blocks || score > threshold || abs(int(blockIdx.x) - block) <= 1);
-                exact[tid]          = selected;
-                const auto bits     = __ballot_sync(0xffffffff, selected);
-                if (lane == 0 && block < blocks)
-                    route[block / 32] = bits;
-            }
-            __syncthreads();
-            sol_update_proxy(scores, output, row_max, row_sum, probabilities + warp * 16 * SOL_BLOCK,
-                             vc + size_t(blockIdx.y) * padded_blocks * SOL_DIM + group, padded_blocks, group, length, exact);
+            const float* group_bias = WEIGHTED ? bias + size_t(blockIdx.y) * padded_blocks + group : nullptr;
+            sol_update_proxy<WEIGHTED>(scores, output, row_max, row_sum, probabilities + warp * 16 * SOL_BLOCK,
+                                       vc + size_t(blockIdx.y) * padded_blocks * SOL_DIM + group,
+                                       padded_blocks, group, length, exact, group_bias);
             __syncthreads();
         }
         const int head  = blockIdx.y % heads;
@@ -346,7 +374,8 @@ namespace sd_cuda {
                 const int token = q_start + warp * 16 + SolTile::get_i(i);
                 if (token < length) {
                     const int channel = n * 8 + SolTile::get_j(i);
-                    dst[((size_t(batch) * length + token) * heads + head) * SOL_DIM + channel] =
+                    const int row     = WEIGHTED ? order[size_t(blockIdx.y) * length + token] : token;
+                    dst[((size_t(batch) * length + row) * heads + head) * SOL_DIM + channel] =
                         output[n].x[i] * inv_sum[i / 2];
                 }
             }
@@ -356,10 +385,7 @@ namespace sd_cuda {
 #endif
     }
 
-    static bool sol_supports(ggml_backend_dev_t, const ggml_tensor* op, void*) {
-        SDSolAttentionParams params;
-        if (!sd_ggml_sol_attn_describe(op, &params))
-            return false;
+    static bool sparse_attention_supports(const ggml_tensor* op) {
         const auto* q              = op->src[0];
         const int64_t planes       = q->ne[2] * q->ne[3];
         const int64_t tokens       = GGML_PAD(q->ne[1], SOL_BLOCK);
@@ -370,6 +396,11 @@ namespace sd_cuda {
             if (reinterpret_cast<uintptr_t>(tensor->data) & 3)
                 return false;
         return !(reinterpret_cast<uintptr_t>(op->data) & 3);
+    }
+
+    static bool sol_supports(ggml_backend_dev_t, const ggml_tensor* op, void*) {
+        SDSolAttentionParams params;
+        return sd_ggml_sol_attn_describe(op, &params) && sparse_attention_supports(op);
     }
 
     static ggml_status sol_prepare(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* workspace, void*) {
@@ -406,16 +437,18 @@ namespace sd_cuda {
         int8.routed_tiles             = routes;
         int8.proxy_log_norm           = proxy_log_norm;
         const auto* k_mean            = reinterpret_cast<const float*>(data + work.int8.k_mean);
-        sol_pack_query<<<dim3(work.tokens / 8, batch_heads), 256, 0, stream>>>(p.q, qb, k_mean, proxy_log_norm, p.lq, work.tokens, p.hq, scale);
+        sol_pack_query<><<<dim3(work.tokens / 8, batch_heads), 256, 0, stream>>>(p.q, qb, k_mean, proxy_log_norm, p.lq, work.tokens, p.hq, scale);
         sol_summaries<<<dim3(work.padded_blocks, batch_heads), SOL_DIM, 0, stream>>>(qb, p.k, p.v, kc, vc, qm, p.lq, work.tokens, work.padded_blocks, p.hq);
         sol_statistics<<<batch_heads, SOL_DIM, 0, stream>>>(kc, stats, work.blocks, work.padded_blocks);
         sol_thresholds<<<dim3(work.blocks, batch_heads), SOL_DIM, 0, stream>>>(qm, stats, threshold, work.blocks, scale, params.tau);
-        sol_route<<<dim3(work.blocks, batch_heads), dim3(32, 4), 0, stream>>>(qb, kc, vc, threshold, p.out, routes, proxy_log_norm,
-                                                                              p.lq, work.tokens, work.padded_blocks, p.hq, exact_prefix_blocks, scale);
+        sol_route<><<<dim3(work.blocks, batch_heads), dim3(32, 4), 0, stream>>>(qb, kc, vc, threshold, p.out, routes, proxy_log_norm,
+                                                                                p.lq, work.tokens, work.padded_blocks, p.hq, exact_prefix_blocks, scale, nullptr, nullptr);
         if (!sage::launch_int8_kernel<SOL_DIM, SOL_BLOCK, sageattention::Int8MaskMode::kNone, true>(stream, int8, p.lq, p.hq, p.batch))
             return GGML_STATUS_FAILED;
         return cudaGetLastError() == cudaSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
+
+#include "spark_attention.cuh"
 
     void register_sol_attention(ggml_backend_dev_t device) {
         const auto info = cuda_device_info(device);
@@ -427,7 +460,7 @@ namespace sd_cuda {
         if (cudaGetDeviceProperties(&properties, info.device) != cudaSuccess || properties.major < 8 ||
             cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(info.device) != cudaSuccess)
             return;
-        const auto error = cudaFuncGetAttributes(&attributes, sol_route);
+        const auto error = cudaFuncGetAttributes(&attributes, sol_route<false>);
         if (cudaSetDevice(previous) != cudaSuccess || error != cudaSuccess ||
             std::min(attributes.binaryVersion, attributes.ptxVersion) < 80)
             return;
@@ -441,6 +474,13 @@ namespace sd_cuda {
         desc.prepare              = sol_prepare;
         desc.execute              = sol_execute;
         desc.destroy              = sol_destroy;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+
+        desc.name      = "sd.spark_attn.cuda.v1";
+        desc.custom_op = sd_ggml_spark_attn_op();
+        desc.supports  = spark_supports;
+        desc.prepare   = spark_prepare;
+        desc.execute   = spark_execute;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
     }
 

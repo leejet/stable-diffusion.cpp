@@ -42,8 +42,10 @@ namespace sd::dgl {
         std::map<ResourceKey, Resource> resources;
         uint64_t resource_epoch = 0;
         const bool keep_resources;
-        bool batched_cfg    = true;
-        bool embed_metadata = true;
+        bool batched_cfg        = true;
+        bool embed_metadata     = true;
+        bool log_execution_time = true;
+        bool dry_run            = false;
 
         explicit Context(bool keep_resources = true);
         void set(const std::string& key, const std::string& value);

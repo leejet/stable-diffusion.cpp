@@ -9,6 +9,7 @@ FLUX.3 Image Klein uses a FLUX.3 diffusion transformer, the FLUX.2 VAE, and Qwen
 | FLUX.3 Image Klein | [Safetensors](https://huggingface.co/black-forest-labs/flux-3-image-klein/tree/main)<br>[GGUF](https://huggingface.co/leejet/flux-3-image-klein-GGUF/tree/main) | `--diffusion-model` | Choose matching variant |
 | FLUX.3 Image Klein Base | [Safetensors](https://huggingface.co/black-forest-labs/flux-3-image-klein-base/tree/main)<br>[GGUF](https://huggingface.co/leejet/flux-3-image-klein-base-GGUF/tree/main) | `--diffusion-model` | Choose matching variant |
 | vae | [Safetensors](https://huggingface.co/black-forest-labs/FLUX.2-dev/tree/main)<br>The `ae.safetensors` included with FLUX.3 can also be used. | `--vae` | Use matching VAE |
+| Tiny autoencoder (TAEF2 / tiny Klein 3) | [TAESD guide](taesd.md) | `--taesd` | Alternative to `--vae`; lower memory, possible quality tradeoff |
 | Qwen3-VL 4B | [Safetensors](https://huggingface.co/Comfy-Org/Krea-2/tree/main/text_encoders)<br>[GGUF](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/tree/main) | `--llm` | Use matching text encoder |
 
 Use the root `model.safetensors` for the diffusion model.
@@ -36,7 +37,7 @@ Select optional components when required by your checkpoint or task.
 | Example | Description |
 | --- | --- |
 | [Klein: text to image](../../dgl-templates/flux3/flux3-image-klein-txt2img.dgl) | Distilled checkpoint. |
-| [Klein: image editing](../../dgl-templates/flux3/flux3-image-klein-edit.dgl) | Edit a reference image. |
+| [Klein: image editing](../../dgl-templates/flux3/flux3-image-klein-edit.dgl) | Edit with up to 10 reference images. |
 | [Klein Base: text to image](../../dgl-templates/flux3/flux3-image-klein-base-txt2img.dgl) | Base checkpoint. |
 
 #### Run a script

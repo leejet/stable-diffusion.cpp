@@ -1,0 +1,28 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer Latent {
+    float latent[];
+};
+layout(binding = 1) writeonly buffer Tile {
+    float tile[];
+};
+layout(push_constant) uniform Params {
+    uint width, height, frames;
+    uint tile_w, tile_h, tile_frames;
+    uint left, top, start;
+    uint input_offset, output_offset;
+}
+p;
+
+void main() {
+    uint i     = gl_GlobalInvocationID.x;
+    uint plane = gl_GlobalInvocationID.y;
+    uint area  = p.tile_w * p.tile_h;
+    if (i >= area)
+        return;
+    uint x                                   = (p.left + i % p.tile_w) % p.width;
+    uint y                                   = (p.top + i / p.tile_w) % p.height;
+    uint t                                   = plane / p.tile_frames * p.frames + p.start + plane % p.tile_frames;
+    tile[p.output_offset + plane * area + i] = latent[p.input_offset + (t * p.height + y) * p.width + x];
+}

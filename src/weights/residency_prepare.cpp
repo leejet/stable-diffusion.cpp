@@ -17,7 +17,20 @@
 // so the flow and its intermediate state stay inside Residency; the merge itself is supplied.
 
 namespace sd::weights {
-    AllocStatus Residency::prepare(const std::vector<ggml_tensor*>& tensors) {
+    bool Residency::weights_ready(const std::vector<ggml_tensor*>& tensors) const {
+        std::vector<TensorState*> states;
+        return resolve(tensors, states) && std::all_of(states.begin(), states.end(), [&](const TensorState* state) {
+            return ready_for_compute(*state) && !merge_pending(*state);
+        });
+    }
+
+    AllocStatus Residency::prepare(const std::vector<ggml_tensor*>& tensors, bool prefetch_upload) {
+        struct UploadScope {
+            bool& enabled;
+            bool saved;
+            ~UploadScope() { enabled = saved; }
+        } scope{prefetch_upload_, prefetch_upload_};
+        prefetch_upload_ = prefetch_upload;
         const auto merge = merges_();
         return prepare(tensors, *merge);
     }
@@ -37,6 +50,7 @@ namespace sd::weights {
         if (states.empty())
             return AllocStatus::Success;
 
+        prefetcher_.activate_model(states);
         std::map<ggml_backend_t, std::vector<TensorState*>> by_compute;
         for (auto* state : states) {
             if (state->compute_backend && !sd_backend_is_cpu(state->compute_backend))
@@ -55,6 +69,7 @@ namespace sd::weights {
         // Merged copies are as large as their originals, so when the copies do not fit, merging in
         // batches would not fit at the end either.
         const auto copies = ensure_copies_releasing_read_ahead(states, devices);
+        prefetcher_.release_loaded_model_batches();
         if (copies != AllocStatus::Success)
             return copies;
         return merge_loras(states, merger);
@@ -92,10 +107,7 @@ namespace sd::weights {
     }
 
     AllocStatus Residency::merge_loras(const std::vector<TensorState*>& states, LoraMerge& merger) {
-        const auto commit   = [this](const std::vector<TensorState*>& written) { commit_merged(written); };
-        const MergeFn merge = [&](const std::vector<TensorState*>& request, bool& capacity_failure, std::string& capacity_error) {
-            return merger.merge(pending_merges(request), commit, capacity_failure, capacity_error);
-        };
+        const auto commit = [this](const std::vector<TensorState*>& written) { commit_merged(written); };
 
         // Merge pending LoRA versions, then commit them on the copies written. The merge leases the
         // request's weights, so its own reclaim cannot release them. The leases pass to the caller only
@@ -119,7 +131,10 @@ namespace sd::weights {
 #endif
         bool capacity_failure = false;
         std::string capacity_error;
-        bool merged = merge(states, capacity_failure, capacity_error);
+        const auto merge = [&] {
+            return merger.merge(pending_merges(states), commit, true, capacity_failure, capacity_error);
+        };
+        bool merged = merge();
 #ifndef NDEBUG
         // Leased weights survive the merge's own reclaim.
         for (size_t i = 0; merged && i < states.size(); ++i)
@@ -141,7 +156,7 @@ namespace sd::weights {
                 } restore{*this, yielding, use_epoch};
                 capacity_failure = false;
                 capacity_error.clear();
-                merged = merge(states, capacity_failure, capacity_error);
+                merged = merge();
                 if (merged) {
                     const auto restored = ensure_copies(states);
                     if (restored != AllocStatus::Success) {
@@ -158,7 +173,8 @@ namespace sd::weights {
             abandon_merge(states);
             const MergeFn merge_fresh = [&](const auto& batch, bool& failed, std::string& error) {
                 merger.restart();
-                return merge(batch, failed, error);
+                const auto units = pending_merges(batch);
+                return merger.merge(units, commit, units.size() > 1, failed, error);
             };
             const auto status = merge_in_batches(states, merge_fresh, merger.batch_bytes());
             if (status != AllocStatus::Success)

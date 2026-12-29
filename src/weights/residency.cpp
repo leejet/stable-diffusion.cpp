@@ -491,7 +491,10 @@ namespace sd::weights {
 
         struct HostBlock {
             BackendBuffer buffer{nullptr, ggml_backend_buffer_free};
+            HostPin pin;
             std::vector<CachedLoraWeight> weights;
+
+            ~HostBlock() { pin.wait_upload(); }
         };
         auto host = std::make_shared<HostBlock>();
         host->weights.resize(states.size());
@@ -500,11 +503,12 @@ namespace sd::weights {
             auto& weight           = host->weights[i];
             weight.compute_backend = states[i]->compute_backend;
             weight.lora_epoch      = states[i]->applied_epoch();
+            weight.pin             = &host->pin;
             copies.emplace_back(states[i]->tensor, &weight.tensor);
         }
-        // Pinned like offloaded weights, so segment prefetch uploads the cache asynchronously.
         auto host_buft = ggml_backend_cpu_buffer_type();
-        if (auto device = ggml_backend_get_device(block.compute_backend); device && !sd_backend_is_amd_vulkan(device)) {
+        if (auto device = ggml_backend_get_device(block.compute_backend);
+            device && !sd_backend_is_amd_vulkan(device) && !sd_backend_uses_host_registration(block.compute_backend)) {
             if (auto pinned = sd_backend_dev_host_buffer_type(device))
                 host_buft = pinned;
         }
@@ -550,7 +554,9 @@ namespace sd::weights {
         for (auto* state : candidates)
             by_home[state->params_backend()].push_back(state);
         const ReclaimScope scope{&resources, next_use};
-        size_t host_left = 0;
+        // Rechecking capacity after reclaim must still exclude placements not allocated yet.
+        size_t host_planned = 0;
+        size_t host_left    = 0;
         if (!fits_host_capacity(0, true, 0, host_left))
             host_left = 0;
         for (auto& [home, group] : by_home) {
@@ -567,12 +573,17 @@ namespace sd::weights {
                 const auto buft   = host ? params_buffer_type_for(*state, host) : nullptr;
                 const bool ram    = buft && ggml_backend_buft_is_host(buft);
                 const size_t size = ram ? GGML_PAD(ggml_backend_buft_get_alloc_size(buft, state->tensor), ggml_backend_buft_get_alignment(buft)) : 0;
+                while (ram && size > host_left && prefetcher_.reclaim_model()) {
+                    fits_host_capacity(host_planned, true, 0, host_left);
+                    host_left -= std::min(host_planned, host_left);
+                }
                 // A compute device without support for the weight's op reads it from RAM, as
                 // params_buffer_type_for() would place it, so it cannot read the model file directly.
                 const bool supported = device_supports_param_op(ggml_backend_get_device(state->compute_backend), state->tensor,
                                                                 state->usage_op, ggml_backend_get_default_buffer_type(state->compute_backend));
                 if (ram && (size <= host_left || !supported)) {
                     host_left -= std::min(size, host_left);
+                    host_planned += std::min(size, SIZE_MAX - host_planned);
                     store_.move_to(*state, host);
                 } else if (!supported) {
                     continue;
@@ -678,6 +689,13 @@ namespace sd::weights {
                 backend_limit = MAX_WEIGHT_BLOCK_BYTES;
             }
 
+            if (prefetch_upload_ && !ggml_backend_buft_is_host(staging_buft) &&
+                std::all_of(target_states.begin(), target_states.end(), [](const auto* state) {
+                    return state->param_source() == ParamSource::Backend && sd_backend_is_cpu(state->params_backend());
+                })) {
+                prefetch_upload_ = false;
+                prefetch_next_model();
+            }
             const int64_t t0     = ggml_time_ms();
             size_t staged_bytes  = 0;
             size_t staged_blocks = 0;
@@ -745,15 +763,21 @@ namespace sd::weights {
                 std::vector<uint64_t> epochs;
                 epochs.reserve(block->staged_tensors.size());
                 for (const auto& [state, destination] : block->staged_tensors) {
-                    if (const auto* cached = reusable_lora_weight(*state)) {
-                        load.copy(cached->tensor, *destination);
-                        epochs.push_back(cached->lora_epoch);
-                    } else if (state->param_source() == ParamSource::ModelFile) {
+                    const auto* cached = reusable_lora_weight(*state);
+                    if (!cached && state->param_source() == ParamSource::ModelFile) {
                         load.read(read_target(*state, destination), prefetcher_.host_copy(*state));
                         epochs.push_back(UINT64_MAX);
                     } else {
-                        load.copy(*state->tensor, *destination);
-                        epochs.push_back(state->storage_epoch());
+                        const auto& source = cached ? cached->tensor : *state->tensor;
+                        auto* pin = state->host_pin(cached);
+                        if (pin)
+                            pin_host(*state, source.buffer, *pin);
+                        if (pin && pin->registered_for(compute_backend) &&
+                            WeightTransfer::submit_registered(compute_backend, source, *destination, false))
+                            ggml_backend_synchronize(compute_backend);
+                        else
+                            load.copy(source, *destination);
+                        epochs.push_back(cached ? cached->lora_epoch : state->storage_epoch());
                     }
                 }
                 if (!load.run())
@@ -1021,7 +1045,7 @@ namespace sd::weights {
                 .push_back(state);
         }
         size_t host_left = 0;
-        if (host_bytes > 0 && !fits_host_capacity_after_prefetch_reclaim(host_bytes, true, 0, host_left)) {
+        if (host_bytes > 0 && !make_room_for_host_weights(host_bytes, host_left)) {
             // Reserve RAM for tensors the compute device cannot read directly from a device buffer.
             std::unordered_set<const ggml_tensor*> view_bases;
             for (auto* state : required_states) {
@@ -1075,6 +1099,9 @@ namespace sd::weights {
             const std::vector<TensorState*>& states = pair.second;
             size_t alignment                        = ggml_backend_buft_get_alignment(params_buft);
             size_t max_size                         = ggml_backend_buft_get_max_size(params_buft);
+            if (params_buft == ggml_backend_cpu_buffer_type() && !states.empty() &&
+                sd_backend_uses_host_registration(states.front()->compute_backend))
+                max_size = HOST_WEIGHT_BLOCK_BYTES;
             if (!ggml_backend_buft_is_host(params_buft) &&
                 (max_size == 0 || max_size > MAX_WEIGHT_BLOCK_BYTES)) {
                 max_size = MAX_WEIGHT_BLOCK_BYTES;
@@ -1233,7 +1260,8 @@ namespace sd::weights {
             sd_backend_is_cpu(params_backend)) {
             // Keeping offloaded weights in Vulkan host buffers can exhaust AMD's GTT.
             ggml_backend_dev_t compute_dev = ggml_backend_get_device(state.compute_backend);
-            if (compute_dev != nullptr && !sd_backend_is_amd_vulkan(compute_dev)) {
+            if (compute_dev != nullptr && !sd_backend_is_amd_vulkan(compute_dev) &&
+                !sd_backend_uses_host_registration(state.compute_backend)) {
                 params_buft = sd_backend_dev_host_buffer_type(compute_dev);
             }
         } else if (params_backend == state.compute_backend) {
@@ -1278,6 +1306,18 @@ namespace sd::weights {
                 return current;
         }
         return nullptr;
+    }
+
+    std::string Residency::weights_key(ggml_tensor* tensor) const {
+        auto* param = resolve_param_tensor(tensor);
+        if (param == nullptr)
+            return {};
+        const auto* state = store_.tensor_index().at(param);
+        if (state->resource == nullptr)
+            return {};
+        if (state->component != ModelComponent::LoRA && !state->resource->shared_weights_key_.empty())
+            return state->resource->shared_weights_key_;
+        return "#" + std::to_string(state->resource->id);
     }
 
     bool Residency::resolve(const std::vector<ggml_tensor*>& tensors,
@@ -1423,6 +1463,37 @@ namespace sd::weights {
             }
             store_.release_lease(*state);
         }
+    }
+
+    bool Residency::release_after(const std::vector<ggml_tensor*>& tensors, ggml_backend_t backend,
+                                  const std::shared_ptr<ggml_backend_event>& event) {
+        std::vector<TensorState*> states;
+        if (!resolve(tensors, states))
+            return false;
+        for (const auto* state : states) {
+            const auto epoch = state->applied_epoch();
+            if (state->resource->applying_loras_ || (epoch != UINT64_MAX && epoch != state->resource->current_lora_epoch_))
+                return false;
+            if (const auto* copy = state->compute_copy()) {
+                if (copy->compute_backend != backend)
+                    return false;
+                continue;
+            }
+            const auto* storage = state->storage_copy();
+            if (!storage || !storage->buffer || storage->shared || state->params_backend() != backend ||
+                state->compute_backend != backend || state->split_buffer_type || ggml_backend_buffer_is_host(storage->buffer))
+                return false;
+        }
+        // Only the last read on this stream matters. Exact-size handoffs wait
+        // on the upload stream, all other releases wait before freeing storage.
+        for (const auto* state : states) {
+            if (const auto* copy = state->compute_copy())
+                copy->last_use = event;
+            else
+                state->storage_copy()->last_use = event;
+        }
+        finish_compute_backend_usage(states);
+        return true;
     }
 
     void Residency::release(const std::vector<ggml_tensor*>& tensors) {

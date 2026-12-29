@@ -1,0 +1,25 @@
+#version 450
+
+#extension GL_GOOGLE_include_directive : require
+#include "sage_quant.glsl"
+
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer Partial {
+    float partial[];
+};
+layout(binding = 1) writeonly buffer Mean {
+    float means[];
+};
+layout(push_constant) uniform Parameters {
+    uint tokens;
+}
+pc;
+
+void main() {
+    const uint plane   = gl_WorkGroupID.y;
+    const uint channel = gl_LocalInvocationIndex;
+    precise float sum  = 0.0;
+    for (uint i = 0; i < 8; ++i)
+        sum += partial[(plane * 8 + i) * 128 + channel];
+    means[plane * 128 + channel] = quant_ratio(sum, float(pc.tokens));
+}

@@ -13,6 +13,7 @@ for f in src/*.cpp src/*.h src/*.hpp \
          src/core/metal/*.mm src/core/metal/*.metal \
          src/core/cuda/*.cu src/core/cuda/*.cuh src/core/cuda/*.h \
          src/core/cuda/sageattention/*.cuh \
+         src/core/cuda/sageattention/hip/*.cuh \
          src/core/probe/*.cpp src/core/probe/*.h \
          src/core/vulkan/*.cpp src/core/vulkan/*.h src/core/vulkan/shaders/*.comp \
          src/extensions/*.cpp src/extensions/*.h src/extensions/*.hpp \

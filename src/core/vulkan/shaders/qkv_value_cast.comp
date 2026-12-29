@@ -1,0 +1,27 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer X {
+    float data_x[];
+};
+layout(binding = 1) writeonly buffer D {
+    float16_t data_d[];
+};
+layout(push_constant) uniform Parameters {
+    uint tokens, total, stride, x_offset, dst_offset;
+    float scale;
+}
+p;
+
+void main() {
+    const uint head = gl_WorkGroupID.x;
+    const uint col  = gl_LocalInvocationID.x;
+    for (uint token = gl_WorkGroupID.y; token < p.tokens; token += gl_NumWorkGroups.y) {
+        const uint src = p.x_offset + token * p.stride + head * 128 + col;
+        const uint dst = p.dst_offset + (head * p.total + token) * 128 + col;
+        data_d[dst]    = float16_t(data_x[src] * p.scale + 0.0);
+    }
+}

@@ -9,6 +9,7 @@ add_executable(${TARGET}
     dgl.cpp
     dgl_args.cpp
     media_input.cpp
+    metadata_report.cpp
 )
 if(APPLE)
     sd_set_macos_rpaths(${TARGET})

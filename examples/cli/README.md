@@ -47,6 +47,19 @@ equivalent to `--log-level verbose`. If repeated, the last logging option wins.
 Native image/video generation and upscaling print the translated DGL program
 before execution at debug level (`--log-level debug`).
 
+Use `--dry-run` with `img_gen`, `vid_gen`, `upscale` or a DGL script to
+estimate memory before inference. From the build directory on Linux or macOS,
+run `./bin/sd-cli -m model.safetensors -p "a cat" -W 768 -H 768 --dry-run`.
+The default log shows each component's backend, weight size, peak compute
+memory and reserve. This works on CPU and single GPUs, including with
+`--auto-fit off`. Image batches measure the first image.
+
+The command needs local model files and inputs. It builds graphs and runs
+preprocessing, skips model inference, previews and output files, and exits
+with a nonzero status if the dry run fails. Memory figures are estimates.
+See [backend and memory planning](../../docs/guides/backend.md#automatic-placement---auto-fit-onoff)
+for how auto-fit uses them.
+
 Run a [DGL program](../../docs/dgl.md) with `sd-cli -M dgl --script program.dgl`.
 DGL mode accepts the same logging options and sends logs to stderr.
 
@@ -77,6 +90,16 @@ for a dictionary. Lists and dictionaries are replaced in full. Unknown and
 duplicate variable names are errors. `--check` validates the script with the
 same overrides used for execution.
 
+Scripts can also declare parameters in `fn main(...)`, such as Web UI form
+scripts with file uploads. Pass each parameter once with `--dgl-input`. Use
+`NAME=TEXT` for a string and `NAME=@PATH` for a file's bytes. Write `NAME=@@TEXT`
+to pass a string that starts with `@`. Missing, unknown, and duplicate inputs
+are errors. `--check` validates the script with the same inputs.
+
+```sh
+sd-cli -M dgl --script dgl/edit-upload.dgl --dgl-input reference=@input/photo.png --dgl-arg 'prompt=make it a watercolor painting'
+```
+
 Weight loading displays a progress bar with transfer speed; sampling displays
 its step progress. Context progress callbacks remain active during loading.
 `--run-once on|off` controls model release after last use and defaults to `on`.
@@ -84,10 +107,12 @@ Image and video generation release each model after its last use as well,
 except for image batches (`-b` greater than 1), which keep models loaded across
 the batch.
 
-`--attn-type auto|flash|sage|int8|sol|off` defaults to `auto`, selecting flash
-attention for each compute backend during context creation. `sage` and `int8`
-(alias `i8`) use CUDA quantized attention in the diffusion model. `sol` enables
-Sol-Attn on compatible diffusion layers. See
+`--attn-type auto|flash|sage|sage1|sage2|sage2++|sage3|int8|sol|spark|off` defaults to `auto`, selecting flash
+attention for each compute backend during context creation. All SageAttention modes and `int8`
+(alias `i8`) use quantized attention in the diffusion model. `sol` enables
+Sol-Attn on compatible diffusion layers. See the
+[performance guide](../../docs/guides/performance.md#quantized-and-sparse-attention)
+for `spark`, SageAttention and `int8` requirements and
 [Backend selection](../../docs/guides/backend.md#attention-type---attn-type) for
 probing behavior and the aliases `--flash-attn`, `--sage-attn`, `--fa`, and
 `--diffusion-fa`. Use module assignments such as `--attn-type auto,te=off,vae=flash`
@@ -194,8 +219,13 @@ environment to a [Hugging Face access token](https://huggingface.co/docs/hub/en/
 with read access to the repository. Use a `https://huggingface.co/` download URL.
 The token is sent to that HTTPS origin only.
 
-Set `--download-threads N` to control concurrency. Rerun the command to resume
-an interrupted download when the remote server supports byte ranges. Set
+Files download one at a time, and `--download-threads N` sets the number of
+connections for each file. A dropped connection resumes
+from the saved bytes. After two consecutive retries that save no new data, the
+download fails. Rerun the command to resume an interrupted download when the
+remote server supports byte ranges. Partial
+downloads are kept in a `.dgl-download-cache` directory next to the target,
+which is removed once it no longer holds any partial download. Set
 `HTTPS_PROXY` to an HTTP proxy URL such as `http://localhost:8080`, and use
 `NO_PROXY` for direct connections. Both variables accept lowercase spellings.
 Use `SSL_CERT_FILE` to specify a custom CA bundle.

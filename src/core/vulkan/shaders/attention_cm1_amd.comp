@@ -1,0 +1,284 @@
+#version 460
+
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "wmma_layout.h"
+
+#include "wmma_probability.glsl"
+
+layout(local_size_x = ATTN_THREADS, local_size_x_id = 7) in;
+layout(constant_id = 8) const uint STAGED       = 0;
+layout(constant_id = 0) const uint DIM          = 128;
+layout(constant_id = 1) const uint KEYS         = 64;
+layout(constant_id = 2) const uint INPUT_LAYOUT = PACKED_B;
+layout(constant_id = 3) const uint ACC_LAYOUT   = PACKED_C;
+layout(constant_id = 4) const bool MASKED       = false;
+layout(constant_id = 5) const bool DIRECT       = false;
+
+const uint CHANNEL_TILES = (DIM + WMMA_EDGE - 1) / WMMA_EDGE;
+const uint KEY_TILES     = KEYS / WMMA_EDGE;
+const uint STRIDE        = CHANNEL_TILES * VECTORS_PER_ROW + LDS_PAD_VECTORS;
+const bool REPLICATED    = INPUT_LAYOUT == REPLICATED_B;
+const bool TILED_KV      = DIRECT && !REPLICATED;
+const bool INPUT_ODD     = INPUT_LAYOUT == INTERLEAVED_B;
+const bool ACC_ODD       = ACC_LAYOUT == INTERLEAVED_C;
+layout(binding = 0, std430) readonly buffer Q {
+    vec4 q[];
+};
+layout(binding = 1, std430) readonly buffer K {
+    uvec4 k[];
+};
+// A 52-channel F16 row starts on an 8-byte boundary.
+layout(binding = 1, std430) readonly buffer K4 {
+    uvec2 k4[];
+};
+layout(binding = 2, std430) readonly buffer Packed {
+    uvec4 packed_v[];
+};
+layout(constant_id = 6) const uint OUTPUT_TYPE = 0;
+#include "attention_output.glsl"
+layout(binding = 4, std430) readonly buffer Mask {
+    float16_t mask[];
+};
+#include "attention_params.h"
+layout(push_constant) uniform PushConstants {
+    Parameters p;
+};
+
+#define A coopmat<float16_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseA>
+#define B coopmat<float16_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseB>
+#define C coopmat<float, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator>
+
+// An extra 16 bytes per key spread the cooperative loads across LDS banks.
+const uint QUERY_ROWS = gl_WorkGroupSize.x / PARTS32;
+// Interleave independent channel pairs when Q spills into shared memory.
+const uint CHANNEL_GROUP = STAGED == 0 ? 1 : 2 - CHANNEL_TILES % 2;
+const uint KEEP          = CHANNEL_TILES - STAGED;
+const uint Q_STRIDE      = VECTORS_PER_ROW * STAGED + LDS_PAD_VECTORS;
+const uint Q_BASE        = DIRECT ? 0 : KEYS * STRIDE;
+shared uvec4 key_tile[STAGED != 0 ? Q_BASE + QUERY_ROWS * Q_STRIDE : (DIRECT ? 1 : KEYS * STRIDE)];
+
+void load_fragment(out A fragment, uvec4 data) {
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        const f16vec2 pair  = unpackFloat2x16(data[i]);
+        fragment[2 * i]     = pair.x;
+        fragment[2 * i + 1] = pair.y;
+    }
+}
+
+void main() {
+    const uint lane    = gl_SubgroupInvocationID;
+    const uint part    = lane / WMMA_EDGE;
+    const uint first   = ACC_ODD ? part : part * FRAGMENT32;
+    const uint step    = ACC_ODD ? 2 : 1;
+    const uint row     = gl_WorkGroupID.x * QUERY_ROWS + gl_SubgroupID * WMMA_EDGE + lane % WMMA_EDGE;
+    const uint head    = gl_WorkGroupID.y;
+    const uint kv_head = head / p.queries_per_kv;
+    const uint kv      = packed_plane(kv_head, gl_NumWorkGroups.y / p.queries_per_kv);
+    const uint peer    = lane ^ WMMA_EDGE;
+    const uint qbase   = input_row(p.q, head, min(row, p.queries - 1)) / VECTOR_COMPONENTS;
+    B query[KEEP == 0 ? 1 : KEEP];
+    C result[CHANNEL_TILES];
+    [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
+        result[d] = C(0);
+    }
+    // Each half-wave writes eight consecutive channels, even for replicated inputs.
+    [[unroll]] for (uint d = 0; d < STAGED; ++d) {
+        const vec4 lo  = q[qbase + (KEEP + d) * (WMMA_EDGE / VECTOR_COMPONENTS) + part * (FRAGMENT32 / VECTOR_COMPONENTS)];
+        const vec4 hi  = q[qbase + (KEEP + d) * (WMMA_EDGE / VECTOR_COMPONENTS) + part * (FRAGMENT32 / VECTOR_COMPONENTS) + 1];
+        const uint idx = Q_BASE + (row % QUERY_ROWS) * Q_STRIDE + d * VECTORS_PER_ROW + part;
+        key_tile[idx]  = uvec4(packFloat2x16(f16vec2(lo.xy)), packFloat2x16(f16vec2(lo.zw)),
+                               packFloat2x16(f16vec2(hi.xy)), packFloat2x16(f16vec2(hi.zw)));
+    }
+    if (STAGED != 0 && DIRECT)
+        barrier();
+    [[unroll]] for (uint d = 0; d < KEEP; ++d) {
+        query[d] = B(0);
+        if (TILED_KV && !INPUT_ODD) {
+            // Keep pairs packed across the key loop instead of rebuilding the WMMA operand per tile.
+            const vec4 lo    = q[qbase + d * 4 + part * 2];
+            const vec4 hi    = q[qbase + d * 4 + part * 2 + 1];
+            const uvec4 data = uvec4(packFloat2x16(f16vec2(lo.xy)), packFloat2x16(f16vec2(lo.zw)),
+                                     packFloat2x16(f16vec2(hi.xy)), packFloat2x16(f16vec2(hi.zw)));
+            [[unroll]] for (int i = 0; i < 4; ++i) {
+                const f16vec2 pair  = unpackFloat2x16(data[i]);
+                query[d][2 * i]     = pair.x;
+                query[d][2 * i + 1] = pair.y;
+            }
+        } else {
+            [[unroll]] for (int i = 0; i < query[d].length(); ++i) {
+                const uint channel = REPLICATED ? uint(i) : INPUT_ODD ? part + 2 * i
+                                                                      : part * FRAGMENT32 + i;
+                if (d * WMMA_EDGE + channel < DIM)
+                    query[d][i] = float16_t(q[qbase + d * 4 + channel / 4][channel % 4]);
+            }
+        }
+    }
+
+    const uint mask_base = MASKED ? (((gl_WorkGroupID.z % p.mask_batches) * p.mask_heads + head % p.mask_heads) * p.mask_stride + min(row, p.queries - 1)) * p.keys : 0;
+    // A finite initial maximum keeps an entirely masked first tile at zero probability.
+    float maximum = MASKED ? -3.402823466e38 : -1.0 / 0.0;
+    float sum     = 0.0;
+    for (uint base = 0; base < p.keys; base += KEYS) {
+        const uint vbase         = (kv * ((p.keys + KEYS - 1) / KEYS) + base / KEYS) * (CHANNEL_TILES * 2 * KEYS);
+        const uint fragment_base = vbase + lane % WMMA_EDGE * VECTORS_PER_ROW + part;
+        if (!DIRECT) {
+            barrier();
+            [[unroll]] for (uint i = 0; i < (KEYS * (CHANNEL_TILES * 2) + gl_WorkGroupSize.x - 1) / gl_WorkGroupSize.x; ++i) {
+                const uint index = gl_LocalInvocationIndex + i * gl_WorkGroupSize.x;
+                const uint token = index / (CHANNEL_TILES * 2);
+                const uint col   = index % (CHANNEL_TILES * 2);
+                if (token < KEYS) {
+                    const uint key = input_row(p.k, kv_head, min(base + token, p.keys - 1));
+                    uvec4 value    = uvec4(0);
+                    if (DIM % HALF_PER_VECTOR == 0) {
+                        if (col * HALF_PER_VECTOR < DIM)
+                            value = k[key / HALF_PER_VECTOR + col];
+                    } else {
+                        const uint start = key / VECTOR_COMPONENTS + col * 2;
+                        if (col * HALF_PER_VECTOR < DIM)
+                            value.xy = k4[start];
+                        if (col * HALF_PER_VECTOR + 4 < DIM)
+                            value.zw = k4[start + 1];
+                    }
+                    key_tile[token * STRIDE + col] = value;
+                }
+            }
+            barrier();
+        }
+        C scores[KEY_TILES];
+        [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+            scores[t] = C(0);
+        }
+        [[unroll]] for (uint group = 0; group < CHANNEL_TILES; group += CHANNEL_GROUP) {
+            B operands[CHANNEL_GROUP];
+            [[unroll]] for (uint jg = 0; jg < CHANNEL_GROUP; ++jg) {
+                const uint d = group + jg;
+                if (d < KEEP)
+                    operands[jg] = query[d];
+                else
+                    coopMatLoad(operands[jg], key_tile, Q_BASE + gl_SubgroupID * WMMA_EDGE * Q_STRIDE + (d - KEEP) * VECTORS_PER_ROW, Q_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+                [[unroll]] for (uint jg = 0; jg < CHANNEL_GROUP; ++jg) {
+                    const uint d = group + jg;
+                    A keys;
+                    if (TILED_KV && ACC_ODD)
+                        coopMatLoad(keys, k, vbase + (d * KEY_TILES + t) * VECTORS_PER_TILE, VECTORS_PER_ROW, gl_CooperativeMatrixLayoutRowMajor);
+                    else if (TILED_KV)
+                        load_fragment(keys, k[fragment_base + (d * KEY_TILES + t) * VECTORS_PER_TILE]);
+                    else if (DIRECT) {
+                        const uint token  = min(base + t * WMMA_EDGE + lane % WMMA_EDGE, p.keys - 1);
+                        const uint offset = input_row(p.k, kv_head, token) / HALF_PER_VECTOR + d * VECTORS_PER_ROW;
+                        [[unroll]] for (uint j = 0; j < 2; ++j) {
+                            const uvec4 data = k[offset + j];
+                            [[unroll]] for (uint i = 0; i < 4; ++i) {
+                                const f16vec2 pair               = unpackFloat2x16(data[i]);
+                                keys[j * FRAGMENT32 + 2 * i]     = pair.x;
+                                keys[j * FRAGMENT32 + 2 * i + 1] = pair.y;
+                            }
+                        }
+                    } else
+                        coopMatLoad(keys, key_tile, t * WMMA_EDGE * STRIDE + d * VECTORS_PER_ROW, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                    scores[t] = coopMatMulAdd(keys, operands[jg], scores[t]);
+                }
+            }
+        }
+        [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+            scores[t] *= p.scale * 1.44269504089;
+        }
+        // Only the last unmasked tile can contain padding.
+        if (MASKED || base + KEYS > p.keys) {
+            [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+                [[unroll]] for (uint i = 0; i < FRAGMENT32; ++i) {
+                    const uint key = base + t * WMMA_EDGE + first + i * step;
+                    if (key >= p.keys)
+                        scores[t][i] = -1.0 / 0.0;
+                    else if (MASKED)
+                        scores[t][i] += float(mask[mask_base + key]) * 1.44269504089;
+                }
+            }
+        }
+        float high = maximum;
+        [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+            [[unroll]] for (uint i = 0; i < FRAGMENT32; ++i) {
+                high = max(high, scores[t][i]);
+            }
+        }
+        high                = max(high, subgroupShuffle(high, peer));
+        const float rescale = exp2(maximum - high);
+        maximum             = high;
+        B probabilities[KEY_TILES];
+        float subtotal = 0.0;
+        [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+            probabilities[t] = B(0);
+            // RDNA3 can split scores into even and odd rows while the next
+            // WMMA needs a complete 16-element B fragment in both lanes.
+            float pair[WMMA_EDGE];
+            [[unroll]] for (uint i = 0; i < FRAGMENT32; ++i) {
+                const float prob = exp2(scores[t][i] - high);
+                subtotal += prob;
+                if (ACC_ODD || (!REPLICATED && !INPUT_ODD)) {
+                    probabilities[t][i] = float16_t(prob);
+                } else {
+                    const float other    = subgroupShuffle(prob, peer);
+                    pair[i]              = part == 0 ? prob : other;
+                    pair[i + FRAGMENT32] = part == 0 ? other : prob;
+                }
+            }
+            if (ACC_ODD && !INPUT_ODD) {
+                order_probabilities(probabilities[t]);
+            } else if (!ACC_ODD && (REPLICATED || INPUT_ODD)) {
+                [[unroll]] for (int i = 0; i < probabilities[t].length(); ++i) {
+                    const uint channel  = REPLICATED ? uint(i) : part + 2 * i;
+                    probabilities[t][i] = float16_t(pair[channel]);
+                }
+            }
+        }
+        sum = fma(sum, rescale, subtotal + subgroupShuffle(subtotal, peer));
+        // Skip identity rescales only when the entire subgroup agrees. Matrix
+        // operations must execute in uniform control flow.
+        if (subgroupMax(uint(rescale != 1.0)) != 0) {
+            [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
+                result[d] *= rescale;
+            }
+        }
+        [[unroll]] for (uint group = 0; group < CHANNEL_TILES; group += CHANNEL_GROUP) {
+            [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
+                [[unroll]] for (uint jg = 0; jg < CHANNEL_GROUP; ++jg) {
+                    const uint d = group + jg;
+                    A values;
+                    if (TILED_KV && ACC_ODD)
+                        coopMatLoad(values, packed_v, vbase + (d * KEY_TILES + t) * VECTORS_PER_TILE, VECTORS_PER_ROW, gl_CooperativeMatrixLayoutRowMajor);
+                    else if (TILED_KV)
+                        load_fragment(values, packed_v[fragment_base + (d * KEY_TILES + t) * VECTORS_PER_TILE]);
+                    else
+                        coopMatLoad(values, packed_v, vbase + d * WMMA_EDGE * (KEYS / HALF_PER_VECTOR) + t * 2, KEYS / HALF_PER_VECTOR, gl_CooperativeMatrixLayoutRowMajor);
+                    result[d] = coopMatMulAdd(values, probabilities[t], result[d]);
+                }
+            }
+        }
+    }
+    if (row < p.queries) {
+        // The V packer maps even/odd accumulator rows to contiguous channels.
+        const uint out_base = ((gl_WorkGroupID.z * p.queries + row) * gl_NumWorkGroups.y + head) * DIM + part * FRAGMENT32;
+        [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
+            [[unroll]] for (uint j = 0; j < FRAGMENT32; j += 4) {
+                if (d * WMMA_EDGE + part * FRAGMENT32 + j >= DIM)
+                    continue;
+                vec4 value;
+                [[unroll]] for (uint i = 0; i < 4; ++i)
+                    value[i] = result[d][j + i];
+                store_output((out_base + d * WMMA_EDGE + j) / VECTOR_COMPONENTS, MASKED && sum == 0.0 ? vec4(0.0) : (value / sum) * p.output_scale);
+            }
+        }
+    }
+}

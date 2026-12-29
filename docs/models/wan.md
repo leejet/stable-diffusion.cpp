@@ -78,7 +78,6 @@ CLI and C API generation through dgl.
 | [Image to video, A14B](../../dgl-templates/wan/wan2-2-i2v-a14b.dgl) | Use the matching I2V experts. |
 | [Speech to video, 14B](../../dgl-templates/wan/wan2-2-s2v-14b.dgl) | Condition a speaker image with audio features. |
 | [Single-image generation, A14B](../../dgl-templates/wan/wan2-2-t2v-a14b-image.dgl) | Run T2V experts with one output frame. |
-| [Text to video with LoRA](../../dgl-templates/wan/wan2-2-t2v-a14b-lora.dgl) | Patch the diffusion experts before sampling. |
 | [TI2V 5B: text to video](../../dgl-templates/wan/wan2-2-ti2v-5b-txt2video.dgl) | Generate without an initial image. |
 | [TI2V 5B: image to video](../../dgl-templates/wan/wan2-2-ti2v-5b-img2video.dgl) | Condition the initial frame. |
 | [FastWan TI2V 5B: text to video](../../dgl-templates/wan/wan2-2-ti2v-5b-fastwan-txt2video.dgl) | Three-step preset with Q8_0 weights. |
@@ -91,10 +90,10 @@ CLI and C API generation through dgl.
 | --- | --- |
 | [VACE 1.3B: text to video](../../dgl-templates/wan/wan2-1-vace-1-3b-txt2video.dgl) | Generate without control frames. |
 | [VACE 1.3B: reference to video](../../dgl-templates/wan/wan2-1-vace-1-3b-ref2video.dgl) | Condition a reference image. |
-| [VACE 1.3B: video to video](../../dgl-templates/wan/wan2-1-vace-1-3b-video2video.dgl) | Condition control frames. |
+| [VACE 1.3B: video to video](../../dgl-templates/wan/wan2-1-vace-1-3b-video2video.dgl) | Condition on a control video. |
 | [VACE 14B: text to video](../../dgl-templates/wan/wan2-1-vace-14b-txt2video.dgl) | Generate without control frames. |
 | [VACE 14B: reference to video](../../dgl-templates/wan/wan2-1-vace-14b-ref2video.dgl) | Condition a reference image. |
-| [VACE 14B: video to video](../../dgl-templates/wan/wan2-1-vace-14b-video2video.dgl) | Condition control frames. |
+| [VACE 14B: video to video](../../dgl-templates/wan/wan2-1-vace-14b-video2video.dgl) | Condition on a control video. |
 | [VACE Fun A14B: reference to video](../../dgl-templates/wan/wan2-2-vace-fun-a14b-ref2video.dgl) | Use Wan 2.2 VACE experts. |
 
 #### Run a script

@@ -1,0 +1,58 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(binding = 0) buffer Canvas {
+    float canvas[];
+};
+layout(binding = 1) buffer Tail {
+    float tail[];
+};
+layout(binding = 2) writeonly buffer RGB {
+    uint rgb[];
+};
+layout(push_constant) uniform Params {
+    uint area, stride, overlap, first, last, pack_rgb, colors, normalize;
+    uint canvas_offset, tail_offset, rgb_offset;
+}
+p;
+
+void main() {
+    // Pack four pixels into whole words without requiring 8-bit storage.
+    uint i = gl_GlobalInvocationID.x * 4;
+    uint t = gl_GlobalInvocationID.y;
+    if (i >= p.area)
+        return;
+    uvec4 words = uvec4(0);
+    for (uint j = 0; j < 4; ++j) {
+        for (uint c = 0; c < p.colors; ++c) {
+            uint index          = p.canvas_offset + (c * (p.stride + p.overlap) + t) * p.area + i + j;
+            precise float value = canvas[index];
+            if (t < p.overlap) {
+                uint prev = p.tail_offset + (c * p.overlap + t) * p.area + i + j;
+                if (p.first == 0) {
+                    float b = float(t) / float(p.overlap);
+                    value   = tail[prev] * (1.0 - b) + value * b;
+                }
+                if (p.last == 0)
+                    tail[prev] = canvas[index + p.stride * p.area];
+            }
+            if (p.normalize != 0)
+                value = clamp((value + 1.0) * 0.5, 0.0, 1.0);
+            if (p.pack_rgb != 0) {
+                uint k                   = j * p.colors + c;
+                precise float byte_value = clamp(value, 0.0, 1.0) * 255.0 + 0.5;
+                words[k / 4] |= uint(byte_value) << (8 * (k % 4));
+            } else {
+                canvas[index] = value;
+            }
+        }
+    }
+    if (p.pack_rgb != 0) {
+        uint dst     = p.rgb_offset + (t * p.area + i) / 4 * p.colors;
+        rgb[dst]     = words.x;
+        rgb[dst + 1] = words.y;
+        rgb[dst + 2] = words.z;
+        if (p.colors == 4)
+            rgb[dst + 3] = words.w;
+    }
+}

@@ -46,7 +46,7 @@ namespace sageattention {
         static_assert(K_GRAN == QuantGranularity::kPerBlock || K_GRAN == QuantGranularity::kPerWarp || K_GRAN == QuantGranularity::kPerThread, "K_GRAN must be kPerBlock, kPerWarp or kPerThread");
         static_assert(head_dim % 64 == 0, "head_dim must be a multiple of 64");
         static_assert(std::is_same<DTypeSVAccum, float>::value, "DTypeSVAccum must be float, half is WIP");
-        static_assert(std::is_same<DTypeOut, half>::value || std::is_same<DTypeOut, nv_bfloat16>::value, "DTypeOut must be half or nv_bfloat16");
+        static_assert(std::is_same<DTypeOut, half>::value || std::is_same<DTypeOut, nv_bfloat16>::value || std::is_same<DTypeOut, float>::value);
         static_assert(CTA_K % 64 == 0);
         static_assert(CTA_Q / CTA_K <= 2);  // for efficient causal implementation
 
@@ -158,8 +158,6 @@ namespace sageattention {
         constexpr uint32_t global_to_shared_line_lanes_V = (V_SMEM_STRIDE == 64) ? 4 : 8;
         //                                                                  for fp16: 32
         constexpr uint32_t global_to_shared_copy_lines_per_warp_V = (V_SMEM_STRIDE == 64) ? 8 : 4;
-        constexpr uint32_t global_to_shared_line_lanes_O          = (O_SMEM_STRIDE == 32) ? 4 : 8;
-        constexpr uint32_t global_to_shared_copy_lines_per_warp_O = (O_SMEM_STRIDE == 32) ? 8 : 4;
 
         constexpr uint32_t QK_smem_iters_row = QK_SMEM_STRIDE / (global_to_shared_line_lanes_QK * PACK_SIZE_QK);
         constexpr uint32_t Q_smem_iters_col  = CTA_Q / (num_warps * global_to_shared_copy_lines_per_warp_QK);
@@ -167,8 +165,6 @@ namespace sageattention {
         constexpr uint32_t V_smem_iters_row  = V_SMEM_STRIDE / (global_to_shared_line_lanes_V * PACK_SIZE_V);
         //                          for fp16: CTA_K
         constexpr uint32_t V_smem_iters_col = head_dim / (num_warps * global_to_shared_copy_lines_per_warp_V);
-        constexpr uint32_t O_smem_iters_row = O_SMEM_STRIDE / (global_to_shared_line_lanes_O * PACK_SIZE_O);
-        constexpr uint32_t O_smem_iters_col = CTA_Q / (num_warps * global_to_shared_copy_lines_per_warp_O);
 
         int8_t* Q_lane_base_ptr = Q + batch_id * stride_bz_q + head_id * stride_h_q + (bx * CTA_Q + CTA_Q / num_warps * warp_id + lane_id / global_to_shared_line_lanes_QK) * stride_seq_q + (lane_id % global_to_shared_line_lanes_QK) * PACK_SIZE_QK;
         int8_t* K_lane_base_ptr = K + batch_id * stride_bz_k + (head_id / num_kv_groups) * stride_h_k + (CTA_K / num_warps * warp_id + lane_id / global_to_shared_line_lanes_QK) * stride_seq_k + (lane_id % global_to_shared_line_lanes_QK) * PACK_SIZE_QK;
@@ -535,60 +531,86 @@ namespace sageattention {
             }
         }
 
-        // save the result to shared memory
         uint32_t smem_O_row_base = get_warp_idx_q<num_warps_q, num_warps_k>() * WARP_Q + lane_id / 4;
+        if constexpr (std::is_same<DTypeOut, float>::value) {
+            // Each MMA fragment owns two rows eight apart. Preserve the FP16 rounding
+            // of the staged output without writing and reloading a full temporary.
 #pragma unroll
-        for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
+            for (uint32_t fq = 0; fq < num_tiles_q; ++fq) {
 #pragma unroll
-            for (uint32_t fv = 0; fv < num_tiles_v; fv++) {
-                uint32_t offset_O = smem_O.get_permuted_offset(smem_O_row_base + fq * MMA_QK_M, fv * (MMA_SV_N / PACK_SIZE_O));
-
-                if constexpr (std::is_same<DTypeSVAccum, float>::value) {
-                    // convert RO to half
-                    uint32_t RO_f16[4];
+                for (uint32_t r = 0; r < 2; ++r) {
+                    const uint32_t row = bx * CTA_Q + smem_O_row_base + fq * MMA_QK_M + r * 8;
+                    if (row < qo_len) {
+                        float* dst = O + batch_id * stride_bz_o + head_id * stride_h_o + row * stride_seq_o + (lane_id % 4) * 2;
 #pragma unroll
-                    for (uint32_t k = 0; k < 4; k++) {
-                        if constexpr (std::is_same<DTypeOut, half>::value) {
-                            ((half2*)RO_f16)[k] = __float22half2_rn(((float2*)RO[fq][fv])[k]);
-                        } else {
-                            ((nv_bfloat162*)RO_f16)[k] = __float22bfloat162_rn(((float2*)RO[fq][fv])[k]);
+                        for (uint32_t fv = 0; fv < num_tiles_v; ++fv) {
+#pragma unroll
+                            for (uint32_t col = 0; col < 2; ++col) {
+                                const float* pair                                         = RO[fq][fv] + r * 2 + col * 4;
+                                *reinterpret_cast<float2*>(dst + fv * MMA_SV_N + col * 8) = __half22float2(__floats2half2_rn(pair[0], pair[1]));
+                            }
                         }
                     }
-
-                    ((uint32_t*)(smem_O.base + offset_O))[lane_id % 4]                                     = RO_f16[0];
-                    ((uint32_t*)(smem_O.base + offset_O + 8 * (O_SMEM_STRIDE / PACK_SIZE_O)))[lane_id % 4] = RO_f16[1];
-
-                    offset_O                                                                               = smem_O.get_permuted_offset(smem_O_row_base + fq * MMA_QK_M, fv * (MMA_SV_N / PACK_SIZE_O) + 1);
-                    ((uint32_t*)(smem_O.base + offset_O))[lane_id % 4]                                     = RO_f16[2];
-                    ((uint32_t*)(smem_O.base + offset_O + 8 * (O_SMEM_STRIDE / PACK_SIZE_O)))[lane_id % 4] = RO_f16[3];
-                } else if constexpr (std::is_same<DTypeSVAccum, half>::value) {
-                    // TODO: not implement
                 }
             }
-        }
-
-        // ! do we need to sync here?
-        __syncwarp();
-
-        // shared memory to global memory
-        DTypeOut* O_lane_ptr          = O + batch_id * stride_bz_o + head_id * stride_h_o + (bx * CTA_Q + WARP_Q * get_warp_idx_q<num_warps_q, num_warps_k>() + lane_id / global_to_shared_line_lanes_O) * stride_seq_o + lane_id % global_to_shared_line_lanes_O * PACK_SIZE_O;
-        uint32_t offset_O             = smem_O.get_permuted_offset(get_warp_idx_q<num_warps_q, num_warps_k>() * WARP_Q + lane_id / global_to_shared_line_lanes_O, lane_id % global_to_shared_line_lanes_O);
-        uint32_t O_load_idx_lane_base = bx * CTA_Q + CTA_Q / num_warps * warp_id + lane_id / global_to_shared_line_lanes_O;
-
+        } else {
 #pragma unroll
-        for (uint32_t i = 0; i < O_smem_iters_col; i++) {
+            for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
 #pragma unroll
-            for (uint32_t j = 0; j < O_smem_iters_row; j++) {
-                if (O_load_idx_lane_base < qo_len) {
-                    smem_O.store_128b(offset_O, O_lane_ptr);
+                for (uint32_t fv = 0; fv < num_tiles_v; fv++) {
+                    uint32_t offset_O = smem_O.get_permuted_offset(smem_O_row_base + fq * MMA_QK_M, fv * (MMA_SV_N / PACK_SIZE_O));
+
+                    if constexpr (std::is_same<DTypeSVAccum, float>::value) {
+                        // convert RO to half
+                        uint32_t RO_f16[4];
+#pragma unroll
+                        for (uint32_t k = 0; k < 4; k++) {
+                            if constexpr (std::is_same<DTypeOut, half>::value) {
+                                ((half2*)RO_f16)[k] = __float22half2_rn(((float2*)RO[fq][fv])[k]);
+                            } else {
+                                ((nv_bfloat162*)RO_f16)[k] = __float22bfloat162_rn(((float2*)RO[fq][fv])[k]);
+                            }
+                        }
+
+                        ((uint32_t*)(smem_O.base + offset_O))[lane_id % 4]                                     = RO_f16[0];
+                        ((uint32_t*)(smem_O.base + offset_O + 8 * (O_SMEM_STRIDE / PACK_SIZE_O)))[lane_id % 4] = RO_f16[1];
+
+                        offset_O                                                                               = smem_O.get_permuted_offset(smem_O_row_base + fq * MMA_QK_M, fv * (MMA_SV_N / PACK_SIZE_O) + 1);
+                        ((uint32_t*)(smem_O.base + offset_O))[lane_id % 4]                                     = RO_f16[2];
+                        ((uint32_t*)(smem_O.base + offset_O + 8 * (O_SMEM_STRIDE / PACK_SIZE_O)))[lane_id % 4] = RO_f16[3];
+                    } else if constexpr (std::is_same<DTypeSVAccum, half>::value) {
+                        // TODO: not implement
+                    }
                 }
-                O_lane_ptr += (global_to_shared_line_lanes_O * PACK_SIZE_O);
-                offset_O = smem_O.advance_offset_by_column<global_to_shared_line_lanes_O>(offset_O);
             }
 
-            offset_O = smem_O.advance_offset_by_row<global_to_shared_copy_lines_per_warp_O>(offset_O - (O_smem_iters_row * global_to_shared_line_lanes_O));
-            O_lane_ptr += ((global_to_shared_copy_lines_per_warp_O * stride_seq_o) - (O_smem_iters_row * global_to_shared_line_lanes_O * PACK_SIZE_O));
-            O_load_idx_lane_base += global_to_shared_copy_lines_per_warp_O;
+            // ! do we need to sync here?
+            __syncwarp();
+
+            // shared memory to global memory
+            constexpr uint32_t global_to_shared_line_lanes_O          = (O_SMEM_STRIDE == 32) ? 4 : 8;
+            constexpr uint32_t global_to_shared_copy_lines_per_warp_O = (O_SMEM_STRIDE == 32) ? 8 : 4;
+            constexpr uint32_t O_smem_iters_row                       = O_SMEM_STRIDE / (global_to_shared_line_lanes_O * PACK_SIZE_O);
+            constexpr uint32_t O_smem_iters_col                       = CTA_Q / (num_warps * global_to_shared_copy_lines_per_warp_O);
+            DTypeOut* O_lane_ptr                                      = O + batch_id * stride_bz_o + head_id * stride_h_o + (bx * CTA_Q + WARP_Q * get_warp_idx_q<num_warps_q, num_warps_k>() + lane_id / global_to_shared_line_lanes_O) * stride_seq_o + lane_id % global_to_shared_line_lanes_O * PACK_SIZE_O;
+            uint32_t offset_O                                         = smem_O.get_permuted_offset(get_warp_idx_q<num_warps_q, num_warps_k>() * WARP_Q + lane_id / global_to_shared_line_lanes_O, lane_id % global_to_shared_line_lanes_O);
+            uint32_t O_load_idx_lane_base                             = bx * CTA_Q + CTA_Q / num_warps * warp_id + lane_id / global_to_shared_line_lanes_O;
+
+#pragma unroll
+            for (uint32_t i = 0; i < O_smem_iters_col; i++) {
+#pragma unroll
+                for (uint32_t j = 0; j < O_smem_iters_row; j++) {
+                    if (O_load_idx_lane_base < qo_len) {
+                        smem_O.store_128b(offset_O, O_lane_ptr);
+                    }
+                    O_lane_ptr += (global_to_shared_line_lanes_O * PACK_SIZE_O);
+                    offset_O = smem_O.advance_offset_by_column<global_to_shared_line_lanes_O>(offset_O);
+                }
+
+                offset_O = smem_O.advance_offset_by_row<global_to_shared_copy_lines_per_warp_O>(offset_O - (O_smem_iters_row * global_to_shared_line_lanes_O));
+                O_lane_ptr += ((global_to_shared_copy_lines_per_warp_O * stride_seq_o) - (O_smem_iters_row * global_to_shared_line_lanes_O * PACK_SIZE_O));
+                O_load_idx_lane_base += global_to_shared_copy_lines_per_warp_O;
+            }
         }
 
         if constexpr (return_lse) {

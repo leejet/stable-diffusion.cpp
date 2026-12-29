@@ -17,6 +17,26 @@ void sd_ggml_log_callback(ggml_log_level level, const char* text, void*);
 #define LOG_ERROR(format, ...) log_printf(SD_LOG_ERROR, __FILE__, __LINE__, format, ##__VA_ARGS__)
 
 namespace sd {
+    class ScopedVerboseToDebug {
+        bool previous_;
+
+    public:
+        ScopedVerboseToDebug();
+        ~ScopedVerboseToDebug();
+        ScopedVerboseToDebug(const ScopedVerboseToDebug&)            = delete;
+        ScopedVerboseToDebug& operator=(const ScopedVerboseToDebug&) = delete;
+    };
+
+    class ScopedLogsToDebug {
+        bool previous_;
+
+    public:
+        ScopedLogsToDebug();
+        ~ScopedLogsToDebug();
+        ScopedLogsToDebug(const ScopedLogsToDebug&)            = delete;
+        ScopedLogsToDebug& operator=(const ScopedLogsToDebug&) = delete;
+    };
+
     struct SegmentProgress;
 
     struct ConsoleProgressLine {
