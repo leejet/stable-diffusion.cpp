@@ -887,6 +887,7 @@ namespace Rope {
                                                                       int seq_multi_of,
                                                                       const std::vector<ggml_tensor*>& ref_latents,
                                                                       RefIndexMode ref_index_mode,
+                                                                      int frames             = 1,
                                                                       PositionLayout* layout = nullptr) {
         SD_UNUSED(ref_index_mode);
         int padded_context_len = context_len + bound_mod(context_len, seq_multi_of);
@@ -898,11 +899,29 @@ namespace Rope {
         if (layout) {
             layout->append_tokens(padded_context_len);
         }
-        int axes_dim_num = 3;
-        int index        = padded_context_len + 1;
-        auto img_ids     = gen_flux_img_ids(h, w, patch_size, bs, axes_dim_num, index, 0, 0, false, layout);
+        int index = padded_context_len + 1;
 
-        int img_pad_len = bound_mod(static_cast<int>(img_ids.size() / bs), seq_multi_of);
+        int h_len = (h + (patch_size / 2)) / patch_size;
+        int w_len = (w + (patch_size / 2)) / patch_size;
+        if (layout) {
+            layout->append_image(h_len, w_len, frames);
+        }
+        int img_len  = frames * h_len * w_len;
+        auto img_ids = std::vector<std::vector<float>>(bs * img_len, std::vector<float>(3, 0.0f));
+        for (int b = 0; b < bs; b++) {
+            for (int f = 0; f < frames; f++) {
+                for (int i = 0; i < h_len; i++) {
+                    for (int j = 0; j < w_len; j++) {
+                        auto& id = img_ids[b * img_len + f * h_len * w_len + i * w_len + j];
+                        id[0]    = static_cast<float>(index + f);
+                        id[1]    = static_cast<float>(i);
+                        id[2]    = static_cast<float>(j);
+                    }
+                }
+            }
+        }
+
+        int img_pad_len = bound_mod(img_len, seq_multi_of);
         if (layout) {
             layout->append_tokens(img_pad_len);
         }
@@ -913,7 +932,6 @@ namespace Rope {
 
         auto ids = concat_ids(txt_ids, img_ids, bs);
 
-        // ignore ref_latents for now
         return ids;
     }
 
@@ -1065,79 +1083,11 @@ namespace Rope {
                                                const std::vector<ggml_tensor*>& ref_latents,
                                                RefIndexMode ref_index_mode,
                                                int theta,
-                                               const std::vector<int>& axes_dim) {
+                                               const std::vector<int>& axes_dim,
+                                               int frames = 1) {
         Embedding result;
         result.batch_size = bs;
-        result.ids        = gen_z_image_ids(h, w, patch_size, bs, context_len, seq_multi_of, ref_latents, ref_index_mode, &result.positions);
-        result.values     = embed_nd(result.ids, bs, static_cast<float>(theta), axes_dim, result.layout, &result.frequencies);
-        return result;
-    }
-
-    // Ming-Image packs a [caption, image] unified sequence. Caption tokens ramp on the first RoPE
-    // axis from 1 (height/width stay 0); image tokens are ordered (frame, height, width) with the
-    // frame outermost, start at cap_padded + 1 and advance on all three axes. Reference frames are
-    // appended after the noisy frames, so `frames` covers noisy + reference frames. Image padding
-    // keeps position (0,0,0).
-    __STATIC_INLINE__ std::vector<std::vector<float>> gen_ming_image_ids(int frames,
-                                                                          int h,
-                                                                          int w,
-                                                                          int patch_size,
-                                                                          int bs,
-                                                                          int context_len,
-                                                                          int seq_multi_of,
-                                                                          PositionLayout* layout = nullptr) {
-        const int cap_pad    = bound_mod(context_len, seq_multi_of);
-        const int cap_padded = context_len + cap_pad;
-        auto cap_ids         = std::vector<std::vector<float>>(static_cast<size_t>(bs) * cap_padded, std::vector<float>(3, 0.0f));
-        for (int i = 0; i < bs * cap_padded; i++) {
-            cap_ids[static_cast<size_t>(i)][0] = static_cast<float>((i % cap_padded) + 1);
-        }
-        if (layout) {
-            layout->append_tokens(static_cast<size_t>(cap_padded));
-        }
-
-        const int h_len   = (h + (patch_size / 2)) / patch_size;
-        const int w_len   = (w + (patch_size / 2)) / patch_size;
-        const int img_len = frames * h_len * w_len;
-        const int base    = cap_padded + 1;
-        auto img_ids      = std::vector<std::vector<float>>(static_cast<size_t>(bs) * img_len, std::vector<float>(3, 0.0f));
-        for (int f = 0; f < frames; f++) {
-            for (int i = 0; i < h_len; i++) {
-                for (int j = 0; j < w_len; j++) {
-                    auto& id = img_ids[static_cast<size_t>(f * h_len * w_len + i * w_len + j)];
-                    id[0]    = static_cast<float>(base + f);
-                    id[1]    = static_cast<float>(i);
-                    id[2]    = static_cast<float>(j);
-                }
-            }
-        }
-        if (layout) {
-            layout->append_image(h_len, w_len, frames);
-        }
-
-        const int img_pad = bound_mod(img_len, seq_multi_of);
-        if (img_pad > 0) {
-            img_ids.insert(img_ids.end(), static_cast<size_t>(bs) * img_pad, std::vector<float>(3, 0.f));
-            if (layout) {
-                layout->append_tokens(static_cast<size_t>(img_pad));
-            }
-        }
-
-        return concat_ids(cap_ids, img_ids, bs);
-    }
-
-    __STATIC_INLINE__ Embedding gen_ming_image_pe(int frames,
-                                                  int h,
-                                                  int w,
-                                                  int patch_size,
-                                                  int bs,
-                                                  int context_len,
-                                                  int seq_multi_of,
-                                                  int theta,
-                                                  const std::vector<int>& axes_dim) {
-        Embedding result;
-        result.batch_size = bs;
-        result.ids        = gen_ming_image_ids(frames, h, w, patch_size, bs, context_len, seq_multi_of, &result.positions);
+        result.ids        = gen_z_image_ids(h, w, patch_size, bs, context_len, seq_multi_of, ref_latents, ref_index_mode, frames, &result.positions);
         result.values     = embed_nd(result.ids, bs, static_cast<float>(theta), axes_dim, result.layout, &result.frequencies);
         return result;
     }

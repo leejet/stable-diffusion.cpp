@@ -358,7 +358,6 @@ namespace LLM {
                         config.vision.patch_size = static_cast<int>(tensor_storage.ne[0]);
                     }
                     if (ends_with(name, "vision.patch_embed.proj.weight")) {
-                        // GGUF stores the Qwen2.5-ViT Conv3d as [patch, patch, temporal, in * out].
                         config.vision.patch_size          = static_cast<int>(tensor_storage.ne[0]);
                         config.vision.temporal_patch_size = tensor_storage.n_dims >= 3 ? static_cast<int>(tensor_storage.ne[2]) : 2;
                         if (tensor_storage.n_dims >= 5) {
@@ -1212,7 +1211,7 @@ namespace LLM {
             x = ln_q->forward(ctx, x);
             x = ggml_reshape_2d(ctx->ggml_ctx, x, hidden_size, ggml_nelements(x) / hidden_size);
             x = mlp_0->forward(ctx, x);
-            x = ggml_gelu_erf(ctx->ggml_ctx, x);
+            x = ggml_ext_gelu(ctx, x);
             x = mlp_2->forward(ctx, x);
             return x;
         }

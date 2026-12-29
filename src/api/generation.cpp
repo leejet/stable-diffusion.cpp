@@ -110,8 +110,6 @@ namespace sd::api {
                     inspected_vae      = true;
                     const auto sources = vae_metadata.dependencies();
                     dependencies.insert(dependencies.end(), sources.begin(), sources.end());
-                    // The Design-Layer DiT is tensor-identical to Z-Image; only its 4-channel
-                    // RGBA WAN-style VAE (decoder.conv_out.bias with 4 elements) tells them apart.
                     for (const auto& [name, tensor] : vae_metadata.get_tensor_storage_map()) {
                         if (ends_with(name, "decoder.conv_out.bias") && tensor.n_dims == 1 && tensor.ne[0] == 4) {
                             detected = VERSION_MING_IMAGE;

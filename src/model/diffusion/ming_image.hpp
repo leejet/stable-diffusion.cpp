@@ -7,8 +7,6 @@
 namespace MingImage {
     struct MingImageConfig : ZImage::ZImageConfig {
         bool split_qkv = true;
-        // Design-Layer checkpoints train with learned alignment padding (x_pad_token/cap_pad_token);
-        // the generation checkpoint uses zero-masked padding and ships without those parameters.
         bool learned_padding = false;
 
         static MingImageConfig detect_from_weights(const String2TensorStorage& tensors, const std::string& prefix) {
@@ -60,29 +58,12 @@ namespace MingImage {
                              std::vector<ggml_tensor*> ref_latents = {}) {
             auto gctx           = ctx->ggml_ctx;
             const int64_t width = x->ne[0], height = x->ne[1];
-            // A 5D latent [W,H,F,C] (batch 1) reaches ggml as ne[3] = C != 1; the frame axis is ne[2].
             const bool has_time_axis = x->ne[3] != 1;
             const int64_t frames     = has_time_axis ? x->ne[2] : 1;
 
-            auto patchify_input = [&](ggml_tensor* input) -> ggml_tensor* {
-                input = DiT::pad_to_patch_size(ctx, input, config.patch_size, config.patch_size);
-                if (!has_time_axis) {
-                    return DiT::patchify(ctx, input, config.patch_size, config.patch_size, false);
-                }
-                if (input->ne[3] == 1) {
-                    input = ggml_reshape_4d(gctx, input, input->ne[0], input->ne[1], 1, input->ne[2]);
-                }
-                auto out = DiT::patchify_3d(ctx, input, 1, config.patch_size, config.patch_size, 1, false);
-                return ggml_reshape_3d(gctx, out, out->ne[0], out->ne[1], out->ne[2]);
-            };
-
-            auto img              = patchify_input(x);
+            auto img              = DiT::patchify_input(ctx, x, config.patch_size, false, 1, true);
             const int64_t n_noisy = img->ne[1];
-            for (ggml_tensor* ref : ref_latents) {
-                auto ref_img = patchify_input(ref);
-                img          = ggml_concat(gctx, img, ref_img, 1);
-            }
-            const int64_t n_img = img->ne[1];
+            img                   = DiT::concat_ref_latents(ctx, img, ref_latents, config.patch_size, false, 1, true);
 
             img = std::dynamic_pointer_cast<Linear>(blocks["x_embedder"])->forward(ctx, img);
             auto txt = std::dynamic_pointer_cast<RMSNorm>(blocks["cap_embedder.0"])->forward(ctx, context);
@@ -91,17 +72,8 @@ namespace MingImage {
             auto t   = std::dynamic_pointer_cast<TimestepEmbedder>(blocks["t_embedder"])->forward(ctx, timestep);
 
             if (config.learned_padding) {
-                // Pad slots carry learned embeddings and stay visible to attention (reference LEARNED_PADDING).
-                const int64_t txt_pad = Rope::bound_mod(static_cast<int>(txt->ne[1]), ZImage::SEQ_MULTI_OF);
-                if (txt_pad > 0) {
-                    auto pad_token = params["cap_pad_token"];
-                    txt            = ggml_concat(gctx, txt, ggml_repeat_4d(gctx, pad_token, pad_token->ne[0], txt_pad, 1, 1), 1);
-                }
-                const int64_t img_pad = Rope::bound_mod(static_cast<int>(n_img), ZImage::SEQ_MULTI_OF);
-                if (img_pad > 0) {
-                    auto pad_token = params["x_pad_token"];
-                    img            = ggml_concat(gctx, img, ggml_repeat_4d(gctx, pad_token, pad_token->ne[0], img_pad, 1, 1), 1);
-                }
+                txt = DiT::pad_tokens(ctx, txt, params["cap_pad_token"], ZImage::SEQ_MULTI_OF);
+                img = DiT::pad_tokens(ctx, img, params["x_pad_token"], ZImage::SEQ_MULTI_OF);
             }
 
             const int64_t n_txt = txt->ne[1];
@@ -124,18 +96,9 @@ namespace MingImage {
             }
             combined = std::dynamic_pointer_cast<ZImage::FinalLayer>(blocks["final_layer"])->forward(ctx, combined, t);
 
-            // Reference frames and alignment padding are dropped; only the noisy frames are predicted.
             img = ggml_ext_slice(ctx, combined, 1, n_txt, n_txt + n_noisy);
 
-            if (has_time_axis) {
-                const int64_t h_len = (height + config.patch_size - 1) / config.patch_size;
-                const int64_t w_len = (width + config.patch_size - 1) / config.patch_size;
-                img                 = DiT::unpatchify_3d(ctx, img, frames, h_len, w_len, 1, config.patch_size, config.patch_size, false);
-                img                 = ggml_ext_slice(ctx, img, 1, 0, height);
-                img                 = ggml_ext_slice(ctx, img, 0, 0, width);
-            } else {
-                img = DiT::unpatchify_and_crop(ctx, img, height, width, config.patch_size, config.patch_size, false);
-            }
+            img = DiT::unpatchify_input(ctx, img, height, width, frames, has_time_axis, config.patch_size, false);
             return ggml_scale(gctx, img, -1.f);
         }
     };
@@ -195,9 +158,10 @@ namespace MingImage {
                 pe_key.add(config.axes_dim_sum).add(circular_x_enabled).add(circular_y_enabled);
                 pe_key.add(frames_total);
                 auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
-                    auto padded = finish_rope_pe(Rope::gen_ming_image_pe(
-                        static_cast<int>(frames_total), static_cast<int>(height), static_cast<int>(width), config.patch_size, 1,
-                        static_cast<int>(n_txt), ZImage::SEQ_MULTI_OF, config.theta, config.axes_dim));
+                    auto padded = finish_rope_pe(Rope::gen_z_image_pe(
+                        static_cast<int>(height), static_cast<int>(width), config.patch_size, 1,
+                        static_cast<int>(n_txt), ZImage::SEQ_MULTI_OF, {}, Rope::RefIndexMode::FIXED,
+                        config.theta, config.axes_dim, static_cast<int>(frames_total)));
                     if (config.learned_padding) {
                         const int64_t positions = static_cast<int64_t>(padded.size()) / (config.axes_dim_sum * 2);
                         return sd::Tensor<float>({2, 2, config.axes_dim_sum / 2, positions}, std::move(padded));
