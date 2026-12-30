@@ -171,23 +171,17 @@ if os.path.exists(args.output_bin):
         print(f"{ERP}error deleting \"{args.output_bin}\"\n")
 if error_code:
     print(f"{ERP}\"{args.output_bin}\" decoding incomplete, stopped at position {p + c}, last token was: \"{last_token}\"\n")
-    if os.path.exists(TFL):
-        try:
-            os.remove(TFL)
-        except:
-            print(f"{ERP}error deleting \"{TFL}\"\n")
 else:
     try:
         os.rename(TFL, args.output_bin)
         if need_tail:
             print()
     except:
-        error_code = 6  # treat as write error
         print(f"{ERP}error renaming to \"{args.output_bin}\"\n")
-        if os.path.exists(TFL):
-            try:
-                os.remove(TFL)
-            except:
-                print(f"{ERP}error deleting \"{TFL}\"\n")
-    
+        error_code = 6  # treat as write error
+if os.path.exists(TFL):
+    try:
+        os.remove(TFL)
+    except:
+        print(f"{ERP}error deleting \"{TFL}\"\n")
 quit(error_code)
