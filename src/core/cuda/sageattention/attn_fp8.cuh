@@ -37,7 +37,7 @@ namespace sageattention {
 #define MMA_SV_K 32
 
     template <uint32_t CTA_Q, uint32_t CTA_K, uint32_t WARP_Q, uint32_t WARP_K, uint32_t head_dim, DataType DTypeQK, QuantGranularity Q_GRAN, QuantGranularity K_GRAN, typename DTypeSVAccum = float, bool use_inst_buffer = false, typename DTypeOut = half, ComputeUnit DenominatorAccumUnit, MaskMode mask_mode = MaskMode::kNone, bool return_lse = false, bool fuse_v_scale = false, bool fuse_v_mean = false, bool use_pv_fp16_accu = false>
-    __global__ void qk_int_sv_f8_attn_kernel(int8_t* __restrict__ Q, int8_t* __restrict__ K, int8_t* __restrict__ V, DTypeOut* __restrict__ O, float* __restrict__ Lse, float* __restrict__ Q_scale, float* __restrict__ K_scale, float* __restrict__ V_scale, float* __restrict__ V_mean, const uint32_t qo_len, const uint32_t kv_len, const uint32_t num_kv_groups, const uint32_t stride_bz_q, const uint32_t stride_seq_q, const uint32_t stride_h_q, const uint32_t stride_bz_k, const uint32_t stride_seq_k, const uint32_t stride_h_k, const uint32_t stride_bz_v, const uint32_t stride_h_v, const uint32_t stride_d_v, const uint32_t stride_bz_o, const uint32_t stride_seq_o, const uint32_t stride_h_o, float sm_scale) {
+    __global__ void qk_int_sv_f8_attn_kernel(int8_t* __restrict__ Q, int8_t* __restrict__ K, int8_t* __restrict__ V, DTypeOut* __restrict__ O, float* __restrict__ Lse, float* __restrict__ Q_scale, float* __restrict__ K_scale, float* __restrict__ V_scale, float* __restrict__ V_mean, const uint32_t qo_len, const uint32_t kv_len, const uint32_t num_kv_groups, const uint32_t stride_bz_q, const uint32_t stride_seq_q, const uint32_t stride_h_q, const uint32_t stride_bz_k, const uint32_t stride_seq_k, const uint32_t stride_h_k, const uint32_t stride_bz_v, const uint32_t stride_h_v, const uint32_t stride_d_v, const uint32_t stride_bz_o, const uint32_t stride_seq_o, const uint32_t stride_h_o, float sm_scale, float out_scale) {
         // Keep unsupported device passes from parsing architecture-specific intrinsics.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 890
         // compile time check
@@ -497,6 +497,10 @@ namespace sageattention {
                 ((float2*)v_scale)[0] = *((float2*)(V_scale_base_ptr + fv * 16));
                 ((float2*)v_scale)[1] = *((float2*)(V_scale_base_ptr + fv * 16 + 8));
 #pragma unroll
+                for (uint32_t i = 0; i < 4; i++) {
+                    v_scale[i] *= out_scale;
+                }
+#pragma unroll
                 for (uint32_t fq = 0; fq < num_tiles_q; fq++) {
                     RO[fq][fv][0] *= v_scale[0];
                     RO[fq][fv][1] *= v_scale[1];
@@ -533,6 +537,9 @@ namespace sageattention {
 
         uint32_t smem_O_row_base = get_warp_idx_q<num_warps_q, num_warps_k>() * WARP_Q + lane_id / 4;
         if constexpr (std::is_same<DTypeOut, float>::value) {
+            // The smallest value that rounds to an FP16 infinity.
+            constexpr float half_overflow = 65520.0f;
+
             // Each MMA fragment owns two rows eight apart. Preserve the FP16 rounding
             // of the staged output without writing and reloading a full temporary.
 #pragma unroll
@@ -546,8 +553,13 @@ namespace sageattention {
                         for (uint32_t fv = 0; fv < num_tiles_v; ++fv) {
 #pragma unroll
                             for (uint32_t col = 0; col < 2; ++col) {
-                                const float* pair                                         = RO[fq][fv] + r * 2 + col * 4;
-                                *reinterpret_cast<float2*>(dst + fv * MMA_SV_N + col * 8) = __half22float2(__floats2half2_rn(pair[0], pair[1]));
+                                const float* pair = RO[fq][fv] + r * 2 + col * 4;
+                                float2 value      = __half22float2(__floats2half2_rn(pair[0], pair[1]));
+                                // V may hold activations beyond the FP16 range; keep those in FP32.
+                                // Fast math may drop an isinf test on the rounded value.
+                                value.x                                                   = fabsf(pair[0]) >= half_overflow ? pair[0] : value.x;
+                                value.y                                                   = fabsf(pair[1]) >= half_overflow ? pair[1] : value.y;
+                                *reinterpret_cast<float2*>(dst + fv * MMA_SV_N + col * 8) = value;
                             }
                         }
                     }

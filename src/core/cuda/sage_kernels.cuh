@@ -47,8 +47,8 @@ namespace sd_cuda::sage {
     // query plane batch * hq + head reads mask plane (batch * hq + head) % mask_planes, and rows
     // is either 1 (shared by all queries) or lq. mask_class optionally holds the
     // sage_mask_classify result for the INT8 kernel's query block size. v_scale multiplies V
-    // before the FP16 conversion of the FP16 PV kernel and divides its output; the quantized
-    // kernels are invariant to it.
+    // before the FP16 conversion of the FP16 PV kernel and divides its output. The FP8 kernels
+    // scale only a staged FP16 output; the other quantized kernels ignore it.
     struct Problem {
         Input q;
         Input k;
@@ -724,6 +724,9 @@ namespace sd_cuda::sage {
             run_stats<D>(stream, p, data, work, b, ValueQuant::Fp8, PLUS_PLUS ? 2.25f : 448.0f, first, count);
             run_quantize<D, ROTATE, ValueQuant::Fp8>(stream, p, b, first, count);
         }
+        // A staged FP16 output holds O * v_scale, because O can exceed the FP16 range.
+        const float out_scale = work.output == SIZE_MAX ? 1.0f : p.v_scale;
+
         auto launch = [&](auto* out) {
             using Output = std::remove_pointer_t<decltype(out)>;
             auto kernel  = sageattention::qk_int_sv_f8_attn_kernel<128, 64, 32, 64, D,
@@ -733,7 +736,7 @@ namespace sd_cuda::sage {
             kernel<<<dim3(pad_to(lq, 128) / 128, hq, batch), dim3(32, 4), 256 * D, stream>>>(
                 b.q, b.k, b.v, out, nullptr, b.q_scale, b.k_scale, b.v_scale, nullptr, lq, lk, hq / hk,
                 D * lq * hq, D, D * lq, D * lk * hk, D, D * lk,
-                D * padded * hk, D * padded, padded, D * lq * hq, D * hq, D, p.scale);
+                D * padded * hk, D * padded, padded, D * lq * hq, D * hq, D, p.scale, out_scale);
         };
         if (work.output == SIZE_MAX)
             launch(p.out);
@@ -886,7 +889,7 @@ namespace sd_cuda::sage {
         if (work.output == SIZE_MAX)
             return true;
         const int count   = p.head_dim * p.lq * p.hq * p.batch;
-        const float scale = kernel == Kernel::Fp16Pv ? 1.0f / p.v_scale : 1.0f;
+        const float scale = 1.0f / p.v_scale;
         sage_output<<<(count + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const half*>(data + work.output), p.out, p.head_dim, D, count, scale);
         return true;
     }
