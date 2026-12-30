@@ -23,6 +23,8 @@ def cleanOutput():
     if os.path.exists(args.output_bin):
         try:
             os.remove(args.output_bin)
+        except KeyboardInterrupt:
+            pass
         except:
             print(f"{ERP}error deleting \"{args.output_bin}\"")
             need_tail = True
@@ -30,6 +32,8 @@ def cleanTemp():
     if os.path.exists(TFL):
         try:
             os.remove(TFL)
+        except KeyboardInterrupt:
+            pass
         except:
             print(f"{ERP}error deleting \"{TFL}\"")
             need_tail = True
@@ -180,8 +184,11 @@ try:
             print("\r%0.2f%%" % (p / s * 100), end="\u001b[K")
 except KeyboardInterrupt:
     error_code = ERS
+try:
+    f.close()
+except KeyboardInterrupt:
+    pass
 
-f.close()
 if error_code == 0 and (is_array or s == 0 or not is_written):
     error_code = ERS
 if error_code == ERS:
