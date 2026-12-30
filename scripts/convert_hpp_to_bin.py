@@ -6,6 +6,17 @@ def isAl_Num(l):
     #           'A'    -    'Z'          'a'    -    'z'           '0'    -    '9'    '_'
     return (l >= 65 and l <= 90) or (l >= 97 and l <= 122) or (l >= 48 and l <= 57) or 95 == l
 
+def cleanFile(nm):
+    try:
+        if os.path.exists(nm):
+            os.remove(nm)
+    except KeyboardInterrupt:
+        if os.path.exists(nm):
+            os.remove(nm)
+    except:
+        print(f"{ERP}error deleting \"{nm}\"")
+        need_tail = True
+
 parser = argparse.ArgumentParser(description="Converts embedded in *.hpo tokenizers into binary form.")
 parser.add_argument("-i", "--input-hpp", required=True, help="input file, format is strictly \"name[] = {0x00,0x01,0x02};\"")
 parser.add_argument("-o", "--output-bin", required=True, help="decoded binary file")
@@ -19,25 +30,6 @@ ERS = 5  # syntax error or keyboard interrupt
 TFL = f"{args.output_bin}_sd_tmp"
 NXD = not args.xxd_compat
 need_tail = True
-def cleanOutput():
-    if os.path.exists(args.output_bin):
-        try:
-            os.remove(args.output_bin)
-        except KeyboardInterrupt:
-            pass
-        except:
-            print(f"{ERP}error deleting \"{args.output_bin}\"")
-            need_tail = True
-def cleanTemp():
-    if os.path.exists(TFL):
-        try:
-            os.remove(TFL)
-        except KeyboardInterrupt:
-            pass
-        except:
-            print(f"{ERP}error deleting \"{TFL}\"")
-            need_tail = True
-
 if not (os.path.exists(args.input_hpp) and os.path.isfile(args.input_hpp)):
     print(f"{ERP}{IFL} is not a file\n")
     # do not clean any output files because if nonexistent input was given,
@@ -53,8 +45,8 @@ try:
     f = open(args.input_hpp, 'rb')
 except:
     print(f"{ERP}cannot open {IFL}\n")
-    cleanOutput()
-    cleanTemp()
+    cleanFile(args.output_bin)
+    cleanFile(TFL)
     quit(3)
 f.seek(0, 2)
 s = f.tell()
@@ -186,8 +178,8 @@ except KeyboardInterrupt:
     error_code = ERS
 try:
     f.close()
-except KeyboardInterrupt:
-    pass
+except:
+    f.close()
 
 if error_code == 0 and (is_array or s == 0 or not is_written):
     error_code = ERS
@@ -196,7 +188,7 @@ if error_code == ERS:
 elif error_code == 4:
     print(f"{ERP}cannot read {IFL}")
 
-cleanOutput()
+cleanFile(args.output_bin)
 if error_code:
     print(f"{ERP}\"{args.output_bin}\" decoding incomplete, stopped at position {p + c}, last token was: \"{last_token}\"")
     need_tail = True
@@ -207,7 +199,7 @@ else:
         print(f"{ERP}error renaming to \"{args.output_bin}\"")
         error_code = 6  # treat as write error
         need_tail = True
-cleanTemp()
+cleanFile(TFL)
 if need_tail:
     print()
 quit(error_code)
