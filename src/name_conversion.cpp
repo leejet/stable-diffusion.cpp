@@ -754,6 +754,38 @@ std::string convert_diffusers_dit_to_original_flux(std::string name) {
     return name;
 }
 
+static std::string convert_diffusers_dit_to_original_flux2(std::string name) {
+    static const auto flux2_name_map = [] {
+        int num_layers        = 8;
+        int num_single_layers = 48;
+        std::unordered_map<std::string, std::string> flux2_name_map;
+        flux2_name_map["double_stream_modulation_img.linear.weight"] = "double_stream_modulation_img.lin.weight";
+        flux2_name_map["double_stream_modulation_txt.linear.weight"] = "double_stream_modulation_txt.lin.weight";
+        flux2_name_map["single_stream_modulation.linear.weight"]     = "single_stream_modulation.lin.weight";
+        for (int i = 0; i < num_layers; ++i) {
+            std::string block_prefix = "transformer_blocks." + std::to_string(i) + ".";
+            std::string dst_prefix   = "double_blocks." + std::to_string(i) + ".";
+
+            flux2_name_map[block_prefix + "ff.linear_in.weight"]          = dst_prefix + "img_mlp.0.weight";
+            flux2_name_map[block_prefix + "ff.linear_out.weight"]         = dst_prefix + "img_mlp.2.weight";
+            flux2_name_map[block_prefix + "ff_context.linear_in.weight"]  = dst_prefix + "txt_mlp.0.weight";
+            flux2_name_map[block_prefix + "ff_context.linear_out.weight"] = dst_prefix + "txt_mlp.2.weight";
+        }
+        for (int i = 0; i < num_single_layers; ++i) {
+            std::string block_prefix = "single_transformer_blocks." + std::to_string(i) + ".";
+            std::string dst_prefix   = "single_blocks." + std::to_string(i) + ".";
+
+            flux2_name_map[block_prefix + "attn.to_qkv_mlp_proj.weight"] = dst_prefix + "linear1.weight";
+            flux2_name_map[block_prefix + "attn.to_out.weight"]          = dst_prefix + "linear2.weight";
+        }
+        return flux2_name_map;
+    }();
+
+    replace_with_prefix_map(name, flux2_name_map);
+
+    return convert_diffusers_dit_to_original_flux(name);
+}
+
 static std::string convert_diffusers_dit_to_original_flux3(std::string name) {
     static const std::vector<std::pair<std::string, std::string>> prefix_map = {
         {"single_transformer_blocks.", "single_blocks."},
@@ -1175,8 +1207,10 @@ std::string convert_diffusion_model_name(std::string name, std::string prefix, S
         name = convert_diffusers_unet_to_original_sdxl(name);
     } else if (sd_version_is_sd3(version)) {
         name = convert_diffusers_dit_to_original_sd3(name);
-    } else if (sd_version_is_flux(version) || sd_version_is_flux2(version) || sd_version_is_longcat(version) || sd_version_is_sefi_image(version)) {
+    } else if (sd_version_is_flux(version) || sd_version_is_longcat(version) || sd_version_is_sefi_image(version)) {
         name = convert_diffusers_dit_to_original_flux(name);
+    } else if (sd_version_is_flux2(version)) {
+        name = convert_diffusers_dit_to_original_flux2(name);
     } else if (sd_version_is_flux3(version)) {
         name = convert_diffusers_dit_to_original_flux3(name);
     } else if (sd_version_is_hunyuan_video(version)) {
@@ -1866,6 +1900,11 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
             "transformer_blocks",
             "single_transformer_blocks",
             "token_refiner",
+            "double_stream_modulation_",
+            "single_stream_modulation.",
+            "context_embedder.",
+            "x_embedder.",
+            "proj_out.",
         };
         for (const auto& prefix : dit_prefix_vec) {
             if (starts_with(name, prefix)) {
