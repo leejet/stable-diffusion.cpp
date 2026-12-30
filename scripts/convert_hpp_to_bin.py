@@ -10,6 +10,7 @@ def isAl_Num(l):
     #           'A'    -    'Z'          'a'    -    'z'           '0'    -    '9'    '_'
     return (l >= 65 and l <= 90) or (l >= 97 and l <= 122) or (l >= 48 and l <= 57) or 95 == l
 def cleanFile(nm):
+    global error_code, need_tail
     try:
         if os.path.exists(nm):
             os.remove(nm)
