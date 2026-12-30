@@ -877,10 +877,13 @@ lane and skips unused groups in the final pass. Wider rows use two passes.
 ConvRot can also follow RMSNorm with or without a weight vector and
 modulation. The fused kernel stores one FP32 row and two FP32 reduction
 values per thread in shared memory. The device limit determines the
-maximum row width. On AMD, LayerNorm uses the native Vulkan reduction to
-preserve variance rounding. Its following multiply or modulation can still
-fuse with ConvRot and quantization. Other devices require a whole number
-of pairs of 512-column passes for fused LayerNorm.
+maximum row width. Fused LayerNorm requires a whole number of pairs of
+512-column passes. On RADV the LayerNorm, multiply and ConvRot fusion
+adds epsilon in the fused multiply-add for the second moment before
+subtracting the squared mean. This matches the rounding of the native
+Vulkan reduction. Other AMD drivers keep LayerNorm separate. AMD can
+still fuse the following multiply or modulation with ConvRot and
+quantization when LayerNorm runs separately.
 
 When the INT8 projection itself can apply SwiGLU, it writes only the
 activated half of the channels. A separate dispatch performs ConvRot and
@@ -945,10 +948,11 @@ Devices supporting Wave32 can use a 64×64 tile with two waves for
 fewer than 128 rows or widths divisible by 64 but not by 128. The shared shader uses the subgroup
 width for panel loads and tail stores.
 For wide matrices with a projection width divisible by 256, the
-four-vector kernel can use 256×256 tiles. Eight Wave64 subgroups
-each compute 128×64 values. This requires 512 workgroup invocations and
-48 KiB of shared memory (56 KiB for INT8 SwiGLU). Four adjacent row tiles
-reuse the same weights. The kernels mask partial token rows.
+four-vector kernel can use 256×256 tiles. The dispatcher requires
+512 workgroup invocations and a shared memory budget of 48 KiB
+(56 KiB for INT8 SwiGLU). By default, eight Wave64 subgroups each
+compute 128×64 values. Four adjacent row tiles reuse the same weights.
+The kernels mask partial token rows.
 
 Bias-free expanding projections can use the large tile at 2048 rows.
 SwiGLU and contracting residual projections can also qualify at 1024 rows
@@ -958,6 +962,22 @@ width. Large SwiGLU and residual tiles interleave 32 rows during panel
 loads. Other large tiles interleave 16. With four row tiles and at least
 a wave of interleaved rows, adjacent workgroups start two K panels apart
 and wrap around. The host bounds K to keep all partial sums in INT32.
+
+On RADV, wide projections unroll eight 64-element K panels when
+K is divisible by 512. The loop reuses the same shared memory for each
+panel. Other widths keep the single-panel loop. Unrolled 256×256
+SwiGLU and residual projections store consecutive rows together for
+each K vector in shared memory, with one padding vector between groups.
+
+On RADV devices supporting Wave32, unrolled large tiles can use sixteen
+waves that each compute 64×64 values and store directly. SwiGLU requires
+complete row tiles to avoid allocating two accumulator scratch arrays.
+Plain projections without bias or residuals use Wave32 when the output
+width is at least K and the row count covers pairs of complete 256-row
+tiles. This also makes square projections eligible for large tiles.
+The minimum is 2048 rows, or 1024 rows for a 2 KiB aligned input stride.
+An odd number of large row tiles falls back to the existing Wave64
+selection for plain projections.
 
 For a broadcast gate, complete residual fragments load the gate and skip
 through integer views and write the scaled FP32 result directly with a

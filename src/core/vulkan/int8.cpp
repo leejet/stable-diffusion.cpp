@@ -80,7 +80,7 @@ namespace sd_vulkan_i8 {
         const ggml_ext_vulkan_api* api;
         ggml_ext_vulkan_device_info info;
         ggml_ext_vulkan_compute_info compute;
-        bool subgroup, cm1_amd, cm2, cm2_small, amd;
+        bool subgroup, cm1_amd, cm2, cm2_small, amd, radv;
         bool w4a4_cm2;
         uint32_t cm_m, cm_n, cm_k;
     };
@@ -91,9 +91,11 @@ namespace sd_vulkan_i8 {
         d            = {};
         if (!query || !compute)
             return false;
-        d.api        = query();
-        d.amd        = sd_backend_is_amd_vulkan(dev);
-        auto service = compute();
+        d.api                   = query();
+        d.amd                   = sd_backend_is_amd_vulkan(dev);
+        const char* description = ggml_backend_dev_description(dev);
+        d.radv                  = d.amd && description && std::strstr(description, "RADV");
+        auto service            = compute();
         if (!d.api->device_info(dev, &d.info) || !service->properties(dev, &d.compute))
             return false;
         const bool wave32 = d.info.subgroup_size == 32 ||
@@ -313,7 +315,7 @@ namespace sd_vulkan_i8 {
         return count;
     }
 
-    static int match_modulate_convrot(const Device& device, const ggml_cgraph* graph, int quant_idx, int* indices) {
+    static int match_modulate_convrot(const Device& device, const ggml_cgraph* graph, int quant_idx, int* indices, bool mul_only = false) {
         if (quant_idx < 1 || quant_idx >= count_nodes(graph)) {
             return 0;
         }
@@ -323,11 +325,9 @@ namespace sd_vulkan_i8 {
         }
         const ggml_tensor* nodes[4]{};
 
-        const ggml_tensor* mod = nullptr;
-        const bool affine      = sd_ggml_modulate_describe(quant->src[0]);
-        // RADV can round fused LayerNorm variance differently, changing INT8 bins.
-        // Keep its native normalization and fuse only the following multiply.
-        const bool include_norm = !affine && !device.amd;
+        const ggml_tensor* mod  = nullptr;
+        const bool affine       = sd_ggml_modulate_describe(quant->src[0]);
+        const bool include_norm = !affine && !mul_only && (!device.amd || device.radv);
         const int count         = include_norm ? 3 : 2;
         if (affine) {
             nodes[0]                  = quant->src[0];
@@ -436,12 +436,13 @@ namespace sd_vulkan_i8 {
                 return count;
             }
         }
-        if (op != (device.amd ? GGML_OP_MUL : GGML_OP_NORM) && !sd_ggml_modulate_describe(node(graph, i))) {
+        const bool mul_only = device.amd && op == GGML_OP_MUL;
+        if (!mul_only && op != GGML_OP_NORM && !sd_ggml_modulate_describe(node(graph, i))) {
             return 0;
         }
         const int count = op == GGML_OP_NORM ? 3 : 2;
         int indices[4];
-        if (match_modulate_convrot(device, graph, i + count - 1, indices) != count) {
+        if (match_modulate_convrot(device, graph, i + count - 1, indices, mul_only) != count) {
             return 0;
         }
         for (int j = 0; j < count; ++j) {
@@ -863,9 +864,10 @@ namespace sd_vulkan_i8 {
                 pipeline = SD_VK_PIPELINE(indexed_rms_convrot, 7, ModulateParameters);
             }
             pipeline.full_subgroups    = rms;
-            const uint32_t constants[] = {k, uint32_t(affine), uint32_t(shift != nullptr), uint32_t(group == ROT_GROUP), uint32_t(rms ? weighted : norm)};
+            const uint32_t constants[] = {k, uint32_t(affine), uint32_t(shift != nullptr), uint32_t(group == ROT_GROUP), uint32_t(rms ? weighted : norm),
+                                          uint32_t(d.radv && norm)};
             pipeline.constants         = constants;
-            pipeline.constant_count    = 5;
+            pipeline.constant_count    = rms ? 5 : 6;
             status                     = d.api->dispatch(e->backend, &pipeline, bindings.data(), &pc, groups);
         } else {
             ggml_ext_vulkan_binding bindings[] = {{x}, packed, scales};
@@ -1039,18 +1041,26 @@ namespace sd_vulkan_i8 {
                     return dispatch(pipeline, glu ? I8_SMALL_TILE / 2 : I8_SMALL_TILE, I8_SMALL_TILE,
                                     {I8_PANEL_VECTORS, I8_ROW_TILES, 1, gate_stride, gate_rows, I8_SMALL_THREADS, WAVE32}, 0, rows);
                 }
-                pipeline.required_subgroup_size = WAVE64;
-                constexpr uint32_t large_tile   = 2 * GEMM_TILE;
-                constexpr uint32_t row_group    = 2 * I8_ROW_TILES;
+                constexpr uint32_t large_tile = 2 * GEMM_TILE;
+                constexpr uint32_t row_group  = 2 * I8_ROW_TILES;
                 // On gfx1200 a full row group benefits from interleaving long,
                 // aligned panels. Short residuals need more rows to amortize it.
                 constexpr uint32_t panel_alignment = 2048;
                 const bool full_group = rows >= row_group * large_tile;
                 const bool interleaved = k % panel_alignment == 0;
                 const bool wide = !deep_k && (full_group || (interleaved && rows >= row_group * GEMM_TILE && (!residual || k > output_cols)));
+                // Unroll complete panel groups only. Larger groups increase shader size on RADV.
+                constexpr uint32_t unroll = 8;
+                const uint32_t steps      = d.radv && wide && k % (unroll * I8_PANEL_ELEMENTS) == 0 ? unroll : 1;
+                // On gfx1200 plain projections run faster with pairs of
+                // large row tiles. Both direct stores require complete, bias-free tiles.
+                const bool paired_tiles   = rows % (2 * large_tile) == 0;
+                const bool direct_wave32  = steps > 1 && d.info.subgroup_min_size <= WAVE32 &&
+                                            (glu ? rows % large_tile == 0 : !residual && paired_tiles);
                 // On gfx1200 large residual tiles pay off with full row groups and at least a 2:1 contraction.
                 const bool contraction = residual && k >= 2ull * output_cols && interleaved && rows % (I8_ROW_TILES * large_tile) == 0;
-                const bool expansion   = glu ? (full_group || rows % large_tile == 0) : (!residual && full_group && output_cols > k);
+                const bool plain       = !residual && ((full_group && output_cols > k) || (direct_wave32 && output_cols >= k));
+                const bool expansion   = glu ? (full_group || rows % large_tile == 0) : plain;
                 const bool large       = wide && (expansion || contraction) && !op.bias &&
                                          output_cols % (glu ? large_tile / 2 : large_tile) == 0 &&
                                          d.info.max_group_size[0] >= 2 * GEMM_THREADS && d.info.max_group_invocations >= 2 * GEMM_THREADS &&
@@ -1060,8 +1070,11 @@ namespace sd_vulkan_i8 {
                 constexpr uint32_t wave_rows = WAVE64 / I8_PANEL_VECTORS;
                 const uint32_t interleave = !wide ? 1u : (large || interleaved ? wave_rows : 2u);
                 const uint32_t panel_rows = large && (glu || residual) ? 2 * interleave : interleave;
-                status                    = dispatch(pipeline, glu ? tile / 2 : tile, tile,
-                                                     {deep_k ? deep_vectors : I8_PANEL_VECTORS, row_tiles, panel_rows, gate_stride, gate_rows, tile / GEMM_WAVE_COLS * GEMM_WAVE_ROWS * WAVE64, WAVE64}, 0, rows);
+                const uint32_t threads    = large ? 2 * GEMM_THREADS : GEMM_THREADS;
+                const uint32_t wave       = large && direct_wave32 ? WAVE32 : WAVE64;
+                pipeline.required_subgroup_size = wave;
+                status = dispatch(pipeline, glu ? tile / 2 : tile, tile,
+                                  {deep_k ? deep_vectors : I8_PANEL_VECTORS, row_tiles, panel_rows, gate_stride, gate_rows, threads, wave, steps}, 0, rows);
             } else {
                 uint32_t coop_rows = 0;
                 if (d.cm_m && k % d.cm_k == 0 && cols % (4 * d.cm_n) == 0 &&
@@ -1598,12 +1611,15 @@ void sd_ggml_register_vulkan_i8(ggml_backend_dev_t device) {
         ggml_op op;
         const char* name;
     } fusions[] = {
-        {info.amd ? GGML_OP_MUL : GGML_OP_NORM, info.amd ? "sd.mul_convrot.vulkan.v1" : "sd.norm_convrot.vulkan.v1"},
+        {GGML_OP_MUL, "sd.mul_convrot.vulkan.v1"},
+        {GGML_OP_NORM, "sd.norm_convrot.vulkan.v1"},
         {GGML_OP_RMS_NORM, "sd.rms_modulate_convrot.vulkan.v1"},
         {GGML_OP_GLU, "sd.swiglu_convrot.vulkan.v1"},
         {GGML_OP_UNARY, "sd.unary_convrot.vulkan.v1"},
         {GGML_OP_SCALE, "sd.scale_convrot.vulkan.v1"}};
     for (const auto& fusion : fusions) {
+        if ((fusion.op == GGML_OP_MUL && !info.amd) || (fusion.op == GGML_OP_NORM && info.amd && !info.radv))
+            continue;
         d.op   = fusion.op;
         d.name = fusion.name;
         GGML_ASSERT(ggml_ext_register_kernel(device, &d));
