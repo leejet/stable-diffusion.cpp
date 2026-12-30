@@ -7,12 +7,11 @@ ERR = 2  # read error
 ERS = 3  # syntax error or keyboard interrupt
 ERW = 4  # write error
 error_code = 0
-need_tail = True
 def isAl_Num(l):
     #           'A'    -    'Z'          'a'    -    'z'           '0'    -    '9'    '_'
     return (l >= 65 and l <= 90) or (l >= 97 and l <= 122) or (l >= 48 and l <= 57) or 95 == l
 def cleanFile(nm):
-    global error_code, need_tail
+    global error_code
     try:
         if os.path.exists(nm):
             os.remove(nm)
@@ -22,11 +21,9 @@ def cleanFile(nm):
                 os.remove(nm)
         except:
             print(f"{ERP}error deleting \"{nm}\"")
-            need_tail = True
             error_code = ERW
     except:
         print(f"{ERP}error deleting \"{nm}\"")
-        need_tail = True
         error_code = ERW
 
 parser = argparse.ArgumentParser(description="Converts embedded in *.hpo tokenizers into binary form.")
@@ -62,12 +59,13 @@ f.seek(0, 2)
 s = f.tell()
 print(f"parsing {IFL}, {s} bytes")
 array_name = ""
-is_written = False
 array_data = bytearray()
+is_filled = False
 token = ""
 last_token = ""
 is_array = False
 a5 = False
+need_tail = True
 p = 0
 c = 0
 try:
@@ -132,7 +130,7 @@ try:
                     array_name = last_token
                     last_token = ""
                 elif 123 == l:  # {
-                    if is_written:
+                    if is_filled:
                         print(f"{ERP}the header should contain exactly 1 array")
                         error_code = ERS
                         break
@@ -157,19 +155,7 @@ try:
                     e = p + c + 2
                     print("\r%0.2f%%,\t%s\u001b[K" % (e / s * 100, array_name))
                     need_tail = abs(e - s) / s >= 0.00005
-                    try:
-                        with open(TFL, "wb") as o:
-                            o.write(array_data)
-                            is_written = True
-                    except KeyboardInterrupt:
-                        error_code = ERS
-                        break
-                    except:
-                        print(f"{ERP}error writing \"{TFL}\"")
-                        error_code = ERW
-                        break
-                    array_data = bytearray()
-                    array_name = ""
+                    is_filled = True
                     is_array = False
                     a5 = False
                 elif 32 == l and is_array and NXD:
@@ -189,26 +175,33 @@ try:
     f.close()
 except:
     f.close()
-
-if error_code == 0 and (is_array or s == 0 or not is_written):
+if error_code == 0 and (is_array or s == 0 or not is_filled):
     error_code = ERS
-if error_code == ERS:
-    print(f"{ERP}interrupted or is unsupported syntax in {IFL}.\nNote that syntax should be \"a[]=\u007b0x00,0x01\u007d;\" and comments and digraphs aren't supported.")
-elif error_code == ERR:
-    print(f"{ERP}cannot read {IFL}")
 
 cleanFile(args.output_bin)
 if error_code:
     print(f"{ERP}\"{args.output_bin}\" decoding incomplete, stopped at position {p + c}, last token was: \"{last_token}\"")
-    need_tail = True
 else:
+    try:
+        with open(TFL, "wb") as o:
+            o.write(array_data)
+    except KeyboardInterrupt:
+        error_code = ERS
+    except:
+        print(f"{ERP}error writing \"{TFL}\"")
+        error_code = ERW
+if not error_code:
     try:
         os.rename(TFL, args.output_bin)
     except:
         print(f"{ERP}error renaming to \"{args.output_bin}\"")
         error_code = ERW  # treat as write error
-        need_tail = True
 cleanFile(TFL)
-if need_tail:
+
+if error_code == ERS:
+    print(f"{ERP}interrupted or is unsupported syntax in {IFL}.\nNote that syntax should be \"a[]=\u007b0x00,0x01\u007d;\" and comments and digraphs aren't supported.")
+elif error_code == ERR:
+    print(f"{ERP}cannot read {IFL}")
+if need_tail or error_code:
     print()
 quit(error_code)
