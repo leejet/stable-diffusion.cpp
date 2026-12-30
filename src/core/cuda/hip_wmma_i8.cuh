@@ -19,9 +19,9 @@ namespace sd_hip::wmma_i8 {
         return dim3(n / block_cols, (m + block_rows - 1) / block_rows);
     }
 
+    template <int group = 8>
     static __device__ __forceinline__ int2 block_origin() {
         // Visit a group of row tiles per column to reuse packed weights.
-        constexpr int group = 8;
         const int first     = blockIdx.y / group * group;
         const int height    = min(group, int(gridDim.y) - first);
         const int index     = (blockIdx.y - first) * gridDim.x + blockIdx.x;
@@ -33,7 +33,8 @@ namespace sd_hip::wmma_i8 {
                       DenseBias,
                       SwigluBias,
                       BiasResidual,
-                      Residual };
+                      Residual,
+                      ScaledResidual };
 
     template <Pass pass>
     constexpr bool is_swiglu = pass == Pass::Swiglu || pass == Pass::SwigluBias;
@@ -44,6 +45,7 @@ namespace sd_hip::wmma_i8 {
         const void* skip;
         const int32_t* ids;
         size_t stride_bytes;
+        float output_scale;
     };
 
     template <Pass pass, typename F32, typename Acc, int Columns>
@@ -51,6 +53,11 @@ namespace sd_hip::wmma_i8 {
         constexpr bool glu    = is_swiglu<pass>;
         constexpr int outputs = sizeof(F32) / sizeof(float);
         auto dequantize = [&](Acc sum, int col) {
+            if constexpr (pass == Pass::ScaledResidual) {
+                // Keep the graph's scale after both dequantization products under fast math.
+#pragma clang fp reassociate(off)
+                return __builtin_convertvector(sum, F32) * scale * ws[col] * epilogue.output_scale;
+            }
             if constexpr (pass == Pass::DenseBias || pass == Pass::BiasResidual || pass == Pass::SwigluBias) {
                 // Match the separate rounding of the HIP INT32 dequantization kernel.
 #pragma clang fp contract(off) reassociate(off)
@@ -71,9 +78,9 @@ namespace sd_hip::wmma_i8 {
 #pragma unroll
                 for (int t = 0; t < outputs; ++t)
                     value[t] = (value[t] * up[t]) / (1.f + expf(-value[t]));
-            } else if constexpr (pass == Pass::Residual || pass == Pass::BiasResidual) {
+            } else if constexpr (pass == Pass::Residual || pass == Pass::BiasResidual || pass == Pass::ScaledResidual) {
                 const auto* table = static_cast<const F32*>(epilogue.table);
-                const size_t base = pass == Pass::BiasResidual ? 0 : epilogue.ids[row] * (epilogue.stride_bytes / sizeof(F32));
+                const size_t base = epilogue.ids ? epilogue.ids[row] * (epilogue.stride_bytes / sizeof(F32)) : 0;
                 F32 gate          = table[base + col];
                 F32 skip          = static_cast<const F32*>(epilogue.skip)[at];
 #pragma unroll

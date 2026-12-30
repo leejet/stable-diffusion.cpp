@@ -20,7 +20,7 @@ static __device__ __forceinline__ float warp_sum8(float value) {
     return value;
 }
 
-template <class Map, class Out, bool rms = true>
+template <class Map, class Out, bool rms, bool full_single>
 struct I8RopeStore : cutlass::epilogue::threadblock::VisitorAuxStore<Map, float, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, cute::_1, int64_t>> {
     using Base = cutlass::epilogue::threadblock::VisitorAuxStore<Map, float, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, cute::_1, int64_t>>;
     struct Arguments : Base::Arguments {
@@ -70,14 +70,21 @@ struct I8RopeStore : cutlass::epilogue::threadblock::VisitorAuxStore<Map, float,
                 for (int j = 0; j < 2; ++j) {
                     auto coord = coords(i + j);
                     int row = cute::get<0>(coord), col = cute::get<1>(coord);
-                    int heads = cute::get<1>(this->problem_shape) / 128;
-                    if (cute::elem_less(coord, this->problem_shape)) {
-                        float4 value  = j ? vb : va;
-                        int local     = col % 128;
-                        int64_t token = row, batch = 0, head = col / 128;
-                        if (extra->tokens < cute::get<0>(this->problem_shape)) {
-                            token = row % extra->tokens;
-                            batch = row / extra->tokens;
+                    if (full_single || cute::elem_less(coord, this->problem_shape)) {
+                        float4 value    = j ? vb : va;
+                        const int local = unsigned(col) % 128;
+                        const int head  = unsigned(col) / 128;
+                        int64_t token = row, offset;
+                        if constexpr (full_single) {
+                            offset = (head * int(extra->tokens) + row) * 128 + local;
+                        } else {
+                            const int heads = cute::get<1>(this->problem_shape) / 128;
+                            int64_t batch   = 0;
+                            if (extra->tokens < cute::get<0>(this->problem_shape)) {
+                                token = row % extra->tokens;
+                                batch = row / extra->tokens;
+                            }
+                            offset = ((batch * heads + head) * (extra->tokens + extra->prefix_tokens) + token + extra->prefix_tokens) * 128 + local;
                         }
                         float4 r = value;
                         if constexpr (rms) {
@@ -92,7 +99,6 @@ struct I8RopeStore : cutlass::epilogue::threadblock::VisitorAuxStore<Map, float,
                             r.z = __fadd_rn(__fmul_rn(value.z, p1.x), __fmul_rn(value.w, p1.y));
                             r.w = __fadd_rn(__fmul_rn(value.z, p1.z), __fmul_rn(value.w, p1.w));
                         }
-                        int64_t offset = ((batch * heads + head) * (extra->tokens + extra->prefix_tokens) + token + extra->prefix_tokens) * 128 + local;
                         if constexpr (std::is_same<Out, half>::value) {
                             half2 a    = __floats2half2_rn(__fmul_rn(r.x, extra->scale), __fmul_rn(r.y, extra->scale));
                             half2 b    = __floats2half2_rn(__fmul_rn(r.z, extra->scale), __fmul_rn(r.w, extra->scale));
@@ -114,18 +120,20 @@ struct I8RopeStore : cutlass::epilogue::threadblock::VisitorAuxStore<Map, float,
     }
 };
 
-template <class Out, bool RMS = true>
+template <class Out, bool RMS = true, bool FullSingle = false>
 struct ProjectionKernel {
-    using Tile    = sd_i8_tiles::Wide::Tile;
+    using Wide    = sd_i8_tiles::Wide;
+    using Tall    = cutlass::gemm::GemmShape<Wide::Tile::kN, Wide::Tile::kM, Wide::Tile::kK>;
+    using Tile    = std::conditional_t<FullSingle, Tall, Wide::Tile>;
     using Warp    = sd_i8_tiles::Wide::Warp;
-    using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>;
+    using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<FullSingle ? Wide::kBand : 1>;
     using Map     = cutlass::epilogue::threadblock::OutputTileThreadLayout<Tile, Warp, float, 4, 1>;
     using Col     = cutlass::epilogue::threadblock::VisitorColBroadcast<Map, float, cute::Stride<cute::_1, cute::_0, int>>;
     using Row     = cutlass::epilogue::threadblock::VisitorRowBroadcast<Map, float, cute::Stride<cute::_0, cute::_1, int>>;
     using Mul     = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiplies, float, float, cutlass::FloatRoundStyle::round_to_nearest>;
     using ScaleX  = cutlass::epilogue::threadblock::Sm80EVT<Mul, cutlass::epilogue::threadblock::VisitorAccFetch, Col>;
     using ScaleW  = cutlass::epilogue::threadblock::Sm80EVT<Mul, ScaleX, Row>;
-    using Store   = I8RopeStore<Map, Out, RMS>;
+    using Store   = I8RopeStore<Map, Out, RMS, FullSingle>;
     using EVT     = cutlass::epilogue::threadblock::Sm80EVT<Store, ScaleW>;
     using Kernel  = typename cutlass::gemm::kernel::DefaultGemmWithVisitor<
         int8_t,
@@ -215,9 +223,9 @@ bool sd_cuda_i8_rope_supports(ggml_backend_dev_t device, const ggml_tensor* mat,
     return interleaved != 0;
 }
 
-template <class Out, bool RMS = true>
+template <class Out, bool RMS = true, bool FullSingle = false>
 static cudaError_t projection_launch(cudaStream_t stream, const ggml_tensor* mat, const ggml_tensor* view, const ggml_tensor* norm, const ggml_tensor* mul, const ggml_tensor* rope, void* output, float scale, int64_t prefix_tokens) {
-    using P    = ProjectionKernel<Out, RMS>;
+    using P    = ProjectionKernel<Out, RMS, FullSingle>;
     using Gemm = typename P::Gemm;
     SDI8Operation op;
     if (!sd_ggml_i8_describe(mat, &op))
@@ -339,6 +347,16 @@ static bool overlaps(const ggml_tensor* a, const ggml_tensor* b) {
     return x <= y ? y - x < ggml_nbytes(a) : x - y < ggml_nbytes(b);
 }
 
+static bool use_full_single_projection(ggml_backend_dev_t device, const ggml_tensor* mat, const ggml_tensor* view) {
+    using P = ProjectionKernel<float, true, true>;
+    const int64_t rows = ggml_nrows(mat), n = mat->ne[0];
+    // The unpredicated store uses 32-bit offsets into one unprefixed sequence.
+    if (rows != view->ne[2] || rows % P::Tile::kM || n % P::Tile::kN || rows * n > INT_MAX)
+        return false;
+    const auto info = sd_i8_tiles::device_info(device);
+    return info.major == 8 && info.minor == 9 && info.shared >= sizeof(P::Kernel::SharedStorage);
+}
+
 static ggml_status projection_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void*, void*) {
     const auto* mat    = nodes[0];
     const auto* view   = nodes[1];
@@ -346,7 +364,8 @@ static ggml_status projection_execute(const ggml_ext_execution_context* executio
     const auto* concat = nodes[key ? count == 7 ? 5 : 4 : 2];
     const bool joined  = concat->op == GGML_OP_CONCAT;
     auto* dst          = nodes[count - 1];
-    auto reg           = ggml_backend_dev_backend_reg(ggml_backend_get_device(execution->backend));
+    auto device        = ggml_backend_get_device(execution->backend);
+    auto reg           = ggml_backend_dev_backend_reg(device);
     auto query         = reinterpret_cast<ggml_ext_cuda_context_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_cuda_context_v1"));
     ggml_ext_cuda_context context;
     if (!query || !query(execution->backend, &context))
@@ -360,7 +379,9 @@ static ggml_status projection_execute(const ggml_ext_execution_context* executio
     int64_t prefix = joined ? concat->src[0]->ne[key ? 1 : 2] : 0;
     float scale    = key && count == 7 && !joined ? param_f32(nodes[5], 0) : 1.f;
     cudaError_t error;
-    if (dst->type == GGML_TYPE_F32)
+    if (dst->type == GGML_TYPE_F32 && !joined && use_full_single_projection(device, mat, view))
+        error = projection_launch<float, true, true>(stream, mat, view, nodes[2], nodes[3], nodes[4], output, scale, 0);
+    else if (dst->type == GGML_TYPE_F32)
         error = projection_launch<float>(stream, mat, view, nodes[2], nodes[3], nodes[4], output, scale, 0);
     else if (key)
         error = projection_launch<half>(stream, mat, view, nodes[2], nodes[3], nodes[4], output, scale, prefix);

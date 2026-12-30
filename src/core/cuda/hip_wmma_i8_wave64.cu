@@ -13,6 +13,24 @@ namespace sd_hip::wmma_i8::wave64 {
 #endif
 
     template <Pass pass>
+    static __device__ __forceinline__ int2 projection_origin(int n, unsigned k) {
+        if constexpr (pass == Pass::BiasResidual)
+            return make_int2(blockIdx.x * block_cols, blockIdx.y * block_rows);
+        if constexpr (pass == Pass::Dense || pass == Pass::ScaledResidual) {
+            // On gfx1200, narrow row groups improve skip locality until repeated
+            // weight reads dominate. Larger panels need more reuse per column.
+            constexpr size_t two_block_bytes  = 20 * 1024 * 1024;
+            constexpr size_t four_block_bytes = 40 * 1024 * 1024;
+            const size_t weight_bytes         = size_t(n) * k * sizeof(int8_t);
+            if (pass == Pass::ScaledResidual && weight_bytes <= two_block_bytes)
+                return block_origin<2>();
+            if (weight_bytes <= four_block_bytes)
+                return block_origin<4>();
+        }
+        return block_origin();
+    }
+
+    template <Pass pass>
     static __global__ __launch_bounds__(max_threads) void project(const Vec* x, const Vec* w, const float* xs, const F32* ws, F32* dst, int m, int n, unsigned k, Epilogue epilogue) {
 #if __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12)
         constexpr int row_tiles = tile / fragment;
@@ -22,8 +40,7 @@ namespace sd_hip::wmma_i8::wave64 {
         static_assert(fragment * pack_depth == lanes * vector_bytes);
         const int lane    = threadIdx.x % lanes;
         const int wave    = __builtin_amdgcn_readfirstlane(threadIdx.x / lanes);
-        // Traverse adjacent columns together when the skip tensor also streams through the epilogue.
-        const int2 origin = pass == Pass::BiasResidual ? make_int2(blockIdx.x * block_cols, blockIdx.y * block_rows) : block_origin();
+        const int2 origin = projection_origin<pass>(n, k);
         const int row0    = origin.y + wave * tile;
         const int col0    = origin.x;
         if (row0 >= m)
@@ -86,7 +103,8 @@ namespace sd_hip::wmma_i8::wave64 {
     }
 
     ggml_status launch(CUDAStream stream, Pass pass, const Vec* x, const Vec* w, const float* xs, const void* ws, void* dst, int m, int n, int k, Epilogue epilogue) {
-        auto kernel = pass == Pass::BiasResidual ? project<Pass::BiasResidual> :
+        auto kernel = pass == Pass::ScaledResidual ? project<Pass::ScaledResidual> :
+                      pass == Pass::BiasResidual ? project<Pass::BiasResidual> :
                       pass == Pass::SwigluBias   ? project<Pass::SwigluBias> :
                       pass == Pass::DenseBias    ? project<Pass::DenseBias> :
                       pass == Pass::Swiglu       ? project<Pass::Swiglu> :

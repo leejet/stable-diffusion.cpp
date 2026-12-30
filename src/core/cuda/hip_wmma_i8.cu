@@ -333,16 +333,25 @@ namespace sd_hip {
             auto* g = const_cast<ggml_cgraph*>(graph);
             if (first + 2 >= ggml_graph_n_nodes(g))
                 return 0;
-            const auto* mat = ggml_graph_node(g, first);
-            const auto* mul = ggml_graph_node(g, first + 1);
-            const auto* add = ggml_graph_node(g, first + 2);
-            if (mul->op != GGML_OP_MUL || mul->src[0] != mat || add->op != GGML_OP_ADD || add->src[1] != mul ||
+            const auto* mat   = ggml_graph_node(g, first);
+            const auto* next  = ggml_graph_node(g, first + 1);
+            const bool scaled = next->op == GGML_OP_SCALE;
+            if (scaled && (first + 3 >= ggml_graph_n_nodes(g) || next->src[0] != mat || next->op_params[1] ||
+                           next->view_src || next->data || next->buffer || next->type != GGML_TYPE_F32 ||
+                           !ggml_are_same_shape(next, mat) || !ggml_is_contiguous(next)))
+                return 0;
+            const auto* projected = scaled ? next : mat;
+            const auto* mul       = ggml_graph_node(g, first + 1 + scaled);
+            const auto* add       = ggml_graph_node(g, first + 2 + scaled);
+            if (mul->op != GGML_OP_MUL || mul->src[0] != projected || add->op != GGML_OP_ADD || add->src[1] != mul ||
                 mat->data || mul->data || mat->buffer || mul->buffer ||
-                mat->view_src || mul->view_src || add->view_src || mul->type != GGML_TYPE_F32)
+                mat->view_src || mul->view_src || add->view_src || mul->type != GGML_TYPE_F32 ||
+                !ggml_are_same_shape(mul, mat) || !ggml_is_contiguous(mul))
                 return 0;
             const auto* scale = mul->src[1];
             const auto* skip  = add->src[0];
-            if (scale == mat || skip == mul || skip == mat || ggml_nelements(scale) != mat->ne[0] || scale->ne[0] != mat->ne[0] ||
+            if (scale == projected || skip == projected || scale == mat || skip == mul || skip == mat ||
+                ggml_nelements(scale) != mat->ne[0] || scale->ne[0] != mat->ne[0] ||
                 !ggml_are_same_shape(skip, mat) || !ggml_are_same_shape(add, mat))
                 return 0;
             for (const auto* t : {scale, skip, add})
@@ -360,18 +369,24 @@ namespace sd_hip {
                         return 0;
             }
             if (ggml_ext_op_get(mat) == ffn_op()) {
-                FFN p;
-                std::memcpy(&p, ggml_ext_op_attributes(mat), sizeof(p));
-                return p.down_bias && supports_ffn(device, mat, nullptr) ? 3 : 0;
+                return !scaled && supports_ffn(device, mat, nullptr) ? 3 : 0;
             }
             SDI8Operation op;
-            return describe(mat, op) && op.bias ? 3 : 0;
+            if (!describe(mat, op))
+                return 0;
+            if (scaled)
+                return op.bias ? 0 : 4;
+            return op.bias ? 3 : 0;
         }
 
-        static Pass bias_residual(ggml_tensor* const* nodes, Epilogue& post) {
-            post.table = nodes[1]->src[1]->data;
-            post.skip  = nodes[2]->src[0]->data;
-            return Pass::BiasResidual;
+        static Pass gated_residual(ggml_tensor* const* nodes, int count, Epilogue& post) {
+            post.table = nodes[count - 2]->src[1]->data;
+            post.skip  = nodes[count - 1]->src[0]->data;
+            if (count == 4) {
+                std::memcpy(&post.output_scale, nodes[1]->op_params, sizeof(post.output_scale));
+                return Pass::ScaledResidual;
+            }
+            return post.bias ? Pass::BiasResidual : Pass::Residual;
         }
 
         static ggml_status prepare_ffn(ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* workspace, void*) {
@@ -407,7 +422,7 @@ namespace sd_hip {
             Epilogue up{}, down{};
             up.bias         = p.up_bias ? data(5) : nullptr;
             down.bias       = p.down_bias ? data(5 + p.up_bias) : nullptr;
-            const Pass pass = count == 3 ? bias_residual(nodes, down) : p.down_bias ? Pass::DenseBias : Pass::Dense;
+            const Pass pass = count == 3 ? gated_residual(nodes, count, down) : p.down_bias ? Pass::DenseBias : Pass::Dense;
             const auto* skip = static_cast<const float*>(down.skip);
             for (int row = 0; row < m; row += batch) {
                 const int rows = std::min(batch, m - row);
@@ -491,8 +506,8 @@ namespace sd_hip {
             Epilogue post{};
             Pass pass = op.bias ? Pass::DenseBias : Pass::Dense;
             post.bias = op.bias ? op.bias->data : nullptr;
-            if (count == 3) {
-                pass = bias_residual(nodes, post);
+            if (count >= 3) {
+                pass = gated_residual(nodes, count, post);
             } else if (glu) {
                 pass = op.bias ? Pass::SwigluBias : Pass::Swiglu;
             } else if (count == 2) {

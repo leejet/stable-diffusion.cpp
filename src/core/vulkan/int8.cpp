@@ -1048,18 +1048,20 @@ namespace sd_vulkan_i8 {
                 const bool full_group = rows >= row_group * large_tile;
                 const bool interleaved = k % panel_alignment == 0;
                 const bool wide = !deep_k && (full_group || (interleaved && rows >= row_group * GEMM_TILE && (!residual || k > output_cols)));
-                // Reserve the large tile for expanding projections. Avoid an extra
-                // partial tile for small gate/up matrices.
-                const bool expansion = glu ? (full_group || rows % large_tile == 0) : (full_group && output_cols > k);
-                const bool large     = wide && expansion && !residual && !op.bias &&
-                                       output_cols % (glu ? large_tile / 2 : large_tile) == 0 &&
-                                       d.info.max_group_size[0] >= 2 * GEMM_THREADS && d.info.max_group_invocations >= 2 * GEMM_THREADS &&
-                                       d.compute.shared_memory >= i8_cm1_amd_shared(I8_PANEL_VECTORS, glu != nullptr, large_tile);
+                // On gfx1200 large residual tiles pay off with full row groups and at least a 2:1 contraction.
+                const bool contraction = residual && k >= 2ull * output_cols && interleaved && rows % (I8_ROW_TILES * large_tile) == 0;
+                const bool expansion   = glu ? (full_group || rows % large_tile == 0) : (!residual && full_group && output_cols > k);
+                const bool large       = wide && (expansion || contraction) && !op.bias &&
+                                         output_cols % (glu ? large_tile / 2 : large_tile) == 0 &&
+                                         d.info.max_group_size[0] >= 2 * GEMM_THREADS && d.info.max_group_invocations >= 2 * GEMM_THREADS &&
+                                         d.compute.shared_memory >= i8_cm1_amd_shared(I8_PANEL_VECTORS, glu != nullptr, large_tile);
                 const uint32_t tile       = large ? large_tile : GEMM_TILE;
                 const uint32_t row_tiles  = wide && !large && (glu || (residual && k > output_cols)) ? row_group : I8_ROW_TILES;
-                const uint32_t interleave = !wide ? 1u : (large || interleaved ? 16u : 2u);
+                constexpr uint32_t wave_rows = WAVE64 / I8_PANEL_VECTORS;
+                const uint32_t interleave = !wide ? 1u : (large || interleaved ? wave_rows : 2u);
+                const uint32_t panel_rows = large && (glu || residual) ? 2 * interleave : interleave;
                 status                    = dispatch(pipeline, glu ? tile / 2 : tile, tile,
-                                                     {deep_k ? deep_vectors : I8_PANEL_VECTORS, row_tiles, interleave, gate_stride, gate_rows, tile / GEMM_WAVE_COLS * GEMM_WAVE_ROWS * WAVE64, WAVE64}, 0, rows);
+                                                     {deep_k ? deep_vectors : I8_PANEL_VECTORS, row_tiles, panel_rows, gate_stride, gate_rows, tile / GEMM_WAVE_COLS * GEMM_WAVE_ROWS * WAVE64, WAVE64}, 0, rows);
             } else {
                 uint32_t coop_rows = 0;
                 if (d.cm_m && k % d.cm_k == 0 && cols % (4 * d.cm_n) == 0 &&

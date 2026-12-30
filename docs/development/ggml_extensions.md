@@ -447,17 +447,23 @@ within the up projection's INT32 accumulator and SwiGLU output budget.
 Views of weights, computed weights, unsupported devices or layouts, and
 possible accumulator overflow retain the separate operations.
 
-On Wave64, a biased projection or a combined FFN with a down bias can
-also apply a per-channel multiplier and add a matching FP32 residual
-before writing the result. The multiplier and residual must be aligned
-and contiguous. The matcher requires adjacent multiply and add nodes,
-and the graph must permit fusion of both intermediate results. For a
+On Wave64, a biased projection, a bias-free projection followed by a
+zero-offset scalar scale, or a combined FFN with or without a down bias
+can apply a per-channel multiplier and add a matching FP32 residual
+before writing the result. The scalar scale rounds separately after
+dequantization. The multiplier and residual must be aligned and
+contiguous. The matcher requires adjacent multiply and add nodes,
+and the graph must permit fusion of all intermediate results. For a
 preallocated output, the matcher rejects input views and buffers that
 could overlap the output and corrupt later batches. The kernel
 preserves the separate FP32 rounding of the multiply and add.
-It visits adjacent column tiles together to improve locality when
-streaming the residual. Include both operations in the baseline when
-comparing times against this kernel.
+The biased path visits adjacent column tiles together to improve locality
+when streaming the residual. The scaled residual path groups two row
+blocks per column for weights up to 20 MiB. It and the plain bias-free
+projection otherwise use four blocks up to 40 MiB and eight above that.
+These are scheduling choices measured on gfx1200. Larger weights benefit
+from more reuse per column. Include packing and the separate dequantization,
+scale, multiply and add in timing comparisons.
 
 `src/core/cuda/i8_gated_residual.cu` implements
 `INT8 GEMM -> [Scale] -> Mul(gate) -> Add(residual) -> [Concat]` as a registered
@@ -938,17 +944,25 @@ The AMD INT8 CM1 kernel uses 128×128 projection tiles by default.
 Devices supporting Wave32 can use a 64×64 tile with two waves for
 fewer than 128 rows or widths divisible by 64 but not by 128. The shared shader uses the subgroup
 width for panel loads and tail stores.
-For matrices with at least 2048 rows and a projection width divisible by
-256, the four-vector kernel can use 256×256 tiles. Eight Wave64 subgroups
+For wide matrices with a projection width divisible by 256, the
+four-vector kernel can use 256×256 tiles. Eight Wave64 subgroups
 each compute 128×64 values. This requires 512 workgroup invocations and
 48 KiB of shared memory (56 KiB for INT8 SwiGLU). Four adjacent row tiles
 reuse the same weights. The kernels mask partial token rows.
 
-INT8 uses the larger tile for bias-free projections and SwiGLU. Residual
-projections and the eight-vector kernel keep 128×128 tiles. On the larger
-tile, loads interleave 16 rows. On the smaller tile, the four-vector kernel
-groups eight tiles at 2048 rows and above, interleaving 16 rows for a
-2 KiB aligned INT8 row stride and two rows otherwise.
+Bias-free expanding projections can use the large tile at 2048 rows.
+SwiGLU and contracting residual projections can also qualify at 1024 rows
+with a 2 KiB aligned INT8 row stride. Residuals need complete groups
+of four large row tiles and an input width at least twice the output
+width. Large SwiGLU and residual tiles interleave 32 rows during panel
+loads. Other large tiles interleave 16. With four row tiles and at least
+a wave of interleaved rows, adjacent workgroups start two K panels apart
+and wrap around. The host bounds K to keep all partial sums in INT32.
+
+For a broadcast gate, complete residual fragments load the gate and skip
+through integer views and write the scaled FP32 result directly with a
+cooperative store. Indexed gates and partial fragments still use shared
+memory for the elementwise operations.
 
 `src/core/vulkan/bf16.cpp` registers a preferred `MUL_MAT` kernel on AMD
 devices that support Wave64 and 16×16×16 KHR cooperative matrices. The
