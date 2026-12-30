@@ -283,8 +283,7 @@ std::string T5UniGramTokenizer::decode_token(int token_id) const {
 std::string T5UniGramTokenizer::normalize(const std::string& input) const {
     // Ref: https://github.com/huggingface/tokenizers/blob/1ff56c0c70b045f0cd82da1af9ac08cd4c7a6f9f/bindings/python/py_src/tokenizers/implementations/sentencepiece_unigram.py#L29
     // TODO: nmt-nfkc
-    std::string normalized = std::regex_replace(input, std::regex(" {2,}"), " ");
-    return normalized;
+    return trim(std::regex_replace(input, std::regex(R"(\s+)"), " "));
 }
 
 bool T5UniGramTokenizer::encode(const std::string& input, std::vector<int>& result, on_new_token_cb_t on_new_token_cb, std::string* error) {
