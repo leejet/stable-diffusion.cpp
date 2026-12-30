@@ -14,6 +14,9 @@ FLUX.3 Image Klein uses a FLUX.3 diffusion transformer, the FLUX.2 VAE, and Qwen
 
 Use the root `model.safetensors` for the diffusion model.
 
+[ConvRot GGUF files](https://huggingface.co/molbal/Flux-3-Klein-GGUF) (`Q4_CR_L`, `Q4_CR`, and `Q8_CR`) require the bundled ggml.
+Both packed INT4 variants use [INT8 activations](../guides/int8_convrot.md#packed-int4-convrot) in sd.cpp.
+
 ## Usage
 
 ### Web UI

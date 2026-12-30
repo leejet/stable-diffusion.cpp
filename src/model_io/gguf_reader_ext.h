@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "core/util.h"
@@ -36,6 +37,7 @@ enum class GGUFMetadataType : uint32_t {
 class GGUFReader {
 private:
     std::vector<GGUFTensorInfo> tensors_;
+    std::unordered_map<std::string, std::string> comfy_quant_;
     bool has_wide_tensors_    = false;
     uint64_t remaining_bytes_ = 0;
     size_t data_offset_;
@@ -124,6 +126,17 @@ private:
         uint32_t type = 0;
         if (!safe_read(fin, type))
             return false;
+
+        static const std::string prefix = "comfy.gguf.quant.";
+        if (starts_with(key, prefix)) {
+            uint64_t len        = 0;
+            auto [it, inserted] = comfy_quant_.try_emplace(key.substr(prefix.size()));
+            if (!inserted || type != static_cast<uint32_t>(GGUFMetadataType::STRING) ||
+                !safe_read(fin, len) || len > 64 * 1024 || len > remaining_bytes_)
+                return false;
+            it->second.resize(len);
+            return safe_read(fin, it->second.data(), len);
+        }
 
         if (key == "general.alignment") {
             uint32_t align_val = 0;
@@ -225,6 +238,7 @@ public:
                     version, (unsigned long long)tensor_count, (unsigned long long)metadata_kv_count);
 
         // --- Read Metadata ---
+        comfy_quant_.clear();
         for (uint64_t i = 0; i < metadata_kv_count; i++) {
             if (!read_metadata(fin)) {
                 LOG_ERROR("read meta data failed");
@@ -252,6 +266,8 @@ public:
     }
 
     const std::vector<GGUFTensorInfo>& tensors() const { return tensors_; }
+
+    const std::unordered_map<std::string, std::string>& comfy_quant() const { return comfy_quant_; }
 
     bool has_tensors_beyond_ggml_limits() const { return has_wide_tensors_; }
     size_t data_offset() const { return data_offset_; }

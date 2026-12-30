@@ -1,17 +1,21 @@
 #include "gguf_io.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <ostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+#include "core/ggml_extensions.h"
 #include "core/util.h"
 #include "gguf.h"
 #include "gguf_reader_ext.h"
+#include "json.hpp"
 
 static void set_error(std::string* error, const std::string& message) {
     if (error != nullptr) {
@@ -40,6 +44,76 @@ bool is_gguf_file(const std::string& file_path) {
     return true;
 }
 
+static bool apply_comfy_quant(const GGUFReader& reader, std::vector<TensorStorage>& tensors, std::string* error) {
+    if (reader.comfy_quant().empty())
+        return true;
+#ifdef SD_USE_UPSTREAM_GGML
+    set_error(error, "ComfyUI INT8/packed INT4 is not supported by this ggml build");
+    return false;
+#else
+    std::unordered_map<std::string, TensorStorage*> by_name;
+    for (auto& tensor : tensors) {
+        if (!by_name.emplace(tensor.name, &tensor).second) {
+            set_error(error, "duplicate GGUF tensor '" + tensor.name + "'");
+            return false;
+        }
+    }
+
+    for (const auto& entry : reader.comfy_quant()) {
+        const auto& name = entry.first;
+        auto fail        = [&](const std::string& reason) {
+            set_error(error, reason + " for GGUF tensor '" + name + "'");
+            return false;
+        };
+        auto w = by_name.find(name);
+        auto s = by_name.find(name + "_scale");
+        if (!ends_with(name, ".weight") || w == by_name.end() || s == by_name.end())
+            return fail("missing ComfyUI weight or scale");
+        auto& weight = *w->second;
+        auto& scale  = *s->second;
+        if (weight.type != GGML_TYPE_I8 || (weight.n_dims != 2 && weight.n_dims != 1) || weight.ne[0] <= 0 ||
+            weight.ne[0] > INT64_MAX / 2 || weight.ne[1] <= 0)
+            return fail("invalid ComfyUI weight");
+        if ((scale.type != GGML_TYPE_F16 && scale.type != GGML_TYPE_F32) ||
+            !((scale.n_dims == 1 && scale.ne[0] == weight.ne[1]) ||
+              (scale.n_dims == 2 && scale.ne[0] == 1 && scale.ne[1] == weight.ne[1])))
+            return fail("invalid ComfyUI row scales");
+
+        auto config = nlohmann::json::parse(entry.second, nullptr, false);
+        if (!config.is_object())
+            return fail("invalid ComfyUI quantization metadata");
+        const bool packed = config["format"] == "int4_cr";
+        if (packed) {
+            // Both symmetric layouts pack signed nibbles, low first, with one scale per row.
+            const bool w4a8 = config["backing"] == "w4a8" && config["linear_dtype"] == "int8";
+            const bool w4a4 = config["backing"] == "w4a4" && (!config.contains("linear_dtype") || config["linear_dtype"] == "int4");
+            if ((!w4a8 && !w4a4) || config["sym"] != true ||
+                (config.contains("quant_group_size") && (!config["quant_group_size"].is_number_integer() || config["quant_group_size"] != 64)) ||
+                config["orig_shape"] != nlohmann::json::array({weight.ne[1], 2 * weight.ne[0]}))
+                return fail("unsupported packed INT4 layout");
+        } else if (config["format"] != "int8_tensorwise" || config["convrot"] != true ||
+                   config["weight_rotated"] != true || config["per_row"] != true) {
+            return fail("unsupported ComfyUI quantization");
+        }
+
+        const auto group_size = config.contains("convrot_groupsize") ? config["convrot_groupsize"] : nlohmann::json(256u);
+        if (!group_size.is_number_unsigned() || group_size.get<uint64_t>() > INT_MAX)
+            return fail("invalid ConvRot group size");
+        const int group           = group_size.get<int>();
+        weight.is_int8_tensorwise = !packed;
+        weight.w4_convrot_kind    = packed ? 1 : 0;
+        if (!sd_ggml_valid_convrot_group(group) || weight.logical_ne0() % group != 0)
+            return fail("invalid ConvRot group size");
+        weight.int8_convrot            = true;
+        weight.int8_convrot_group_size = group;
+        scale.ne[0]                    = weight.ne[1];
+        scale.ne[1]                    = 1;
+        scale.n_dims                   = 1;
+    }
+    return true;
+#endif
+}
+
 bool read_gguf_file(const std::string& file_path,
                     std::vector<TensorStorage>& tensor_storages,
                     std::string* error) {
@@ -51,6 +125,10 @@ bool read_gguf_file(const std::string& file_path,
     GGUFReader gguf_reader;
     bool probe_ok = gguf_reader.load(file_path);
 
+    if (!probe_ok && !gguf_reader.comfy_quant().empty()) {
+        set_error(error, "invalid ComfyUI GGUF metadata in '" + file_path + "'");
+        return false;
+    }
     if (!probe_ok || !gguf_reader.has_tensors_beyond_ggml_limits()) {
         ctx_gguf_ = gguf_init_from_file(file_path.c_str(), {true, &ctx_meta_});
     }
@@ -85,7 +163,7 @@ bool read_gguf_file(const std::string& file_path,
             tensor_storages.push_back(tensor_storage);
         }
 
-        return true;
+        return apply_comfy_quant(gguf_reader, tensor_storages, error);
     }
 
     int n_tensors = static_cast<int>(gguf_get_n_tensors(ctx_gguf_));
@@ -111,7 +189,7 @@ bool read_gguf_file(const std::string& file_path,
     gguf_free(ctx_gguf_);
     ggml_free(ctx_meta_);
 
-    return true;
+    return apply_comfy_quant(gguf_reader, tensor_storages, error);
 }
 
 bool write_gguf_file(const std::string& file_path,
