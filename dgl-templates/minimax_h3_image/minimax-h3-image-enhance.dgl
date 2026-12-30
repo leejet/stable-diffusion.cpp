@@ -25,7 +25,7 @@ var {
     # @input {"type":"select","label":"RNG","options":["cuda","cpu"]}
     rng_type = "cpu"
     # @input {"type":"integer","label":"Width"}
-    width = 2080
+    width = 2048
     # @input {"type":"integer","label":"Height"}
     height = 1536
 

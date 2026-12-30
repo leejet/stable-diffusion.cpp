@@ -75,6 +75,7 @@ Select optional components when required by your checkpoint or task.
 | --- | --- |
 | [Text to image](../../dgl-templates/minimax_h3_image/minimax-h3-image-txt2img.dgl) | MiniMax-H3-Image generation. |
 | [Image editing](../../dgl-templates/minimax_h3_image/minimax-h3-image-edit.dgl) | Edit with up to 16 reference images. |
+| [Full-frame enhancement](../../dgl-templates/minimax_h3_image/minimax-h3-image-enhance.dgl) | Re-render the whole photo as its own reference for a clarity and detail polish. |
 
 #### Run a script
 
@@ -243,19 +244,16 @@ Small references are enlarged and dimensions are rounded to multiples of 32.
 ### Full-frame enhancement
 
 The `minimax-h3-image-enhance` DGL template re-renders the whole photo with
-the photo itself as the single reference: the scene and subject stay intact
-while overall clarity and fine texture improve. It works without cropping or
-inpainting, which makes it a useful polish step after pipelines that locate
-regions of interest externally (ADetailer-style workflows).
+the photo itself as the single reference. It needs no cropping or inpainting,
+which makes it a useful polish step after pipelines that locate regions of
+interest externally (ADetailer-style workflows). Preservation of the scene and
+subject is the intended result, not a guarantee: sampling starts from pure
+noise and the photo enters only through reference conditioning, so generated
+details and the subject's identity can change.
 
-Run the template with the DGL CLI:
-
-```bash
-sd-cli -M dgl --script dgl-templates/minimax_h3_image/minimax-h3-image-enhance.dgl
-```
-
-Set `width` and `height` to an aspect-preserving multiple of 32 for the input
-photo (for example 2080 x 1536 for 4:3). Use a conservative prompt that asks
+Run it like the other scripts listed in the [DGL task table](#dgl), then set
+`width` and `height` to an aspect-preserving multiple of 32 for the input
+photo (for example 2048 x 1536 for 4:3). Use a conservative prompt that asks
 the model not to invent details, such as "Edit <Picture 1>. Improve the
 overall clarity, sharpness and fine texture of the photo ... do not add or
 invent new details." The reference is passed to the text encoder with a
