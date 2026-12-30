@@ -2,8 +2,10 @@
 
 import argparse, os, sys
 
-ERS = 5  # syntax error or keyboard interrupt
-ERW = 6  # write error
+ERA = 1  # argument error
+ERR = 2  # read error
+ERS = 3  # syntax error or keyboard interrupt
+ERW = 4  # write error
 error_code = 0
 need_tail = True
 def isAl_Num(l):
@@ -43,19 +45,19 @@ if not (os.path.exists(args.input_hpp) and os.path.isfile(args.input_hpp)):
     # do not clean any output files because if nonexistent input was given,
     # it could mean that input and output arguments might be swapped by error
     # and input can be accidentally deleted
-    quit(1)
+    quit(ERA)
 if args.input_hpp == args.output_bin or (os.path.exists(args.output_bin) and os.path.samefile(args.input_hpp, args.output_bin)):
     print(f"{ERP}overwriting of input file ({IFL}) is not supported\n")
     # do not clean any output files because if input and output match,
     # output can be copypasted by error and input can be accidentally deleted
-    quit(2)
+    quit(ERA)
 try:
     f = open(args.input_hpp, 'rb')
 except:
     print(f"{ERP}cannot open {IFL}\n")
     cleanFile(args.output_bin)
     cleanFile(TFL)
-    quit(3)
+    quit(ERR)
 f.seek(0, 2)
 s = f.tell()
 print(f"parsing {IFL}, {s} bytes")
@@ -77,11 +79,11 @@ try:
             error_code = ERS
             break
         except:
-            error_code = 4
+            error_code = ERR
             break
         m = len(b)
         if m == 0:
-            error_code = 4
+            error_code = ERR
             break
         while c < m:
             if a5 and NXD:
@@ -164,7 +166,7 @@ try:
                         break
                     except:
                         print(f"{ERP}error writing \"{TFL}\"")
-                        error_code = 6
+                        error_code = ERW
                         break
                     array_data = bytearray()
                     array_name = ""
@@ -192,7 +194,7 @@ if error_code == 0 and (is_array or s == 0 or not is_written):
     error_code = ERS
 if error_code == ERS:
     print(f"{ERP}interrupted or is unsupported syntax in {IFL}.\nNote that syntax should be \"a[]=\u007b0x00,0x01\u007d;\" and comments and digraphs aren't supported.")
-elif error_code == 4:
+elif error_code == ERR:
     print(f"{ERP}cannot read {IFL}")
 
 cleanFile(args.output_bin)
@@ -204,7 +206,7 @@ else:
         os.rename(TFL, args.output_bin)
     except:
         print(f"{ERP}error renaming to \"{args.output_bin}\"")
-        error_code = 6  # treat as write error
+        error_code = ERW  # treat as write error
         need_tail = True
 cleanFile(TFL)
 if need_tail:
