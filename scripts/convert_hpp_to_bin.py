@@ -2,20 +2,29 @@
 
 import argparse, os, sys
 
+ERS = 5  # syntax error or keyboard interrupt
+ERW = 6  # write error
+error_code = 0
+need_tail = True
 def isAl_Num(l):
     #           'A'    -    'Z'          'a'    -    'z'           '0'    -    '9'    '_'
     return (l >= 65 and l <= 90) or (l >= 97 and l <= 122) or (l >= 48 and l <= 57) or 95 == l
-
 def cleanFile(nm):
     try:
         if os.path.exists(nm):
             os.remove(nm)
     except KeyboardInterrupt:
-        if os.path.exists(nm):
-            os.remove(nm)
+        try:
+            if os.path.exists(nm):
+                os.remove(nm)
+        except:
+            print(f"{ERP}error deleting \"{nm}\"")
+            need_tail = True
+            error_code = ERW
     except:
         print(f"{ERP}error deleting \"{nm}\"")
         need_tail = True
+        error_code = ERW
 
 parser = argparse.ArgumentParser(description="Converts embedded in *.hpo tokenizers into binary form.")
 parser.add_argument("-i", "--input-hpp", required=True, help="input file, format is strictly \"name[] = {0x00,0x01,0x02};\"")
@@ -26,10 +35,8 @@ args = parser.parse_args()
 BUFSIZE = max(1, args.buffer_size)
 ERP = f"\n{sys.argv[0]}: "
 IFL = f"\"{args.input_hpp}\""
-ERS = 5  # syntax error or keyboard interrupt
 TFL = f"{args.output_bin}_sd_tmp"
 NXD = not args.xxd_compat
-need_tail = True
 if not (os.path.exists(args.input_hpp) and os.path.isfile(args.input_hpp)):
     print(f"{ERP}{IFL} is not a file\n")
     # do not clean any output files because if nonexistent input was given,
@@ -58,7 +65,6 @@ token = ""
 last_token = ""
 is_array = False
 a5 = False
-error_code = 0
 p = 0
 c = 0
 try:
