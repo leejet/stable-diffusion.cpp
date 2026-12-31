@@ -358,6 +358,12 @@ static bool init_convert_path(ModelLoader& model_loader, const char* path, const
         LOG_ERROR("init model loader from file failed: '%s'", path);
         return false;
     }
+    for (const auto& [name, storage] : model_loader.get_tensor_storage_map()) {
+        if (storage.is_gguf_convrot) {
+            LOG_ERROR("cannot convert GGUF tensor '%s' without losing its ConvRot metadata", name.c_str());
+            return false;
+        }
+    }
     loaded_any = true;
     return true;
 }

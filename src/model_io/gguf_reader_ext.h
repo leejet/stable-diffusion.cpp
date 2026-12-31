@@ -1,6 +1,7 @@
 #ifndef __SD_MODEL_IO_GGUF_READER_EXT_H__
 #define __SD_MODEL_IO_GGUF_READER_EXT_H__
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -116,11 +117,11 @@ private:
         if (!safe_read(fin, key_len))
             return false;
 
-        if (key_len > 4096)
+        // Skip the rest of long keys so we can still read later quantization metadata.
+        std::string key(std::min<uint64_t>(key_len, 4096), '\0');
+        if (!safe_read(fin, key.data(), key.size()))
             return false;
-
-        std::string key(key_len, '\0');
-        if (!safe_read(fin, (char*)key.data(), key_len))
+        if (key_len > key.size() && !safe_skip(fin, key_len - key.size()))
             return false;
 
         uint32_t type = 0;
@@ -131,7 +132,7 @@ private:
         if (starts_with(key, prefix)) {
             uint64_t len        = 0;
             auto [it, inserted] = comfy_quant_.try_emplace(key.substr(prefix.size()));
-            if (!inserted || type != static_cast<uint32_t>(GGUFMetadataType::STRING) ||
+            if (!inserted || key_len != key.size() || type != static_cast<uint32_t>(GGUFMetadataType::STRING) ||
                 !safe_read(fin, len) || len > 64 * 1024 || len > remaining_bytes_)
                 return false;
             it->second.resize(len);

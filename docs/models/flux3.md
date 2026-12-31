@@ -16,6 +16,7 @@ Use the root `model.safetensors` for the diffusion model.
 
 [ConvRot GGUF files](https://huggingface.co/molbal/Flux-3-Klein-GGUF) (`Q4_CR_L`, `Q4_CR`, and `Q8_CR`) require the bundled ggml.
 Both packed INT4 variants use [INT8 activations](../guides/int8_convrot.md#packed-int4-convrot) in sd.cpp.
+Load these files directly. `-M convert` cannot preserve their ConvRot metadata.
 
 ## Usage
 

@@ -104,6 +104,7 @@ static bool apply_comfy_quant(const GGUFReader& reader, std::vector<TensorStorag
         weight.w4_convrot_kind    = packed ? 1 : 0;
         if (!sd_ggml_valid_convrot_group(group) || weight.logical_ne0() % group != 0)
             return fail("invalid ConvRot group size");
+        weight.is_gguf_convrot         = true;
         weight.int8_convrot            = true;
         weight.int8_convrot_group_size = group;
         scale.ne[0]                    = weight.ne[1];

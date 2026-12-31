@@ -33,6 +33,7 @@ struct TensorStorage {
     bool is_f64                 = false;
     bool is_i64                 = false;
     bool is_int8_tensorwise     = false;
+    bool is_gguf_convrot        = false;
     int w4_convrot_kind         = 0;
     bool int8_convrot           = false;
     int int8_convrot_group_size = 0;
