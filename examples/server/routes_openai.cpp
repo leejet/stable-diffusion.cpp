@@ -77,6 +77,30 @@ static bool build_openai_generation_request(const httplib::Request& req,
     return validate_server_img_gen_request(runtime, request, error_message);
 }
 
+// OpenAI marks the area to edit by transparency, inpainting by white pixels.
+// Masks without transparency are used as they are.
+static uint8_t* load_openai_edit_mask(const std::vector<uint8_t>& bytes, int& width, int& height) {
+    const char* data = reinterpret_cast<const char*>(bytes.data());
+    int channel      = 0;
+    uint8_t* mask    = load_image_from_memory(data, bytes.size(), width, height, channel, 0, 0, 0);
+    if (mask == nullptr) {
+        return nullptr;
+    }
+    if (channel == 4) {
+        bool has_transparency = false;
+        // In place: pixel i is written after its alpha at 4 * i + 3 has been read.
+        for (size_t i = 0; i < size_t(width) * height; ++i) {
+            mask[i] = 255 - mask[4 * i + 3];
+            has_transparency |= mask[i] != 0;
+        }
+        if (has_transparency) {
+            return mask;
+        }
+    }
+    free(mask);
+    return load_image_from_memory(data, bytes.size(), width, height, channel, 0, 0, 1);
+}
+
 static bool build_openai_edit_request(const httplib::Request& req,
                                       ServerRuntime& runtime,
                                       ImgGenJobRequest& request,
@@ -176,15 +200,10 @@ static bool build_openai_edit_request(const httplib::Request& req,
     }
 
     if (!mask_bytes.empty()) {
-        int mask_w       = 0;
-        int mask_h       = 0;
-        int mask_channel = 0;
+        int mask_w = 0;
+        int mask_h = 0;
 
-        uint8_t* mask_raw = load_image_from_memory(
-            reinterpret_cast<const char*>(mask_bytes.data()),
-            mask_bytes.size(),
-            mask_w, mask_h, mask_channel,
-            0, 0, 1);
+        uint8_t* mask_raw = load_openai_edit_mask(mask_bytes, mask_w, mask_h);
         request.gen_params.mask_image.reset({(uint32_t)mask_w, (uint32_t)mask_h, 1, mask_raw});
         const SDImage& mask_image = request.gen_params.mask_image.get();
         request.gen_params.set_width_and_height_if_unset(mask_image.width, mask_image.height);

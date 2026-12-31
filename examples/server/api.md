@@ -484,7 +484,7 @@ Currently supported multipart form fields:
 | `prompt` | `string` | Required |
 | `image[]` | `file[]` | Preferred image upload field |
 | `image` | `file` | Legacy single-image upload field |
-| `mask` | `file` | Optional mask image |
+| `mask` | `file` | Optional mask image, see below |
 | `n` | `integer` | Number of images |
 | `size` | `string` | Format `WIDTHxHEIGHT` |
 | `output_format` | `string` | `png` or `jpeg` |
@@ -502,6 +502,9 @@ Uploads are reference images by default. With a multipart `mask` or a
 `mask_image` in `sd_cpp_extra_args`, the first successfully decoded upload
 also serves as the `init_image` for inpainting. An explicit `init_image`
 takes precedence. Overriding `ref_images` changes only the references.
+
+Transparent areas of `mask` are edited, as in the OpenAI API. A mask without
+transparency is read as grayscale instead, and its white areas are edited.
 
 Reference encoding follows the model defaults. Custom resizing, cropping and
 reference conditioning require a DGL program.
