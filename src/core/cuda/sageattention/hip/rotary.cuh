@@ -78,10 +78,11 @@ namespace sd_hip::sage {
         const int index = plane * padded + token;
         if (lane == 0)
             store_scale<Key>(w, index, peak / 127.f);
-        const int offset = quant_offset<rotary_dim>(index, token, lane);
 #pragma unroll
-        for (int i = 0; i < rotary_items; i++)
-            (Key ? w.k : w.q)[offset + i * (wave32::lanes * tile)] = int8_t(rintf(a[i] * (127.f / peak)));
+        for (int i = 0; i < rotary_items; i++) {
+            const int offset = quant_offset<rotary_dim>(index, token, lane + i * wave32::lanes, w.wave64);
+            (Key ? w.k : w.q)[offset] = int8_t(rintf(a[i] * (127.f / peak)));
+        }
     }
 
     // Each wave visits one residue modulo eight in the original 512-token reduction.
@@ -107,11 +108,12 @@ namespace sd_hip::sage {
     }
 
     template <Kernel Mode>
-    static void launch_rotary(hipStream_t stream, Problem p, Workspace w, RotaryInput q, RotaryInput k) {
+    static void launch_rotary(hipStream_t stream, Problem p, Workspace w, RotaryInput q, RotaryInput k, bool wave64 = false) {
         const int nq     = padded_queries(p.lq);
         const int nk     = padded_keys(p.lk);
         const int chunks = (p.lk + chunk_size - 1) / chunk_size;
         const int planes = p.hk * p.batch;
+        w.wave64         = use_wave64<rotary_dim, Mode>(p, wave64);
         if (q.x.data)
             rotary_quantize<false><<<dim3(p.hq * p.batch, nq / rotary_rows), quant_threads, 0, stream>>>(q, w, p.hq, p.lq, nq);
         else
@@ -130,6 +132,6 @@ namespace sd_hip::sage {
             transpose_values<rotary_dim, Mode><<<dim3(nk / tile * rotary_items, planes), transpose_threads, 0, stream>>>(p, w, nk);
         else
             pack_fp8_values<128>(stream, p, w, nk);
-        attention<rotary_dim, Mode><<<dim3((nq + query_block - 1) / query_block, p.hq * p.batch), attention_threads, 0, stream>>>(p, w, nq, nk);
+        launch_attention<rotary_dim, Mode>(stream, p, w, nq, nk);
     }
 }

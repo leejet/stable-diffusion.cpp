@@ -72,25 +72,41 @@ void accumulate(inout vec3 s, float v) {
         s.yz = max(s.yz, vec2(v, -v));
 }
 
+float stat_value(uint channel, uint t, bool from_second) {
+#ifdef SPLIT_INPUT
+    if (from_second)
+        return second[p.second_offset + gl_WorkGroupID.y * p.second_head_stride + (t - p.split) * p.token_stride + channel];
+    return src[p.offset + gl_WorkGroupID.y * p.head_stride + t * p.token_stride + channel];
+#else
+    return read_input(gl_WorkGroupID.y, t, channel);
+#endif
+}
+
+void accumulate_rows(inout vec3 s, uint channel, inout uint t, uint end, bool from_second) {
+    // Expose independent loads without reassociating the eight strided FP32 sums.
+    const uint unroll_rows = 4;
+    for (; t + (unroll_rows - 1) * PARTS < end; t += unroll_rows * PARTS) {
+        [[unroll]] for (uint i = 0; i < unroll_rows; ++i)
+            accumulate(s, stat_value(channel, t + i * PARTS, from_second));
+    }
+    for (; t < end; t += PARTS)
+        accumulate(s, stat_value(channel, t, from_second));
+}
+
 void main() {
     const uint x       = gl_LocalInvocationIndex % CHANNELS;
     const uint y       = gl_LocalInvocationIndex / CHANNELS;
     const uint channel = gl_WorkGroupID.x * CHANNELS + x;
     vec3 s             = vec3(0.0, -1.0 / 0.0, -1.0 / 0.0);
     if (channel < p.dim) {
+        uint t = y;
 #ifdef SPLIT_INPUT
         // Carry t across the boundary to preserve the reduction order without
         // selecting a buffer on every load.
-        uint t = y;
-        const uint first  = p.offset + gl_WorkGroupID.y * p.head_stride + channel;
-        const uint second_base = p.second_offset + gl_WorkGroupID.y * p.second_head_stride + channel;
-        for (; t < p.split; t += PARTS)
-            accumulate(s, src[first + t * p.token_stride]);
-        for (; t < p.tokens; t += PARTS)
-            accumulate(s, second[second_base + (t - p.split) * p.token_stride]);
+        accumulate_rows(s, channel, t, p.split, false);
+        accumulate_rows(s, channel, t, p.tokens, true);
 #else
-        for (uint t = y; t < p.tokens; t += PARTS)
-            accumulate(s, read_input(gl_WorkGroupID.y, t, channel));
+        accumulate_rows(s, channel, t, p.tokens, false);
 #endif
     }
     partial[y][x] = s;

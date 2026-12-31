@@ -22,6 +22,7 @@ namespace sd_hip::sage {
     constexpr int workspace_alignment = 256;
     constexpr int small_dim           = 64;
     constexpr int large_dim           = 128;
+    constexpr int wave64_qk_words     = sizeof(int4) / sizeof(int);
 
     constexpr int head_width(int64_t dim) {
         return dim <= small_dim ? small_dim : large_dim;
@@ -38,11 +39,18 @@ namespace sd_hip::sage {
     template <int D>
     constexpr int quant_rows = quant_threads / (D / wave32::outputs);
 
-    template <int D>
+    template <int D, int Width>
     static __device__ __forceinline__ int quant_offset(int index, int row, int channel) {
-        static_assert(D % tile == 0);
+        static_assert(D % Width == 0);
         // The plane is tile-aligned. Use the local row for the intra-tile offset.
-        return index / tile * (tile * D) + channel / tile * tile_elements + row % tile * tile + channel % tile;
+        return index / tile * (tile * D) + channel / Width * (tile * Width) + row % tile * Width + channel % Width;
+    }
+
+    template <int D>
+    static __device__ __forceinline__ int quant_offset(int index, int row, int channel, bool wave64) {
+        if (D == large_dim && wave64)
+            return quant_offset<D, tile * wave64_qk_words>(index, row, channel);
+        return quant_offset<D, tile>(index, row, channel);
     }
 
     struct Input {
@@ -86,6 +94,7 @@ namespace sd_hip::sage {
         void* v;
         float *q_scale, *k_scale, *k_mean, *v_scale, *v_mean;
         size_t size = 0;
+        bool wave64 = false;
 
         Workspace(const Problem& p, Kernel kernel, char* base = nullptr) {
             const size_t d  = head_width(p.dim);
@@ -252,8 +261,7 @@ namespace sd_hip::sage {
 #pragma unroll
         for (int i = 0; i < wave32::outputs; ++i)
             bytes[i] = int8_t(rintf(x[i] * (127.f / peak)));
-        // Each 16x16 operand occupies a contiguous tile in the WMMA load order.
-        const int offset = quant_offset<D>(index, row, c);
+        const int offset = quant_offset<D>(index, row, c, w.wave64);
 
         *reinterpret_cast<Packed*>((Key ? w.k : w.q) + offset) = bytes;
     }
@@ -291,6 +299,10 @@ namespace sd_hip::sage {
         }
     }
 
+    constexpr float log2e = 1.44269504089f;
+    // 2^8 is the largest power of two representable in E4M3 (maximum 448).
+    constexpr float fp8_shift = 8.f;
+
     static __device__ __forceinline__ float fast_exp2(float x) {
 #if __has_builtin(__builtin_amdgcn_exp2f)
         return __builtin_amdgcn_exp2f(x);
@@ -314,9 +326,8 @@ namespace sd_hip::sage {
         // All lanes participate in WMMA for a partially filled query tile.
         if (row / tile >= nq / tile)
             return;
-        const int query       = plane * nq + row;
-        constexpr float log2e = 1.44269504089f;
-        const float q_scale   = w.q_scale[query] * (p.scale * log2e);
+        const int query     = plane * nq + row;
+        const float q_scale = w.q_scale[query] * (p.scale * log2e);
         Bytes q[D / tile];
         Float8 out[D / tile] = {};
 #pragma unroll
@@ -364,7 +375,7 @@ namespace sd_hip::sage {
                     peak = fmaxf(peak, scores[t][i]);
             // A positive query scale preserves the maximum. Fold it into the
             // exponent's FMA, shifting the FP8 probabilities into range.
-            constexpr float shift = Mode == Kernel::FP8 ? 8.f : 0.f;
+            constexpr float shift = Mode == Kernel::FP8 ? fp8_shift : 0.f;
             peak                  = fmaf(peak, q_scale, -shift);
             peak                  = fmaxf(peak, __shfl_xor(peak, wave32::lanes / 2, wave32::lanes));
             const float next_max  = fmaxf(maximum, peak);
@@ -434,34 +445,35 @@ namespace sd_hip::sage {
         if (row < p.lq) {
             const int dst   = ((plane / p.hq * p.lq + row) * p.hq + plane % p.hq) * p.dim;
             const float inv = 1.f / (Mode == Kernel::FP16 ? sum * p.v_scale : sum);
-            if constexpr (Mode == Kernel::FP16 || wide_fp8 || wide_i8) {
-                if (p.dim == D) {
+            if (Mode != Kernel::INT8 && p.dim == D) {
 #pragma unroll
-                    for (int d = 0; d < D / tile; ++d) {
-                        const int c = d * tile + first;
-                        Float8 x    = out[d] * inv;
-                        if constexpr (Mode != Kernel::FP16)
-                            x *= *reinterpret_cast<const Float8*>(w.v_scale + kv * D + c);
-                        if constexpr (wide_i8)
-                            x += *reinterpret_cast<const Float8*>(w.v_mean + kv * D + c);
-                        __builtin_memcpy(p.out + dst + c, &x, sizeof(x));
-                    }
-                    return;
+                for (int d = 0; d < D / tile; ++d) {
+                    const int c = d * tile + first;
+                    Float8 x    = out[d] * inv;
+                    if constexpr (Mode == Kernel::FP8)
+                        x *= *reinterpret_cast<const Float8*>(w.v_scale + kv * D + c);
+                    __builtin_memcpy(p.out + dst + c, &x, sizeof(x));
                 }
+                return;
             }
 #pragma unroll
             for (int d = 0; d < D / tile; ++d) {
+                const int c = d * tile + first;
+                if (c >= p.dim)
+                    continue;
+                // Workspace statistics are padded to D, but output rows only have p.dim channels.
+                Float8 x = out[d] * inv;
+                if constexpr (Mode != Kernel::FP16)
+                    x *= *reinterpret_cast<const Float8*>(w.v_scale + kv * D + c);
+                if constexpr (Mode == Kernel::INT8)
+                    x += *reinterpret_cast<const Float8*>(w.v_mean + kv * D + c);
+                if (c + wave32::outputs <= p.dim) {
+                    __builtin_memcpy(p.out + dst + c, &x, sizeof(x));
+                } else {
 #pragma unroll
-                for (int i = 0; i < wave32::outputs; ++i) {
-                    const int c = d * tile + first + i;
-                    if (c < p.dim) {
-                        float x = out[d][i] * inv;
-                        if constexpr (Mode != Kernel::FP16)
-                            x *= w.v_scale[kv * D + c];
-                        if constexpr (Mode == Kernel::INT8)
-                            x += w.v_mean[kv * D + c];
-                        p.out[dst + c] = x;
-                    }
+                    for (int i = 0; i < wave32::outputs; ++i)
+                        if (c + i < p.dim)
+                            p.out[dst + c + i] = x[i];
                 }
             }
         }
@@ -582,28 +594,56 @@ namespace sd_hip::sage {
         transpose_values<D, Mode><<<dim3(nk / tile * (D / wave32::lanes), kv), transpose_threads, 0, stream>>>(p, w, nk);
     }
 
+    bool fp8_wave64_supported();
+    void launch_fp8_wave64(hipStream_t stream, Problem p, Workspace w, int nq, int nk);
+
+    template <int D, Kernel Mode>
+    static bool use_wave64(const Problem& p, bool wave64) {
+        if constexpr (Mode == Kernel::FP8 && D == large_dim) {
+            // On gfx1200, longer queries alone did not offset Wave64's register cost
+            // without K/V sharing between heads. Cap their contribution for MHA.
+            constexpr int min_keys  = 12 * 1024;
+            const bool grouped      = p.hq != p.hk;
+            const int queries       = grouped ? p.lq : std::min(p.lq, p.lk);
+            const int64_t min_pairs = int64_t{grouped ? 8 : 10} << 30;
+            const int64_t pairs     = int64_t(queries) * p.hq * p.batch * p.lk;
+            return wave64 && p.dim == D && p.lk >= min_keys && pairs >= min_pairs;
+        }
+        return false;
+    }
+
+    template <int D, Kernel Mode>
+    static void launch_attention(hipStream_t stream, Problem p, Workspace w, int nq, int nk) {
+        if constexpr (Mode == Kernel::FP8 && D == large_dim) {
+            if (w.wave64)
+                return launch_fp8_wave64(stream, p, w, nq, nk);
+        }
+        attention<D, Mode><<<dim3((nq + query_block - 1) / query_block, p.hq * p.batch), attention_threads, 0, stream>>>(p, w, nq, nk);
+    }
+
     template <int D, Kernel Mode, bool Split = false>
-    static void launch(hipStream_t stream, Problem p, Workspace w, Prefix key = {}, Prefix value = {}) {
+    static void launch(hipStream_t stream, Problem p, Workspace w, bool wave64, Prefix key = {}, Prefix value = {}) {
         const int nq = padded_queries(p.lq);
         const int nk = padded_keys(p.lk);
+        w.wave64     = use_wave64<D, Mode>(p, wave64);
         if constexpr (Split) {
             static_assert(Mode == Kernel::FP8);
             quantize_fp8<D, true>(stream, p, w, nq, nk, key, value);
         } else {
             quantize<D, Mode>(stream, p, w, nq, nk);
         }
-        attention<D, Mode><<<dim3((nq + query_block - 1) / query_block, p.hq * p.batch), attention_threads, 0, stream>>>(p, w, nq, nk);
+        launch_attention<D, Mode>(stream, p, w, nq, nk);
     }
 
     template <int D>
-    static void launch(hipStream_t stream, Problem p, Workspace w, Kernel kernel) {
+    static void launch(hipStream_t stream, Problem p, Workspace w, Kernel kernel, bool wave64) {
         switch (kernel) {
             case Kernel::FP16:
-                return launch<D, Kernel::FP16>(stream, p, w);
+                return launch<D, Kernel::FP16>(stream, p, w, false);
             case Kernel::FP8:
-                return launch<D, Kernel::FP8>(stream, p, w);
+                return launch<D, Kernel::FP8>(stream, p, w, wave64);
             case Kernel::INT8:
-                return launch<D, Kernel::INT8>(stream, p, w);
+                return launch<D, Kernel::INT8>(stream, p, w, false);
         }
     }
 }

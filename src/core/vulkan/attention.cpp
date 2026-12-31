@@ -225,7 +225,22 @@ namespace sd_vulkan_attention {
         uint32_t staged = 0;
     };
 
-    static QueryTile query_tile(const Layout& layout, uint32_t dim, bool direct) {
+    static QueryTile query_tile(const Layout& layout, const ggml_tensor* dst, bool direct) {
+        const auto* q  = dst->src[0];
+        const auto dim = uint32_t(q->ne[0]);
+        if (direct && dim <= layout.wave64_channels) {
+            // The third tile trades parallelism for K/V reuse. Count useful rows across
+            // all heads and batches. Replicated Wave64 must keep its probed LDS footprint.
+            constexpr int64_t min_length   = 12288;
+            constexpr int64_t min_groups   = 1024;
+            constexpr uint32_t query_tiles = 3;
+            constexpr uint32_t packed_rows = ATTN_THREADS / WAVE64 * query_tiles * WMMA_EDGE;
+            if (!layout.direct_k() && dim >= 96 && dim <= 128 &&
+                q->ne[1] >= min_length && dst->src[1]->ne[1] >= min_length && ggml_nrows(q) >= min_groups * packed_rows)
+                return {packed_rows, 0};
+            return {};
+        }
+
         // Budget the FP32 score/output and FP16 probability/query fragments against
         // 256 VGPRs per lane. Replicated inputs occupy twice as many registers.
         const uint32_t tiles              = (dim + WMMA_EDGE - 1) / WMMA_EDGE;
@@ -234,7 +249,7 @@ namespace sd_vulkan_attention {
         constexpr uint32_t vgprs_per_lane = 256;
         const uint32_t input_words        = (replicated ? WMMA_EDGE : FRAGMENT32) / HALF_PER_WORD;
         const uint32_t registers          = (tiles + keys / WMMA_EDGE) * (FRAGMENT32 + input_words);
-        if (registers <= vgprs_per_lane || dim % WMMA_EDGE || (direct && dim <= layout.wave64_channels))
+        if (registers <= vgprs_per_lane || dim % WMMA_EDGE)
             return {};
 
         const uint32_t staged    = replicated ? tiles : tiles / 2;
@@ -356,7 +371,7 @@ namespace sd_vulkan_attention {
             return false;
         const uint32_t pack_bytes = ATTN_PACK_EDGE * (ATTN_PACK_EDGE + 1) * sizeof(ggml_fp16_t);
         const uint32_t key_bytes  = direct ? 0 : key_tile(dim) * lds_row_bytes((dim + WMMA_EDGE - 1) / WMMA_EDGE);
-        const auto tile           = query_tile(layout, dim, direct);
+        const auto tile           = query_tile(layout, dst, direct);
         if (std::max(pack_bytes, key_bytes) > layout.shared_memory || !api(dev)->device_info(dev, &info) ||
             (q->ne[1] + tile.rows - 1) / tile.rows > info.max_group_count[0] ||
             pack_groups(v) > info.max_group_count[0] || q->ne[2] > info.max_group_count[1] || q->ne[3] > info.max_group_count[2] ||
@@ -514,11 +529,11 @@ namespace sd_vulkan_attention {
         const bool direct                             = direct_fragments(ggml_backend_get_device(e->backend), dst, layout);
         const bool tiled                              = direct && !layout.direct_k();
         const bool paired                             = direct && q->ne[0] <= layout.wave64_channels;
-        const auto tile                               = query_tile(layout, uint32_t(q->ne[0]), direct);
+        const auto tile                               = query_tile(layout, dst, direct);
         const bool interleave_v                       = !paired && layout.accumulator == INTERLEAVED_C;
         const uint32_t output                         = count == projection_count ? (nodes[mat_node]->src[0]->type == GGML_TYPE_F16 ? ATTN_OUTPUT_HALF : ATTN_OUTPUT_BF16) : half_output ? ATTN_OUTPUT_HALF : ATTN_OUTPUT_FLOAT;
         const uint32_t constants[]                    = {uint32_t(q->ne[0]), key_tile(q->ne[0]), layout.input, layout.accumulator, mask ? 1u : 0u, uint32_t(direct), output, PARTS32 * tile.rows, tile.staged};
-        const uint32_t wave64[]                       = {constants[0], constants[1], output};
+        const uint32_t wave64[]                       = {constants[0], constants[1], output, tile.rows};
         const uint32_t pack_constants[]               = {constants[0], constants[1], uint32_t(tiled), uint32_t(v->type == GGML_TYPE_F32), uint32_t(interleave_v), uint32_t(prefix != 0)};
         const PackParameters pack_params              = {pc.keys, value_scale, strides(source, prefix != 0), pc.k};
         const ggml_ext_vulkan_binding keys            = tiled ? ggml_ext_vulkan_binding{nullptr, e->workspace, packed_bytes(v), packed_bytes(v)}

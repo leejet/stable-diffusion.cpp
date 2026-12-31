@@ -21,10 +21,15 @@ namespace sd_hip {
         0;
 #endif
 
+    struct SageConfig {
+        bool fp8;
+        bool wave64;
+    };
+
     static sage::Kernel sage_kernel(ggml_sage_attn_mode mode, void* data) {
         if (mode == GGML_SAGE_ATTN_INT8)
             return sage::Kernel::INT8;
-        if (mode == GGML_SAGE_ATTN_2 || (mode == GGML_SAGE_ATTN_AUTO && *static_cast<const int*>(data) == 2))
+        if (mode == GGML_SAGE_ATTN_2 || (mode == GGML_SAGE_ATTN_AUTO && static_cast<const SageConfig*>(data)->fp8))
             return sage::Kernel::FP8;
         return sage::Kernel::FP16;
     }
@@ -46,7 +51,7 @@ namespace sd_hip {
             return false;
         switch (params.mode) {
             case GGML_SAGE_ATTN_2:
-                if (*static_cast<const int*>(data) < 2)
+                if (!static_cast<const SageConfig*>(data)->fp8)
                     return false;
                 break;
             case GGML_SAGE_ATTN_AUTO:
@@ -199,6 +204,7 @@ namespace sd_hip {
         if (!execution->workspace || !cuda_context(execution->backend, &context) || !sd_ggml_sage_attn_describe(nodes[count - 1], &params))
             return GGML_STATUS_FAILED;
         const auto kernel = sage_kernel(params.mode, data);
+        const bool wave64 = static_cast<const SageConfig*>(data)->wave64;
         auto p            = sage_problem(nodes[count - 1], params);
         const auto stream = static_cast<hipStream_t>(context.stream);
         sage::Workspace w(p, kernel, static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace)));
@@ -206,9 +212,9 @@ namespace sd_hip {
             const auto key   = split_input(p.k, nodes[0]);
             const auto value = split_input(p.v, nodes[2]);
             if (p.dim == sage::small_dim)
-                sage::launch<sage::small_dim, sage::Kernel::FP8, true>(stream, p, w, key, value);
+                sage::launch<sage::small_dim, sage::Kernel::FP8, true>(stream, p, w, false, key, value);
             else
-                sage::launch<sage::large_dim, sage::Kernel::FP8, true>(stream, p, w, key, value);
+                sage::launch<sage::large_dim, sage::Kernel::FP8, true>(stream, p, w, wave64, key, value);
         } else if (count == 9 || count == 5) {
             const auto q = count == 9 ? rotary_input(nodes) : sage::RotaryInput{};
             const auto k = rotary_input(nodes + count - 5);
@@ -217,11 +223,11 @@ namespace sd_hip {
             else if (kernel == sage::Kernel::FP16)
                 sage::launch_rotary<sage::Kernel::FP16>(stream, p, w, q, k);
             else
-                sage::launch_rotary<sage::Kernel::FP8>(stream, p, w, q, k);
+                sage::launch_rotary<sage::Kernel::FP8>(stream, p, w, q, k, wave64);
         } else if (p.dim <= sage::small_dim)
-            sage::launch<sage::small_dim>(stream, p, w, kernel);
+            sage::launch<sage::small_dim>(stream, p, w, kernel, false);
         else
-            sage::launch<sage::large_dim>(stream, p, w, kernel);
+            sage::launch<sage::large_dim>(stream, p, w, kernel, wave64);
         return hipGetLastError() == hipSuccess ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
@@ -234,9 +240,10 @@ namespace sd_hip {
             return;
         int version       = 0;
         const auto status = hipMemcpyFromSymbol(&version, HIP_SYMBOL(sage_version), sizeof(version));
+        const bool wave64 = status == hipSuccess && version == 2 && sage::fp8_wave64_supported();
         if (hipSetDevice(previous) != hipSuccess || status != hipSuccess || version < 1 || version > 2)
             return;
-        static int versions[]     = {1, 2};
+        static SageConfig basic{false, false}, fp8{true, false}, fp8_wave64{true, true};
         ggml_ext_kernel_desc desc = {};
         desc.abi_version          = GGML_EXT_ABI_VERSION;
         desc.name                 = "sd.sage_attn.hip.v3";
@@ -247,7 +254,7 @@ namespace sd_hip {
         desc.prepare              = sage_prepare;
         desc.execute              = sage_execute;
         desc.destroy              = sage_destroy;
-        desc.user_data            = &versions[version - 1];
+        desc.user_data            = version == 1 ? &basic : wave64 ? &fp8_wave64 : &fp8;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
         const char* disabled = std::getenv("GGML_CUDA_DISABLE_FUSION");
         if (!disabled || std::atoi(disabled) == 0) {

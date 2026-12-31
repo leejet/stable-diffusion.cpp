@@ -291,6 +291,12 @@ buffers. Fresh F32 outputs are written by the attention epilogue, retaining the
 original FP16 rounding before output scaling. Packed ConvRot and preallocated or
 view outputs retain the intermediate half buffer.
 
+For 128-channel heads, CuTe remains preferred when both sequences have at
+least 2048 tokens. With directly readable K and V, the minimum drops to
+512 tokens if the launch has at least one query block per SM. Each block
+covers 64 queries from one head and batch. On an RTX 4090, shorter rows
+with few heads did not consistently offset the cost of Q conversion.
+
 `src/core/cuda/i8_projection.cu` supplies the INT8 GEMM projection epilogues:
 `GEMM -> Reshape -> RMSNorm -> Mul -> RoPE`, optional scaling and FP16 copy,
 and K/V prefix concatenation with FP16 output. CuTe can consume a directly
@@ -698,6 +704,13 @@ strided head views and keeps the batch dimension separate. The query data,
 query strides and FP16 head stride must be 16-byte aligned. If the backend
 rejects the layout, the graph falls back to the usual contiguous head copies.
 
+The WMMA path requires at least 512 queries and a nonempty K/V sequence.
+Short cross-attention sequences use the V-only transpose. The kernel
+masks the unused keys in the last tile before softmax, so the key count
+need not be a multiple of the tile size. When the key count fills an
+exact number of tiles, the Wave32 V-only path skips key bounds checks
+and score masking. It still checks the final query tile.
+
 For a window gathered from a contiguous FP32 matrix, HIP can gather
 and convert K or V directly to FP16. A window spanning two matrices can
 also concatenate their rows within each batch. This requires contiguous
@@ -932,9 +945,15 @@ rounds directly into the projection input in workspace. Its range must be
 aligned and fit alongside the packed V and any packed K.
 
 On devices that also pass the corresponding Wave64 fragment probe, attention
-processes two 16-row query tiles per subgroup. Both tiles reuse the same K
-and V fragments. Each lane holds four accumulator elements. To preserve the Wave32
-summation order, the two halves of the wave pass a running softmax sum
+normally processes two 16-row query tiles per subgroup. For packed Wave64
+with 96 or 128 channels and Q and K lengths of at least 12,288, the kernel
+can process three tiles per subgroup (192 rows per workgroup). It requires
+enough query rows across all heads and batches to fill 1,024 workgroups.
+This reuses K and V fragments without extra workspace. On the RX 9060 XT,
+three tiles gave mixed results at length 8,192 and reduced throughput on
+small grids. Four tiles slowed down the 128-channel kernel.
+Each lane holds four accumulator elements per matrix fragment. To preserve
+the Wave32 summation order, the two halves pass a running softmax sum
 back and forth after every four additions. The upper half holds the final
 denominator and broadcasts it once per row before normalization.
 For replicated inputs, the workgroup stages 128 FP16 query rows in shared
@@ -1096,8 +1115,11 @@ the application's compiled CUDA target as well as the physical device.
 
 The Vulkan adapter in `src/core/vulkan/attention.cpp` probes the INT32 and
 FP32 accumulator layouts before registering SageAttention and INT8 attention.
-`sage_pack.comp` packs strided inputs into scheduler workspace. When a
-contiguous query view follows a fusible RMSNorm, multiply and RoPE chain,
+`sage_pack.comp` packs strided inputs into scheduler workspace. The K/V
+statistics pass unrolls four loads at a time within each of eight strided
+reductions per channel. It retains the FP32 addition order and carries the
+token index across split inputs so quantization sees the same statistics.
+When a contiguous query view follows a fusible RMSNorm, multiply and RoPE chain,
 the RoPE shader writes INT8 queries and their scales directly into that
 workspace. On AMD, a second probe checks the Wave32 probability operand
 independently for INT8 attention and SageAttention1. Matching fragments
@@ -1148,6 +1170,26 @@ strided Q/K/V into scheduler workspace, runs online softmax and writes F32
 output directly on the backend stream. The launch sequence is graph capture
 safe. HIP accepts unmasked layers up to head dimension 128 in SageAttention1,
 SageAttention2 (RDNA4 only) and INT8 modes.
+
+The Wave32 kernel normalizes and stores each complete eight-channel output
+fragment as a vector. V statistics are padded to the kernel width, so the
+same calculation also covers a partial fragment. Only the final stores
+in that fragment need per-channel bounds checks.
+
+When the device image provides Wave64 INT8 and FP8 WMMA, SageAttention2
+can reuse each K/V tile across three 16-row query tiles per wave. A fourth
+tile caused register spills on gfx1200. Dispatch selects the Q/K layout
+before quantization. Both the ordinary and fused RoPE packers use 16×64
+tiles for Wave64 so each lane can load four INT8 fragments in one 128-bit
+read. Applying the same channel permutation to Q and K preserves their
+integer dot products. Wave32 keeps its 16×16 tiles. Both kernels use the
+same V layout, workspace size and softmax summation order.
+
+Wave64's full-width output stores require an actual head dimension of 128.
+Based on gfx1200 measurements, dispatch requires at least 12,288 keys and
+8 × 2³⁰ query-key pairs across all query heads and batches for grouped-query
+attention. With one K/V head per query head, the threshold is 10 × 2³⁰
+pairs and the query count used for this estimate is capped at the key count.
 
 For INT8 and SageAttention1 on RDNA3, RDNA3.5 and RDNA4, and for SageAttention2 on RDNA4,
 the HIP scheduler can fuse two single-use

@@ -11,8 +11,12 @@
 #include "wmma_layout.h"
 
 layout(local_size_x = ATTN_THREADS) in;
-layout(constant_id = 0) const uint DIM  = 128;
-layout(constant_id = 1) const uint KEYS = 64;
+layout(constant_id = 0) const uint DIM        = 128;
+layout(constant_id = 1) const uint KEYS       = 64;
+layout(constant_id = 3) const uint GROUP_ROWS = ATTN_ROWS;
+
+const uint WAVE_ROWS   = GROUP_ROWS / (ATTN_THREADS / WAVE64);
+const uint QUERY_TILES = WAVE_ROWS / WMMA_EDGE;
 
 const uint CHANNEL_TILES = DIM / WMMA_EDGE;
 const uint KEY_TILES     = KEYS / WMMA_EDGE;
@@ -37,7 +41,7 @@ layout(push_constant) uniform PushConstants {
 #define C coopmat<float, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator>
 
 #ifdef DIRECT_K
-shared uvec2 staged_q[ATTN_ROWS * (DIM / VECTOR_COMPONENTS)];
+shared uvec2 staged_q[GROUP_ROWS * (DIM / VECTOR_COMPONENTS)];
 
 // Map the four interleaved accumulator rows to the even/odd halves of Wave32.
 uint key_index(uint row) {
@@ -68,7 +72,7 @@ void main() {
     const uint lane = gl_SubgroupInvocationID;
 #ifdef DIRECT_K
     const uint part      = lane / WMMA_EDGE;
-    const uint wave_base = gl_SubgroupID * ATTN_ROWS64 * (DIM / VECTOR_COMPONENTS);
+    const uint wave_base = gl_SubgroupID * WAVE_ROWS * (DIM / VECTOR_COMPONENTS);
 #else
     // Packed Wave64 stores four consecutive channels per lane in the order 0, 8, 4, 12.
     const uint half_tile = (lane / WMMA_EDGE % 2) * 2;
@@ -77,18 +81,18 @@ void main() {
     const uint head    = gl_WorkGroupID.y;
     const uint kv_head = head / p.queries_per_kv;
     const uint kv      = packed_plane(kv_head, gl_NumWorkGroups.y / p.queries_per_kv);
-    const uint start   = gl_WorkGroupID.x * ATTN_ROWS + gl_SubgroupID * ATTN_ROWS64;
+    const uint start   = gl_WorkGroupID.x * GROUP_ROWS + gl_SubgroupID * WAVE_ROWS;
     const uint row0    = start + lane % WMMA_EDGE;
     if (start >= p.queries)
         return;
 
-    // Both query tiles reuse each K and V fragment within the subgroup.
+    // All query tiles reuse each K and V fragment within the subgroup.
 #ifndef DIRECT_K
-    B query[2][CHANNEL_TILES];
+    B query[QUERY_TILES][CHANNEL_TILES];
 #endif
-    C result[2][CHANNEL_TILES];
-    float maximum[2], sum[2];
-    [[unroll]] for (uint r = 0; r < 2; ++r) {
+    C result[QUERY_TILES][CHANNEL_TILES];
+    float maximum[QUERY_TILES], sum[QUERY_TILES];
+    [[unroll]] for (uint r = 0; r < QUERY_TILES; ++r) {
         maximum[r]       = -1.0 / 0.0;
         sum[r]           = 0.0;
         const uint qbase = input_row(p.q, head, min(row0 + r * WMMA_EDGE, p.queries - 1)) / VECTOR_COMPONENTS;
@@ -115,15 +119,15 @@ void main() {
         // Add the high lane bit last to keep the packed K/V address calculation cheap on RADV.
         const uint offset = tile * (CHANNEL_TILES * KEY_TILES * (WMMA_ELEMENTS / VECTOR_COMPONENTS)) + lane % WMMA_EDGE * PARTS64 + half_tile + lane / WAVE32;
 #endif
-        C scores[2][KEY_TILES];
+        C scores[QUERY_TILES][KEY_TILES];
         [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
-            scores[0][t] = C(0);
-            scores[1][t] = C(0);
+            [[unroll]] for (uint r = 0; r < QUERY_TILES; ++r)
+                scores[r][t] = C(0);
         }
         [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d) {
 #ifdef DIRECT_K
-            B query[2];
-            [[unroll]] for (uint r = 0; r < 2; ++r)
+            B query[QUERY_TILES];
+            [[unroll]] for (uint r = 0; r < QUERY_TILES; ++r)
                 coopMatLoad(query[r], staged_q, wave_base + r * WMMA_EDGE * (DIM / VECTOR_COMPONENTS) + d * PARTS64, DIM / VECTOR_COMPONENTS, gl_CooperativeMatrixLayoutColumnMajor);
 #endif
             [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
@@ -131,18 +135,18 @@ void main() {
 #ifdef DIRECT_K
                 const uint token = min(base + t * WMMA_EDGE + key_index(lane % WMMA_EDGE), p.keys - 1);
                 load_row(keys, input_row(p.k, kv_head, token) / VECTOR_COMPONENTS + d * PARTS64, true);
-                [[unroll]] for (uint r = 0; r < 2; ++r)
+                [[unroll]] for (uint r = 0; r < QUERY_TILES; ++r)
                     scores[r][t] = coopMatMulAdd(keys, query[r], scores[r][t]);
 #else
                 load_fragment(keys, k[offset + (d * KEY_TILES + t) * (WMMA_ELEMENTS / VECTOR_COMPONENTS)]);
-                [[unroll]] for (uint r = 0; r < 2; ++r)
+                [[unroll]] for (uint r = 0; r < QUERY_TILES; ++r)
                     scores[r][t] = coopMatMulAdd(keys, query[r][d], scores[r][t]);
 #endif
             }
         }
 
-        float rescale[2];
-        [[unroll]] for (uint r = 0; r < 2; ++r) {
+        float rescale[QUERY_TILES];
+        [[unroll]] for (uint r = 0; r < QUERY_TILES; ++r) {
             [[unroll]] for (uint t = 0; t < KEY_TILES; ++t)
                 scores[r][t] *= p.scale * 1.44269504089;
             if (base + KEYS > p.keys) {
@@ -169,8 +173,8 @@ void main() {
             maximum[r] = high;
         }
 
-        B probabilities[2][KEY_TILES];
-        [[unroll]] for (uint r = 0; r < 2; ++r) {
+        B probabilities[QUERY_TILES][KEY_TILES];
+        [[unroll]] for (uint r = 0; r < QUERY_TILES; ++r) {
             float subtotal = 0.0;
             [[unroll]] for (uint t = 0; t < KEY_TILES; ++t) {
                 // Relay the running sum between half-waves to preserve Wave32 addition order.
@@ -199,7 +203,7 @@ void main() {
             subtotal += subgroupShuffle(subtotal, lane ^ WMMA_EDGE);
             sum[r] = fma(sum[r], rescale[r], subtotal);
         }
-        [[unroll]] for (uint r = 0; r < 2; ++r) {
+        [[unroll]] for (uint r = 0; r < QUERY_TILES; ++r) {
             if (subgroupMax(uint(rescale[r] != 1.0)) != 0) {
                 [[unroll]] for (uint d = 0; d < CHANNEL_TILES; ++d)
                     result[r][d] *= rescale[r];
@@ -215,12 +219,12 @@ void main() {
 #else
                 load_fragment(values, v[offset + (d * KEY_TILES + t) * (WMMA_ELEMENTS / VECTOR_COMPONENTS)]);
 #endif
-                [[unroll]] for (uint r = 0; r < 2; ++r)
+                [[unroll]] for (uint r = 0; r < QUERY_TILES; ++r)
                     result[r][d] = coopMatMulAdd(values, probabilities[r][t], result[r][d]);
             }
         }
     }
-    [[unroll]] for (uint r = 0; r < 2; ++r) {
+    [[unroll]] for (uint r = 0; r < QUERY_TILES; ++r) {
         // Only the upper half has the ordered sum. Broadcast it before any tail lanes exit.
         sum[r]         = subgroupShuffle(sum[r], lane | WAVE32);
         const uint row = row0 + r * WMMA_EDGE;
