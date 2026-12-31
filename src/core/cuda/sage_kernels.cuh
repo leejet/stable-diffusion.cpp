@@ -710,6 +710,12 @@ namespace sd_cuda::sage {
         return int64_t(planes / groups) * Workspace::stat_chunks(p) >= sm_count ? groups : 1;
     }
 
+    // A staged FP16 output of the FP8 kernels holds O times this scale, because O can exceed the
+    // FP16 range. A scale above one would only move O closer to that limit.
+    static float fp8_output_scale(const Problem& p) {
+        return std::min(p.v_scale, 1.0f);
+    }
+
     template <int D, bool PLUS_PLUS, bool ROTATE>
     static void run_fp8(cudaStream_t stream, const Problem& p, char* data, const Workspace& work) {
         const int lq = p.lq, lk = p.lk, padded = pad_to(lk, 64);
@@ -724,8 +730,7 @@ namespace sd_cuda::sage {
             run_stats<D>(stream, p, data, work, b, ValueQuant::Fp8, PLUS_PLUS ? 2.25f : 448.0f, first, count);
             run_quantize<D, ROTATE, ValueQuant::Fp8>(stream, p, b, first, count);
         }
-        // A staged FP16 output holds O * v_scale, because O can exceed the FP16 range.
-        const float out_scale = work.output == SIZE_MAX ? 1.0f : p.v_scale;
+        const float out_scale = work.output == SIZE_MAX ? 1.0f : fp8_output_scale(p);
 
         auto launch = [&](auto* out) {
             using Output = std::remove_pointer_t<decltype(out)>;
@@ -889,7 +894,7 @@ namespace sd_cuda::sage {
         if (work.output == SIZE_MAX)
             return true;
         const int count   = p.head_dim * p.lq * p.hq * p.batch;
-        const float scale = 1.0f / p.v_scale;
+        const float scale = 1.0f / (kernel == Kernel::Fp16Pv ? p.v_scale : fp8_output_scale(p));
         sage_output<<<(count + 255) / 256, 256, 0, stream>>>(reinterpret_cast<const half*>(data + work.output), p.out, p.head_dim, D, count, scale);
         return true;
     }
