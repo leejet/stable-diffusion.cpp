@@ -1052,17 +1052,35 @@ namespace sd {
             auto y_contributors = make_interpolate_contributors(input_height, output_height, mode, antialias);
 
             // Ranges [first, last) of input columns that the x filter reads.
-            std::vector<char> used(static_cast<size_t>(input_width + 1), 0);
+            std::vector<std::pair<int64_t, int64_t>> reads;
+            reads.reserve(x_contributors.size());
             for (const auto& x_axis : x_contributors) {
-                for (const auto& xc : x_axis) {
-                    used[static_cast<size_t>(xc.index)] = 1;
+                reads.push_back({x_axis.front().index, x_axis.back().index + 1});
+            }
+            std::sort(reads.begin(), reads.end());
+            std::vector<std::pair<int64_t, int64_t>> column_ranges;
+            for (const auto& read : reads) {
+                if (column_ranges.empty() || read.first > column_ranges.back().second) {
+                    column_ranges.push_back(read);
+                } else {
+                    column_ranges.back().second = std::max(column_ranges.back().second, read.second);
                 }
             }
-            std::vector<std::pair<int64_t, int64_t>> column_ranges;
-            for (int64_t first = 0, last = 0; first < input_width; first = last + 1) {
-                last = std::find(used.begin() + first, used.end(), 0) - used.begin();
-                if (last > first) {
-                    column_ranges.push_back({first, last});
+
+            // The combined row holds only these columns, one range after the other.
+            std::vector<int64_t> range_offsets;
+            int64_t combined_width = 0;
+            for (const auto& range : column_ranges) {
+                range_offsets.push_back(combined_width);
+                combined_width += range.second - range.first;
+            }
+            for (auto& x_axis : x_contributors) {
+                const auto next     = std::upper_bound(column_ranges.begin(), column_ranges.end(), x_axis.front().index,
+                                                       [](int64_t index, const auto& range) { return index < range.first; });
+                const size_t range  = static_cast<size_t>(next - column_ranges.begin()) - 1;
+                const int64_t shift = column_ranges[range].first - range_offsets[range];
+                for (auto& xc : x_axis) {
+                    xc.index -= shift;
                 }
             }
 
@@ -1070,19 +1088,18 @@ namespace sd {
             // As a std::function, the loop is compiled once for both the serial and the parallel path. GCC 13 made a
             // much slower copy when it inlined the loop here.
             const std::function<void(int64_t, int64_t)> resize_rows = [&](int64_t begin, int64_t end) {
-                std::vector<double> combined(static_cast<size_t>(input_width));
+                std::vector<double> combined(static_cast<size_t>(combined_width));
                 for (int64_t row = begin; row < end; ++row) {
                     const T* input_rows = input.data() + row / output_height * input_plane;
                     T* output_row       = output.data() + row * output_width;
 
-                    for (const auto& range : column_ranges) {
-                        std::fill(combined.begin() + range.first, combined.begin() + range.second, 0.0);
-                    }
+                    std::fill(combined.begin(), combined.end(), 0.0);
                     for (const auto& yc : y_contributors[static_cast<size_t>(row % output_height)]) {
                         const T* input_row = input_rows + yc.index * input_width;
+                        double* sum        = combined.data();
                         for (const auto& range : column_ranges) {
                             for (int64_t x = range.first; x < range.second; ++x) {
-                                combined[static_cast<size_t>(x)] += static_cast<double>(input_row[x]) * yc.weight;
+                                *sum++ += static_cast<double>(input_row[x]) * yc.weight;
                             }
                         }
                     }
