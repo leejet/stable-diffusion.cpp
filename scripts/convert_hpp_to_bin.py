@@ -158,8 +158,8 @@ try:
                     is_filled = True
                     is_array = False
                     a5 = False
-                elif 32 == l and is_array and NXD:
-                    print(f"{ERP}array should not contain spaces")
+                elif (32 == l or 9 == l) and is_array and NXD:
+                    print(f"{ERP}array should not contain spaces or tabs")
                     error_code = ERS
                     break
             c += 1
