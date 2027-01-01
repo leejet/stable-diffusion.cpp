@@ -1048,7 +1048,17 @@ namespace sd_vulkan_i8 {
                 constexpr uint32_t panel_alignment = 2048;
                 const bool full_group = rows >= row_group * large_tile;
                 const bool interleaved = k % panel_alignment == 0;
-                const bool wide = !deep_k && (full_group || (interleaved && rows >= row_group * GEMM_TILE && (!residual || k > output_cols)));
+                // On gfx1151 deep interleaved panels beat the plain ones for residuals
+                // at every tested row count (300 to 4115).
+                constexpr uint32_t deep_unroll = 4;
+                const bool deep_residual       = d.radv && residual && k % (deep_unroll * deep_vectors * I8_VECTOR_ELEMENTS) == 0 &&
+                                                 d.compute.shared_memory >= i8_cm1_amd_shared(deep_vectors);
+                if (deep_residual) {
+                    pipeline.required_subgroup_size = WAVE64;
+                    return dispatch(pipeline, GEMM_TILE, GEMM_TILE,
+                                    {deep_vectors, k > output_cols ? row_group : I8_ROW_TILES, WAVE64 / deep_vectors, gate_stride, gate_rows, GEMM_THREADS, WAVE64, deep_unroll}, 0, rows);
+                }
+                const bool wide = !deep_k && (full_group || interleaved);
                 // Unroll complete panel groups only. Larger groups increase shader size on RADV.
                 constexpr uint32_t unroll = 8;
                 const uint32_t steps      = d.radv && wide && k % (unroll * I8_PANEL_ELEMENTS) == 0 ? unroll : 1;
@@ -1061,12 +1071,13 @@ namespace sd_vulkan_i8 {
                 const bool contraction = residual && k >= 2ull * output_cols && interleaved && rows % (I8_ROW_TILES * large_tile) == 0;
                 const bool plain       = !residual && ((full_group && output_cols > k) || (direct_wave32 && output_cols >= k));
                 const bool expansion   = glu ? (full_group || rows % large_tile == 0) : plain;
-                const bool large       = wide && (expansion || contraction) && !op.bias &&
+                // RADV keeps the 32 accumulators of a large Wave64 tile in scratch memory.
+                const bool large       = wide && (direct_wave32 || !d.radv) && (expansion || contraction) && !op.bias &&
                                          output_cols % (glu ? large_tile / 2 : large_tile) == 0 &&
                                          d.info.max_group_size[0] >= 2 * GEMM_THREADS && d.info.max_group_invocations >= 2 * GEMM_THREADS &&
                                          d.compute.shared_memory >= i8_cm1_amd_shared(I8_PANEL_VECTORS, glu != nullptr, large_tile);
                 const uint32_t tile       = large ? large_tile : GEMM_TILE;
-                const uint32_t row_tiles  = wide && !large && (glu || (residual && k > output_cols)) ? row_group : I8_ROW_TILES;
+                const uint32_t row_tiles  = wide && !large && rows >= row_group * GEMM_TILE && (glu || (residual && k > output_cols)) ? row_group : I8_ROW_TILES;
                 constexpr uint32_t wave_rows = WAVE64 / I8_PANEL_VECTORS;
                 const uint32_t interleave = !wide ? 1u : (large || interleaved ? wave_rows : 2u);
                 const uint32_t panel_rows = large && (glu || residual) ? 2 * interleave : interleave;

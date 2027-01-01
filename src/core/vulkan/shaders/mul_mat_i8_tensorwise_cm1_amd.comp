@@ -156,49 +156,16 @@ const uint TILE_COLS = TILE;
 const uint WAVE_COLS = GEMM_WAVE_COLS;
 #endif
 
-void main() {
-    // Schedule adjacent workgroups on the same weights for a group of row tiles.
-    const uint first    = gl_WorkGroupID.y / ROW_TILES * ROW_TILES;
-    const uint count    = min(ROW_TILES, gl_NumWorkGroups.y - first);
-    const uint index    = (gl_WorkGroupID.y % ROW_TILES) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    const uint row_base = (first + index % count) * TILE;
-    const uint col_base = (index / count) * TILE_COLS;
-    const uint wave_row = gl_SubgroupID / (WAVES / WAVE_ROWS) * (TILE / WAVE_ROWS);
-    const uint wave_col = gl_SubgroupID % (WAVES / WAVE_ROWS) * WAVE_COLS;
+// glslang cannot pass arrays sized by specialization constants to a function.
+coopmat<int32_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator> sums[ROW_BLOCKS * GEMM_COL_BLOCKS];
+uvec4 next_a[LOADS], next_w[LOADS];
+uint offset_a[LOADS], offset_w[LOADS];
+uint panel;
 
-    coopmat<int32_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator> sums[ROW_BLOCKS * GEMM_COL_BLOCKS];
-    [[unroll]] for (uint i = 0; i < ROW_BLOCKS * GEMM_COL_BLOCKS; ++i) {
-        sums[i] = coopmat<int32_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator>(0);
-    }
-
+void accumulate(const uint blocks, const uint steps, const uint line, const uint vec, const uint wave_row, const uint wave_col, const bool stagger) {
     const uint stride = p.k / I8_VECTOR_ELEMENTS;
-    const uint vec    = gl_LocalInvocationIndex % VECTORS;
-    // Interleave rows with long, power-of-two-aligned strides across waves.
-    const uint seq  = gl_LocalInvocationIndex / VECTORS;
-    const uint line = seq % INTERLEAVE * (THREADS / VECTORS / INTERLEAVE) + seq / INTERLEAVE;
-    // Stagger aligned reads by two panels across neighboring groups. Integer
-    // dot products stay exact when the accumulation wraps around K.
-    const bool stagger = ROW_TILES == I8_ROW_TILES && INTERLEAVE >= WAVE / VECTORS;
-    uint panel = stagger ? (gl_WorkGroupID.x * 2 % (stride / VECTORS)) * VECTORS : 0;
-    uvec4 next_a[LOADS], next_w[LOADS];
-    uint offset_a[LOADS], offset_w[LOADS];
-    [[unroll]] for (uint i = 0; i < LOADS; ++i) {
-        const uint row = line + i * (THREADS / VECTORS);
-        offset_a[i]    = min(row_base + row, p.rows - 1) * stride + vec;
-#ifdef SWIGLU
-        uint col = col_base + row % (TILE / 2);
-#ifndef SPLIT
-        col += row / (TILE / 2) * (p.n / 2);
-#endif
-#else
-        const uint col = col_base + row;
-#endif
-        offset_w[i] = col * stride + vec;
-        next_a[i]   = data_a[offset_a[i] + panel];
-        next_w[i]   = load_weight(offset_w[i] + panel, row);
-    }
-    for (uint base = 0; base < stride; base += K_STEPS * VECTORS) {
-        [[unroll]] for (uint step = 0; step < K_STEPS; ++step) {
+    for (uint base = 0; base < stride; base += steps * VECTORS) {
+        [[unroll]] for (uint step = 0; step < steps; ++step) {
             const uint k = base + step * VECTORS;
             barrier();
             [[unroll]] for (uint i = 0; i < LOADS; ++i) {
@@ -217,7 +184,7 @@ void main() {
             [[unroll]] for (uint j = 0; j < VECTORS; ++j) {
                 coopmat<int8_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseA> a[ROW_BLOCKS];
                 coopmat<int8_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseB> b[GEMM_COL_BLOCKS];
-                [[unroll]] for (uint i = 0; i < ROW_BLOCKS; ++i) {
+                [[unroll]] for (uint i = 0; i < blocks; ++i) {
                     coopMatLoad(a[i], activations, (wave_row + i * WMMA_EDGE) * ROW_STRIDE + j * VECTOR_STRIDE, ROW_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
                 }
                 [[unroll]] for (uint i = 0; i < GEMM_COL_BLOCKS; ++i) {
@@ -229,7 +196,7 @@ void main() {
 #endif
                     coopMatLoad(b[i], weights, col * ROW_STRIDE + j * VECTOR_STRIDE, ROW_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
                 }
-                [[unroll]] for (uint m = 0; m < ROW_BLOCKS; ++m) {
+                [[unroll]] for (uint m = 0; m < blocks; ++m) {
                     [[unroll]] for (uint n = 0; n < GEMM_COL_BLOCKS; ++n) {
                         sums[m * GEMM_COL_BLOCKS + n] = coopMatMulAdd(a[m], b[n], sums[m * GEMM_COL_BLOCKS + n]);
                     }
@@ -237,9 +204,65 @@ void main() {
             }
         }
     }
+}
+
+void main() {
+    // Schedule adjacent workgroups on the same weights for a group of row tiles.
+    // The final group absorbs the remainder so short groups do not reload the weights.
+    const uint last     = max(gl_NumWorkGroups.y / ROW_TILES, 1) - 1;
+    const uint first    = min(gl_WorkGroupID.y / ROW_TILES, last) * ROW_TILES;
+    const uint count    = first == last * ROW_TILES ? gl_NumWorkGroups.y - first : ROW_TILES;
+    const uint index    = (gl_WorkGroupID.y - first) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint row_base = (first + index % count) * TILE;
+    const uint col_base = (index / count) * TILE_COLS;
+    const uint tile_rows   = min(TILE, p.rows - row_base);
+    const uint tail_blocks = (tile_rows + WAVE_ROWS * WMMA_EDGE - 1) / (WAVE_ROWS * WMMA_EDGE);
+    const uint blocks      = tail_blocks == 1 ? 1 : tail_blocks <= ROW_BLOCKS / 2 ? ROW_BLOCKS / 2
+                                                                                  : ROW_BLOCKS;
+    const uint wave_row = gl_SubgroupID / (WAVES / WAVE_ROWS) * blocks * WMMA_EDGE;
+    const uint wave_col = gl_SubgroupID % (WAVES / WAVE_ROWS) * WAVE_COLS;
+
+    [[unroll]] for (uint i = 0; i < ROW_BLOCKS * GEMM_COL_BLOCKS; ++i) {
+        sums[i] = coopmat<int32_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator>(0);
+    }
+
+    const uint stride = p.k / I8_VECTOR_ELEMENTS;
+    const uint vec    = gl_LocalInvocationIndex % VECTORS;
+    // Interleave rows with long, power-of-two-aligned strides across waves.
+    const uint seq  = gl_LocalInvocationIndex / VECTORS;
+    const uint line = seq % INTERLEAVE * (THREADS / VECTORS / INTERLEAVE) + seq / INTERLEAVE;
+    // Stagger aligned reads by two panels across neighboring groups. Integer
+    // dot products stay exact when the accumulation wraps around K.
+    const bool stagger = ROW_TILES == I8_ROW_TILES && INTERLEAVE >= WAVE / VECTORS;
+    panel = stagger ? (gl_WorkGroupID.x * 2 % (stride / VECTORS)) * VECTORS : 0;
+    [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+        const uint row = line + i * (THREADS / VECTORS);
+        offset_a[i]    = min(row_base + row, p.rows - 1) * stride + vec;
+#ifdef SWIGLU
+        uint col = col_base + row % (TILE / 2);
+#ifndef SPLIT
+        col += row / (TILE / 2) * (p.n / 2);
+#endif
+#else
+        const uint col = col_base + row;
+#endif
+        offset_w[i] = col * stride + vec;
+        next_a[i]   = data_a[offset_a[i] + panel];
+        next_w[i]   = load_weight(offset_w[i] + panel, row);
+    }
+    // Keep complete tiles on a loop with a constant row count. A short last
+    // tile splits its rows across the same waves and skips the padding.
+    if (blocks == ROW_BLOCKS)
+        accumulate(ROW_BLOCKS, K_STEPS, line, vec, wave_row, wave_col, stagger);
+    else if (blocks == 1)
+        accumulate(1u, 1u, line, vec, wave_row, wave_col, stagger);
+    else
+        accumulate(ROW_BLOCKS / 2, 1u, line, vec, wave_row, wave_col, stagger);
 
     const uint scratch = gl_SubgroupID * WMMA_ELEMENTS;
     [[unroll]] for (uint m = 0; m < ROW_BLOCKS; ++m) {
+        if (m >= blocks)
+            break;
         [[unroll]] for (uint n = 0; n < WAVE_COLS / WMMA_EDGE; ++n) {
 #ifndef W4
             const uint tile_row = row_base + wave_row + m * WMMA_EDGE;
