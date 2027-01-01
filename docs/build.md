@@ -305,6 +305,15 @@ On Ubuntu, install the Vulkan development packages and SPIR-V headers:
 sudo apt-get install build-essential libvulkan-dev glslc spirv-headers
 ```
 
+INT8 models require a `glslc` that supports `GL_EXT_integer_dot_product`.
+Ubuntu 24.04 packages shaderc 2023.8, which does not. CMake then warns that
+INT8 projections will run on the CPU, which is much slower. Use `glslc` from a
+recent Vulkan SDK in a fresh build directory:
+
+```shell
+cmake -B build -DSD_VULKAN=ON -DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK/bin/glslc"
+```
+
 ```shell
 mkdir build && cd build
 cmake .. -DSD_VULKAN=ON

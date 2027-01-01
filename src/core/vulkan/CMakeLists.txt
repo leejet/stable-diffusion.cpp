@@ -21,6 +21,10 @@ function(sd_vulkan_feature NAME EXTENSION)
 endfunction()
 
 sd_vulkan_feature(SD_VK_DOT GL_EXT_integer_dot_product)
+if(NOT SD_VK_DOT)
+    message(WARNING "${Vulkan_GLSLC_EXECUTABLE} does not support GL_EXT_integer_dot_product. "
+                    "INT8 projections will run on the CPU. Use glslc from a recent Vulkan SDK and a fresh build directory.")
+endif()
 sd_vulkan_feature(SD_VK_CM1 GL_KHR_cooperative_matrix)
 sd_vulkan_feature(SD_VK_CM2 GL_NV_cooperative_matrix2)
 set(SD_VK_BF16 OFF)
