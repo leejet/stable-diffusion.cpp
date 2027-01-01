@@ -41,6 +41,7 @@ layout(push_constant) uniform PushConstants {
 
 const float LOG2E  = 1.4426950408889634;
 const float LOWEST = -1.7e38;
+const float DOWN   = 16.0;  // the scores stay divided by this until the softmax, so their FP16 sums do not overflow
 
 const uint ROW_LANES    = 8;
 const uint COLUMN_LANES = 16;
@@ -132,7 +133,7 @@ void main() {
         const uint row      = at / (DIM / 4);
         const uint position = at % (DIM / 4);
         const uint token    = first_row + row;
-        const vec4 q        = token < p.queries ? data_q[q_base + token * (p.q.token / 4) + position] * (p.scale * LOG2E) : vec4(0);
+        const vec4 q        = token < p.queries ? data_q[q_base + token * (p.q.token / 4) + position] * (p.scale * LOG2E / DOWN) : vec4(0);
 
         shared_q[row_index(position, row / R, row % R)] = uvec2(packFloat2x16(f16vec2(q.xy)), packFloat2x16(f16vec2(q.zw)));
     }
@@ -210,7 +211,7 @@ void main() {
                         scores[r][c] = 2.0 * LOWEST;  // no weight even if the mask hides every real key
                     } else if (MASKED != 0) {
                         const uint token = min(first_row + row_lane * R + r, p.queries - 1);
-                        scores[r][c] += float(data_m[(m_base + token) * p.keys + key]) * LOG2E;
+                        scores[r][c] += float(data_m[(m_base + token) * p.keys + key]) * (LOG2E / DOWN);
                     }
                 }
             }
@@ -227,14 +228,31 @@ void main() {
             }
         }
         float rescale[R];
-        uvec2 weights[R];
+        vec4 tile_total[2] = vec4[2](vec4(0.0), vec4(0.0));
         [[unroll]] for (uint r = 0; r < R; ++r) {
             const float new_highest = max(highest[r], tile_highest[r / 4][r % 4]);
-            rescale[r]              = exp2(highest[r] - new_highest);
+            rescale[r]              = exp2(DOWN * (highest[r] - new_highest));
             highest[r]              = new_highest;
-            const f16vec4 w         = f16vec4(exp2(vec4(scores[r][0], scores[r][1], scores[r][2], scores[r][3]) - new_highest));
-            total[r]                = total[r] * rescale[r] + (float(w.x) + float(w.y) + float(w.z) + float(w.w));
-            weights[r]              = uvec2(packFloat2x16(w.xy), packFloat2x16(w.zw));
+            [[unroll]] for (uint c = 0; c < C; ++c) {
+                scores[r][c] = exp2(DOWN * (scores[r][c] - new_highest));
+                tile_total[r / 4][r % 4] += scores[r][c];
+            }
+        }
+        [[unroll]] for (uint distance = COLUMN_LANES / 2; distance > 0; distance /= 2) {
+            [[unroll]] for (uint h = 0; h < 2; ++h) {
+                tile_total[h] += subgroupShuffleXor(tile_total[h], distance);
+            }
+        }
+        // The FP16 weights of a tile add up to one half, so its sums cannot overflow for any finite V.
+        uvec2 weights[R];
+        [[unroll]] for (uint r = 0; r < R; ++r) {
+            const float sum = tile_total[r / 4][r % 4];
+            const f16vec4 w = f16vec4(vec4(scores[r][0], scores[r][1], scores[r][2], scores[r][3]) * (0.5 / max(sum, 1e-30)));
+            total[r]        = total[r] * rescale[r] + sum;
+            weights[r]      = uvec2(packFloat2x16(w.xy), packFloat2x16(w.zw));
+            [[unroll]] for (uint c = 0; c < O / 2; ++c) {
+                result[r][c] *= rescale[r];
+            }
         }
 
         f16vec2 sums[R][O / 2];
@@ -279,19 +297,10 @@ void main() {
         }
 
         [[unroll]] for (uint r = 0; r < R; ++r) {
+            const float share = 2.0 * tile_total[r / 4][r % 4];
             [[unroll]] for (uint c = 0; c < O / 2; ++c) {
-                result[r][c] = result[r][c] * rescale[r] + vec2(sums[r][c]);
+                result[r][c] += vec2(sums[r][c]) * share;
             }
-        }
-    }
-
-    vec4 totals[2] = vec4[2](vec4(0.0), vec4(0.0));
-    [[unroll]] for (uint r = 0; r < R; ++r) {
-        totals[r / 4][r % 4] = total[r];
-    }
-    [[unroll]] for (uint distance = COLUMN_LANES / 2; distance > 0; distance /= 2) {
-        [[unroll]] for (uint h = 0; h < 2; ++h) {
-            totals[h] += subgroupShuffleXor(totals[h], distance);
         }
     }
 
@@ -301,7 +310,7 @@ void main() {
         if (token < p.queries) {
             const uint d = ((gl_WorkGroupID.z * p.queries + token) * gl_NumWorkGroups.y + gl_WorkGroupID.y) * (DIM / 4) + lane * (O / 4);
             [[unroll]] for (uint c = 0; c < O / 4; ++c) {
-                data_d[d + c] = vec4(result[r][2 * c], result[r][2 * c + 1]) / max(totals[r / 4][r % 4], 1.0);
+                data_d[d + c] = vec4(result[r][2 * c], result[r][2 * c + 1]) / max(total[r], 1.0);
             }
         }
     }

@@ -752,11 +752,13 @@ without an additive mask. A workgroup computes 64 query rows of one head, or
 32 rows at 256 channels, and passes K and V through shared memory in tiles of
 64 keys, so both are read once for all rows. Every multiply-add works on a
 pair of FP16 values. An FP16 sum covers at most 16 products for the scores and
-64 for the output, everything beyond is added in FP32. So the output of a tile
-can overflow only if values of V exceed about 1000. The kernel requires FP16,
-Wave32 with full subgroups and shuffles, and 32 KiB of shared memory.
-Other head sizes and attention with fewer than 48 queries, 24 at 256
-channels, keep the native shader.
+64 for the output, everything beyond is added in FP32. The weights of a tile are
+normalized before they multiply V, so its output cannot overflow for any finite
+V. Values of V below about 0.001 lose precision instead. The scores stay divided
+by 16 until the softmax, which keeps their sums in range up to scores of about
+700,000. The kernel requires FP16, Wave32 with full subgroups and shuffles, and
+32 KiB of shared memory. Other head sizes and attention with fewer than 48
+queries, 24 at 256 channels, keep the native shader.
 
 The AMD INT8 CM1 kernel uses 128×128 projection tiles by default.
 Devices supporting Wave32 can use a 64×64 tile with two waves for
