@@ -25,6 +25,15 @@ struct Parameters {
     Strides q, k;
 };
 
+const uint TILE_THREADS = 128;
+const uint TILE_KEYS    = 64;
+struct TileParameters {
+    uint queries, keys, queries_per_kv;
+    float scale;
+    uint mask_rows, mask_heads, mask_batches;
+    Strides q, k, v;
+};
+
 #ifdef __cplusplus
 }
 #else

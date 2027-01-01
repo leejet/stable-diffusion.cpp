@@ -3,6 +3,7 @@
 #include "attention_cm1_wave64.h"
 #include "attention_cm1_wave64_direct.h"
 #include "attention_pack_v.h"
+#include "attention_tile.h"
 #include "core/console_output.h"
 #include "core/ggml_compat.h"
 #include "core/ggml_extend_backend.h"
@@ -444,6 +445,105 @@ namespace sd_vulkan_attention {
         if (status != GGML_STATUS_SUCCESS || !output)
             return status;
         return sd_vulkan_bf16::project_attention(e, nodes + mat_node, destination);
+    }
+
+    namespace tile {
+        static uint32_t rows(int64_t dim) {
+            // Shared memory holds the queries of all rows, wider heads need fewer of them.
+            return dim > 128 ? TILE_KEYS / 2 : TILE_KEYS;
+        }
+
+        static uint32_t shared_bytes(int64_t dim) {
+            const uint32_t queries = rows(dim) * uint32_t(dim), weights = rows(dim) * TILE_KEYS, keys = TILE_KEYS * TILE_KEYS;
+            return (queries + weights + keys) * sizeof(ggml_fp16_t);
+        }
+
+        static bool supports(ggml_backend_dev_t dev, const ggml_tensor* dst, void*) {
+            const auto* q     = dst->src[0];
+            const auto* k     = dst->src[1];
+            const auto* v     = dst->src[2];
+            const auto* mask  = dst->src[3];
+            const int64_t dim = q->ne[0];
+            // The native shader is faster when most rows of a workgroup stay empty.
+            if (q->ne[1] < rows(dim) * 3 / 4)
+                return false;
+            float params[3];
+            std::memcpy(params, dst->op_params, sizeof(params));
+            if (mask && (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) || mask->ne[0] != k->ne[1] || mask->ne[1] < q->ne[1] ||
+                         mask->ne[2] <= 0 || q->ne[2] % mask->ne[2] != 0 || mask->ne[3] <= 0 || q->ne[3] % mask->ne[3] != 0))
+                return false;
+            if (dst->src[4] || dst->src[5] || !std::isfinite(params[0]) || params[1] != 0.f || params[2] != 0.f ||
+                q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
+                dst->type != GGML_TYPE_F32 || dst->view_src || !ggml_is_contiguous(dst) ||
+                (dim != 64 && dim != 128 && dim != 256) || k->ne[0] != dim || !ggml_are_same_shape(k, v) ||
+                ggml_is_empty(dst) || k->ne[1] <= 0 || k->ne[2] <= 0 || q->ne[2] % k->ne[2] != 0 || q->ne[3] != k->ne[3] ||
+                !strided_input(q, VECTOR_COMPONENTS) || !strided_input(k, HALF_PER_VECTOR) || !strided_input(v, HALF_PER_VECTOR))
+                return false;
+            ggml_ext_vulkan_device_info info;
+            if (!api(dev)->device_info(dev, &info) || (q->ne[1] + rows(dim) - 1) / rows(dim) > info.max_group_count[0] ||
+                q->ne[2] > info.max_group_count[1] || q->ne[3] > info.max_group_count[2])
+                return false;
+            for (const auto* t : {q, k, v, dst, mask})
+                if (t && (ggml_nbytes(t) > info.max_buffer_range || !aligned(t, info.buffer_alignment)))
+                    return false;
+            return true;
+        }
+
+        static ggml_status prepare(ggml_backend_t, ggml_tensor* const*, int, void**, size_t* bytes, void*) {
+            *bytes = 0;
+            return GGML_STATUS_SUCCESS;
+        }
+
+        static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int, void*, void*) {
+            using namespace sd_vulkan_shaders;
+            const auto* dst       = nodes[0];
+            const auto* q         = dst->src[0];
+            const auto* k         = dst->src[1];
+            const auto* v         = dst->src[2];
+            const auto* mask      = dst->src[3];
+            const uint32_t height = rows(q->ne[0]);
+            TileParameters pc     = {uint32_t(q->ne[1]), uint32_t(k->ne[1]), uint32_t(q->ne[2] / k->ne[2]), 0.f,
+                                 mask ? uint32_t(mask->ne[1]) : 0u, mask ? uint32_t(mask->ne[2]) : 1u, mask ? uint32_t(mask->ne[3]) : 1u,
+                                     strides(q), strides(k), strides(v)};
+            std::memcpy(&pc.scale, dst->op_params, sizeof(pc.scale));
+            const uint32_t constants[]               = {uint32_t(q->ne[0]), height, pc.keys % TILE_KEYS != 0, mask != nullptr};
+            const ggml_ext_vulkan_binding bindings[] = {{q}, {k}, {v}, {dst}, {mask ? mask : k}};
+            const ggml_ext_vulkan_pipeline pipeline  = {"sd.attention_tile.vulkan", attention_tile, sizeof(attention_tile),
+                                                        uint32_t(std::size(bindings)), sizeof(pc), constants, uint32_t(std::size(constants)), WAVE32, true};
+            const uint32_t groups[]                  = {(pc.queries + height - 1) / height, uint32_t(q->ne[2]), uint32_t(q->ne[3])};
+            return api(ggml_backend_get_device(e->backend))->dispatch(e->backend, &pipeline, bindings, &pc, groups);
+        }
+
+        static void register_kernel(ggml_backend_t backend) {
+            auto dev            = ggml_backend_get_device(backend);
+            const auto* service = api(dev);
+            auto query          = reinterpret_cast<ggml_ext_vulkan_compute_api_fn>(ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(dev), "ggml_ext_vulkan_compute_v1"));
+            const auto* compute = query ? query() : nullptr;
+            ggml_ext_vulkan_device_info info;
+            ggml_ext_vulkan_compute_info properties;
+            ggml_ext_vulkan_matrix_properties matrix;
+            if (!service || !compute || !sd_backend_is_amd_vulkan(dev) || !service->device_info(dev, &info) ||
+                !compute->properties(dev, &properties) || compute->matrix_properties(dev, 0, &matrix) ||
+                !info.float16 || !info.full_subgroups || !info.subgroup_shuffle || !info.subgroup_size_control ||
+                info.subgroup_min_size > WAVE32 || info.subgroup_max_size < WAVE32 ||
+                info.max_group_size[0] < TILE_THREADS || info.max_group_invocations < TILE_THREADS ||
+                std::max({shared_bytes(64), shared_bytes(128), shared_bytes(256)}) > properties.shared_memory ||
+                std::getenv("SD_VULKAN_DISABLE_TILE_ATTN"))
+                return;
+            LOG_VERBOSE("%s: tiled attention without cooperative matrices", ggml_backend_name(backend));
+            ggml_ext_kernel_desc desc = {};
+            desc.abi_version          = GGML_EXT_ABI_VERSION;
+            desc.name                 = "sd.attention_tile.vulkan.v1";
+            desc.op                   = GGML_OP_FLASH_ATTN_EXT;
+            desc.priority             = 100;
+            desc.supports             = supports;
+            desc.preferred            = supports;
+            desc.prepare              = prepare;
+            desc.execute              = execute;
+            desc.destroy              = destroy;
+            GGML_ASSERT(ggml_ext_register_kernel(dev, &desc));
+        }
     }
 
     namespace sage {
@@ -984,6 +1084,7 @@ bool sd_ggml_vulkan_attention_v_cast_supported(ggml_backend_dev_t device, const 
 void sd_ggml_register_vulkan_attention(ggml_backend_t backend) {
     using namespace sd_vulkan_attention;
     sage::register_kernel(backend);
+    tile::register_kernel(backend);
     auto device            = ggml_backend_get_device(backend);
     uint32_t shared_memory = 0;
     if (!available(device, shared_memory) || std::getenv("SD_VULKAN_DISABLE_CM1_ATTN"))

@@ -96,7 +96,8 @@ bool sd_probe_flash_attention(ggml_backend_t backend, int n_threads) {
             return true;
         }
         std::vector<BackendProbeCase> cases;
-        for (const auto& shape : {std::array<int, 2>{512, 64}, std::array<int, 2>{1024, 128}}) {
+        // 80 channels: head sizes without an optimized kernel use the backend's own flash attention, which can be slower.
+        for (const auto& shape : {std::array<int, 2>{512, 64}, std::array<int, 2>{1024, 128}, std::array<int, 2>{1024, 80}}) {
             BackendProbeCase test;
             test.build = [backend, shape](BackendProbeGraph& graph, bool candidate) {
                 build_flash_attention_probe(graph, backend, shape[0], shape[1], candidate);
