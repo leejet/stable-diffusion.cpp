@@ -3,6 +3,7 @@
 #include "core/ggml_extend_backend.h"
 #include "core/util.h"
 #include "model/upscaler/esrgan.hpp"
+#include "model/upscaler/gfpgan.hpp"
 #include "model/upscaler/mosr.hpp"
 #include "model/upscaler/scale.hpp"
 #include "model_manager.h"
@@ -25,6 +26,8 @@ namespace sd::dgl::models {
     }
 
     GGMLRunner* ImageUpscaleModel::runner() const {
+        if (gfpgan_ != nullptr)
+            return gfpgan_.get();
         return mosr_ != nullptr ? static_cast<GGMLRunner*>(mosr_.get()) : esrgan_.get();
     }
 
@@ -70,6 +73,9 @@ namespace sd::dgl::models {
                 return nullptr;
             }
             model->mosr_->get_param_tensors(weights);
+        } else if (description.architecture == sd::upscaling::Architecture::GFPGAN) {
+            model->gfpgan_ = std::make_unique<GFPGAN>(backend, tensors, manager);
+            model->gfpgan_->get_param_tensors(weights);
         } else {
             model->esrgan_ = std::make_unique<ESRGAN>(backend, tensors, manager);
             if (model->esrgan_->rrdb_net == nullptr) {
@@ -107,7 +113,18 @@ namespace sd::dgl::models {
         } cleanup{model.runner()};
         const bool has_alpha = input.shape()[2] == 4;
         auto rgb             = has_alpha ? sd::ops::slice(input, 2, 0, 3) : input;
-        const auto compute   = [&](const Tensor<float>& tensor) {
+        if (model.gfpgan_ != nullptr) {
+            const int size = model.gfpgan_->config.size();
+            if (input.shape()[0] != size || input.shape()[1] != size) {
+                LOG_ERROR("GFPGAN expects one aligned %dx%d face; use faces::align", size, size);
+                return {};
+            }
+            // The network sees the whole face at once and cannot be tiled.
+            tile_size = 0;
+        }
+        const auto compute = [&](const Tensor<float>& tensor) {
+            if (model.gfpgan_ != nullptr)
+                return model.gfpgan_->compute(n_threads, tensor);
             return model.mosr_ != nullptr ? model.mosr_->compute(n_threads, tensor) : model.esrgan_->compute(n_threads, tensor);
         };
         const int scale = model.scale();

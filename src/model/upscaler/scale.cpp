@@ -1,6 +1,7 @@
 #include "model/upscaler/scale.hpp"
 
 #include "model/upscaler/esrgan.hpp"
+#include "model/upscaler/gfpgan.hpp"
 #include "model/upscaler/mosr.hpp"
 #include "model_loader.h"
 
@@ -10,6 +11,8 @@ namespace sd::upscaling {
             const auto config = MoSRConfig::detect_from_weights(tensors);
             return config.is_valid() ? Description{Architecture::MoSR, config.scale} : Description{};
         }
+        if (GFPGANConfig::matches(tensors))
+            return GFPGANConfig::detect_from_weights(tensors).is_valid() ? Description{Architecture::GFPGAN, 1} : Description{};
         const auto first = tensors.find("conv_first.weight");
         const auto last  = tensors.find("conv_last.weight");
         if (first == tensors.end() || last == tensors.end() || !tensors.count("body.0.rdb1.conv1.weight") ||

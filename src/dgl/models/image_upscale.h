@@ -13,6 +13,7 @@
 class SDBackendManager;
 struct GGMLRunner;
 struct ESRGAN;
+struct GFPGAN;
 struct MoSR;
 
 namespace sd::dgl::models {
@@ -29,6 +30,7 @@ namespace sd::dgl::models {
         std::weak_ptr<ModelManager::ResourceHandle> manager_;
         std::unique_ptr<ESRGAN> esrgan_;
         std::unique_ptr<MoSR> mosr_;
+        std::unique_ptr<GFPGAN> gfpgan_;
         std::vector<ggml_tensor*> weights_;
         uint64_t source_file_ = 0;
 

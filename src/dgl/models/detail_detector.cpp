@@ -7,8 +7,10 @@
 #include <utility>
 
 #include "core/image_geometry.h"
+#include "core/image_warp.h"
 #include "core/util.h"
 #include "json.hpp"
+#include "model/detector/retinaface.h"
 #include "model/detector/yolov8.h"
 #include "model_loader.h"
 #include "model_manager.h"
@@ -258,9 +260,14 @@ namespace sd::dgl::models {
         };
     }
 
+    // Exactly one of the two runners is set after init().
+    GGMLRunner* DetailDetector::runner() const {
+        return face_detector ? static_cast<GGMLRunner*>(face_detector.get()) : detector.get();
+    }
+
     DetailDetector::~DetailDetector() {
-        if (detector) {
-            detector->runner_end();
+        if (runner()) {
+            runner()->runner_end();
             set_weight_adapter(nullptr);
         }
         release_weights();
@@ -297,21 +304,27 @@ namespace sd::dgl::models {
         if (!model_weights->set_loader(std::move(loader)))
             return false;
         const auto& catalog = model_weights->loader();
-        detector            = std::make_shared<YOLOv8Runner>(backend, catalog.get_tensor_storage_map(), model_weights);
-        if (!detector || !detector->model || !detector->config.valid) {
-            LOG_ERROR("unsupported YOLOv8 detection weights: '%s'", params_.path.c_str());
-            return false;
-        }
-
-        detector->set_linear_i8_enabled(params_.linear_i8);
-        class_names.assign(static_cast<size_t>(detector->config.num_classes), "");
-        auto names_item = catalog.get_metadata().find("yolov8.names");
-        if (names_item != catalog.get_metadata().end()) {
-            class_names = parse_class_names(names_item->second, detector->config.num_classes);
-        }
-
         std::map<std::string, ggml_tensor*> tensors;
-        detector->get_param_tensors(tensors);
+        // The architecture is recognized from the tensor names, not from an option.
+        if (RetinaFaceConfig::detect_from_weights(catalog.get_tensor_storage_map()).valid) {
+            face_detector = std::make_shared<RetinaFaceRunner>(backend, catalog.get_tensor_storage_map(), model_weights);
+            class_names   = {"face"};
+            face_detector->get_param_tensors(tensors);
+        } else {
+            detector = std::make_shared<YOLOv8Runner>(backend, catalog.get_tensor_storage_map(), model_weights);
+            if (!detector->model || !detector->config.valid) {
+                LOG_ERROR("unsupported detection weights: '%s'", params_.path.c_str());
+                return false;
+            }
+            class_names.assign(static_cast<size_t>(detector->config.num_classes), "");
+            auto names_item = catalog.get_metadata().find("yolov8.names");
+            if (names_item != catalog.get_metadata().end()) {
+                class_names = parse_class_names(names_item->second, detector->config.num_classes);
+            }
+            detector->get_param_tensors(tensors);
+        }
+        runner()->set_linear_i8_enabled(params_.linear_i8);
+
         if (!model_weights->register_param_tensors(ModelComponent::Detector,
                                                    std::move(tensors),
                                                    backend_manager.params_backend_is_disk(SDBackendModule::DETECTOR)
@@ -320,7 +333,7 @@ namespace sd::dgl::models {
                                                    backend,
                                                    params_backend) ||
             !model_weights->validate_registered_tensors()) {
-            LOG_ERROR("failed to register YOLOv8 detector tensors");
+            LOG_ERROR("failed to register detector tensors");
             return false;
         }
         return load_weights_eagerly();
@@ -333,7 +346,114 @@ namespace sd::dgl::models {
     }
 
     void DetailDetector::set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) {
-        detector->set_weight_adapter(adapter);
+        runner()->set_weight_adapter(adapter);
+    }
+
+    // Scales the image to width x height and pads it on the right and bottom, so
+    // that the feature maps of all strides line up. Padding keeps the mean color (0).
+    static sd::Tensor<float> make_face_input(const sd::Image& image, int width, int height) {
+        constexpr int multiple = RetinaFaceConfig::size_multiple;
+        auto input             = sd::zeros<float>({(width + multiple - 1) / multiple * multiple, (height + multiple - 1) / multiple * multiple, 3, 1});
+        const double sx = double(image.width) / width, sy = double(image.height) / height;
+        const sd::AffineMatrix to_source{sx, 0, 0.5 * sx - 0.5, 0, sy, 0.5 * sy - 0.5};
+        const sd::ImageSampler sampler(image, false, true);
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                const auto color = sampler(x, y, to_source);
+                for (int c = 0; c < 3; c++)
+                    input.index(x, y, c, 0) = color[2 - c] - RetinaFaceConfig::bgr_means[c];
+            }
+        }
+        return input;
+    }
+
+    // Turns the raw rows into image coordinates and removes overlapping boxes.
+    static std::vector<FaceDetection> decode_faces(const sd::Tensor<float>& raw,
+                                                   int64_t grid_width,
+                                                   int64_t grid_height,
+                                                   double scale_x,
+                                                   double scale_y,
+                                                   const sd::Image& image,
+                                                   const DetectionOptions& options) {
+        constexpr double center_variance = RetinaFaceConfig::center_variance, size_variance = RetinaFaceConfig::size_variance;
+        std::vector<FaceDetection> candidates;
+        const float* row = raw.data();
+        // The row order below only holds for the expected number of anchors.
+        int64_t expected = 0;
+        for (const int stride : RetinaFaceConfig::strides)
+            expected += (grid_width / stride) * (grid_height / stride) * RetinaFaceConfig::anchors_per_cell;
+        if (raw.shape()[0] != RetinaFaceConfig::output_channels || raw.numel() != expected * RetinaFaceConfig::output_channels)
+            throw std::runtime_error("unexpected RetinaFace output shape");
+        for (size_t level = 0; level < RetinaFaceConfig::strides.size(); level++) {
+            const int stride = RetinaFaceConfig::strides[level];
+            for (int64_t y = 0; y < grid_height / stride; y++) {
+                for (int64_t x = 0; x < grid_width / stride; x++) {
+                    for (const int anchor : RetinaFaceConfig::anchor_sizes[level]) {
+                        const float* values = row;
+                        row += RetinaFaceConfig::output_channels;
+                        // Softmax over two classes equals a sigmoid of the difference.
+                        const float confidence = logistic(values[5] - values[4]);
+                        // The negated comparison also drops NaN.
+                        if (!(confidence >= options.confidence) || !std::all_of(values, row, [](float value) { return std::isfinite(value); }))
+                            continue;
+                        // Offsets are relative to the anchor, sizes are logarithmic.
+                        const double anchor_x = (x + 0.5) * stride, anchor_y = (y + 0.5) * stride;
+                        const double center_x = anchor_x + values[0] * center_variance * anchor, center_y = anchor_y + values[1] * center_variance * anchor;
+                        const double half_width = 0.5 * anchor * std::exp(values[2] * size_variance), half_height = 0.5 * anchor * std::exp(values[3] * size_variance);
+
+                        FaceDetection face;
+                        face.box.x1         = std::clamp(float((center_x - half_width) * scale_x), 0.f, float(image.width));
+                        face.box.y1         = std::clamp(float((center_y - half_height) * scale_y), 0.f, float(image.height));
+                        face.box.x2         = std::clamp(float((center_x + half_width) * scale_x), 0.f, float(image.width));
+                        face.box.y2         = std::clamp(float((center_y + half_height) * scale_y), 0.f, float(image.height));
+                        face.box.confidence = confidence;
+                        for (int i = 0; i < 5; i++) {
+                            face.landmarks[2 * i]     = float((anchor_x + values[6 + 2 * i] * center_variance * anchor) * scale_x);
+                            face.landmarks[2 * i + 1] = float((anchor_y + values[7 + 2 * i] * center_variance * anchor) * scale_y);
+                        }
+                        if (face.box.x2 > face.box.x1 && face.box.y2 > face.box.y1)
+                            candidates.push_back(face);
+                    }
+                }
+            }
+        }
+        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.box.confidence > b.box.confidence; });
+        std::vector<FaceDetection> selected;
+        for (const auto& candidate : candidates) {
+            const bool suppressed = std::any_of(selected.begin(), selected.end(), [&](const auto& kept) {
+                return box_iou(candidate.box, kept.box) > options.nms_threshold;
+            });
+            if (suppressed)
+                continue;
+            selected.push_back(candidate);
+            if (int(selected.size()) >= options.max_detections)
+                break;
+        }
+        return selected;
+    }
+
+    std::vector<FaceDetection> DetailDetector::predict_faces(sd::Image image, const DetectionOptions& options) {
+        if (!face_detector)
+            throw std::runtime_error("face landmarks require RetinaFace weights");
+        if (options.input_size < 32 || options.input_size > 4096)
+            throw std::runtime_error("input_size must be between 32 and 4096");
+        // input_size is the short side. Very elongated images are limited by the long side.
+        constexpr double max_aspect = 4.0;
+        const double short_side = std::min(image.width, image.height), long_side = std::max(image.width, image.height);
+        const double scale = std::min(options.input_size / short_side, max_aspect * options.input_size / long_side);
+        const int width    = std::max(1, int(std::round(image.width * scale)));
+        const int height   = std::max(1, int(std::round(image.height * scale)));
+
+        Model::ExecutionScope scope(*this);
+        scope.require_ready();
+        const auto input = make_face_input(image, width, height);
+        const auto raw   = face_detector->compute(n_threads, input);
+        face_detector->runner_end();
+        if (raw.empty())
+            throw std::runtime_error("RetinaFace inference failed");
+        auto faces = decode_faces(raw, input.shape()[0], input.shape()[1], double(image.width) / width, double(image.height) / height, image, options);
+        LOG_INFO("RetinaFace detected %zu face(s)", faces.size());
+        return faces;
     }
 
     std::vector<DetailDetection> DetailDetector::predict(sd::Image image,
@@ -344,6 +464,12 @@ namespace sd::dgl::models {
         params.input_size = int(sd::align_image_dimension(params.input_size, 32));
         if (params.input_size != options.input_size)
             LOG_VERBOSE("detector: aligning input_size from %d to %d", options.input_size, params.input_size);
+        if (face_detector) {
+            std::vector<DetailDetection> boxes;
+            for (const auto& face : predict_faces(image, params))
+                boxes.push_back(face.box);
+            return boxes;
+        }
         Model::ExecutionScope scope(*this);
         scope.require_ready();
         LetterboxInput input  = make_letterbox_input(image, params.input_size);

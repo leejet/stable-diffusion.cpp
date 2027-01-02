@@ -8,7 +8,8 @@
 namespace sd::upscaling {
     enum class Architecture { Unknown,
                               ESRGAN,
-                              MoSR };
+                              MoSR,
+                              GFPGAN };
     struct Description {
         Architecture architecture = Architecture::Unknown;
         int scale                 = 0;

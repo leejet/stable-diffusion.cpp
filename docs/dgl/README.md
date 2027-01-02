@@ -114,6 +114,7 @@ and [NumPy and safetensors files](../dgl.md#tensor-files).
 | [ADetailer](../models/adetailer.md) | [Refine an existing image](../../dgl-templates/adetailer/adetailer-existing-image.dgl) · [Generate and refine](../../dgl-templates/adetailer/adetailer-generated-image.dgl) |
 | [Comfy Tatami](../models/comfy_tatami.md) | [Estimate PBR maps](../../dgl-templates/comfy_tatami/comfy-tatami-pbr-maps.dgl) |
 | [ESRGAN and MoSR](../models/esrgan.md) | [Generate and upscale](../../dgl-templates/esrgan/sd1-5-txt2img-esrgan.dgl) · [Upscale an image](../../dgl-templates/esrgan/realesrgan-x4plus-anime-6b-upscale.dgl) |
+| [GFPGAN](../models/gfpgan.md) | [Restore faces](../../dgl-templates/gfpgan/gfpgan-restore-faces.dgl) |
 | [IP-Adapter](../models/ip_adapter.md) | [SD 1.5 Classic](../../dgl-templates/ip_adapter/ip-adapter-sd1-5.dgl) · [SDXL Classic](../../dgl-templates/ip_adapter/ip-adapter-sdxl.dgl) · [SD 1.5 Plus](../../dgl-templates/ip_adapter/ip-adapter-plus-sd1-5.dgl) · [SDXL with ControlNet](../../dgl-templates/ip_adapter/ip-adapter-sdxl-controlnet.dgl) |
 | [Kandinsky ImageSR 2.0](../models/kandinsky_imagesr.md) | Enhance at 1× or upscale by 2× or 4× with [4B](../../dgl-templates/kandinsky_imagesr/upscale.dgl) or [Flash 2B](../../dgl-templates/kandinsky_imagesr/flash-upscale.dgl) |
 | [LCM and LCM-LoRA](../models/lcm.md) | [LCM-LoRA with SD 1.5](../../dgl-templates/lcm/lcm-lora-sd1-5.dgl) |
