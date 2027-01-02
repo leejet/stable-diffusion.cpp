@@ -239,7 +239,7 @@ bigger = upscale_latent(upscaler, draft_av.video, width = 76, height = 42)
 
 #### REGEN 2K detailing (draft -> latent upscale -> IC refine)
 
-The [REGEN 2K](dgl-templates/minimax_h3/minimax-h3-regen-2k.dgl) template
+The [REGEN 2K](../../dgl-templates/minimax_h3/minimax-h3-regen-2k.dgl) template
 reproduces the official Open-H3-Regenerate-2K path A on a single Ref2VA
 checkpoint:
 

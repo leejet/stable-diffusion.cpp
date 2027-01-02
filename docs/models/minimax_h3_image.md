@@ -245,7 +245,7 @@ Small references are enlarged and dimensions are rounded to multiples of 32.
 The edit pipeline re-renders the whole photo from pure noise with the source
 image only as reference conditioning. To keep everything outside an edited
 region pixel-perfect, the
-[honest-mask edit](dgl-templates/minimax_h3_image/minimax-h3-image-mask-edit.dgl)
+[honest-mask edit](../../dgl-templates/minimax_h3_image/minimax-h3-image-mask-edit.dgl)
 template blends the full-frame edit with the original through a feathered mask:
 white (255) keeps the edit, black (0) keeps the original bit-exactly, and the
 mask edge is feathered with a Gaussian blur (`mask_blur`, ~8 px at ~3 MP).

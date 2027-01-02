@@ -8,7 +8,8 @@
 #   white = keep the edit, black = keep the original (bit-exact outside the mask).
 #
 #   Stage 1: full-frame H3-Image edit (source as reference, pure noise start);
-#   Stage 2: mask blend (mask resized to the canvas with nearest, then blurred);
+#   Stage 2: mask blend (mask resized to the canvas with nearest, then blurred;
+#             provide a single-channel grayscale mask);
 #   Stage 3 (run_kisr = true): optional Kandinsky-ImageSR-2.0 x1 detail polish.
 #
 # IMPORTANT: dilate the mask with a margin before submitting it. The model
@@ -185,14 +186,16 @@ fn main() {
     mask = image::to_f32(image::load(mask_path), channels = 1)
     mask_sized = tensor::interpolate(mask, size = [width, height], mode = "nearest")
     mask_blurred = tensor::gaussian_blur(mask_sized, sigma = mask_blur, radius = math::ceil(mask_blur * 2.5), axes = [0, 1])
-    blend = tensor::lerp(original, edit, mask_blurred)
+    edit_u8 = image::to_u8(edit)
+    enhanced_u8 = if run_kisr {
+        kisr_enhance(edit_u8, load_dit(kisr_path, attn_type = "flash"), load_vae(kisr_vae, family = "flux"), make_rng(rng_type, seed = seed), kisr_creativity)
+    } else {
+        edit_u8
+    }
+    enhanced = image::to_f32(enhanced_u8, channels = 3)
+    blend = tensor::lerp(original, enhanced, mask_blurred)
     result = image::to_u8(blend)
 
-    output = if run_kisr {
-        kisr_enhance(result, load_dit(kisr_path, attn_type = "flash"), load_vae(kisr_vae, family = "flux"), make_rng(rng_type, seed = seed), kisr_creativity)
-    } else {
-        result
-    }
-    saved = image::save(output_path, output)
+    output = result    saved = image::save(output_path, output)
     return {output_path = saved}
 }
