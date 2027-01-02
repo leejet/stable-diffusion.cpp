@@ -179,6 +179,69 @@ namespace DiT {
         x = ggml_reshape_4d(ctx, x, pw * w_len, ph * h_len, pt * t_len, C * N);            // [N*C, t_len*pt, h_len*ph, w_len*pw]
         return x;
     }
+
+    inline ggml_tensor* patchify_input(GGMLRunnerContext* ctx,
+                                       ggml_tensor* x,
+                                       int patch_size,
+                                       bool patch_last = true,
+                                       int64_t N       = 1,
+                                       bool to_3d      = false) {
+        auto gctx = ctx->ggml_ctx;
+        x         = pad_to_patch_size(ctx, x, patch_size, patch_size);
+        if (x->ne[3] == 1) {
+            return patchify(ctx, x, patch_size, patch_size, patch_last);
+        }
+        auto out = patchify_3d(ctx, x, 1, patch_size, patch_size, N, patch_last);
+        if (to_3d) {
+            out = ggml_reshape_3d(gctx, out, out->ne[0], out->ne[1], out->ne[2]);
+        }
+        return out;
+    }
+
+    inline ggml_tensor* concat_ref_latents(GGMLRunnerContext* ctx,
+                                           ggml_tensor* img,
+                                           const std::vector<ggml_tensor*>& ref_latents,
+                                           int patch_size,
+                                           bool patch_last = true,
+                                           int64_t N       = 1,
+                                           bool to_3d      = false) {
+        for (ggml_tensor* ref : ref_latents) {
+            img = ggml_concat(ctx->ggml_ctx, img, patchify_input(ctx, ref, patch_size, patch_last, N, to_3d), 1);
+        }
+        return img;
+    }
+
+    inline ggml_tensor* unpatchify_input(GGMLRunnerContext* ctx,
+                                         ggml_tensor* x,
+                                         int64_t H,
+                                         int64_t W,
+                                         int64_t frames,
+                                         bool has_time_axis,
+                                         int patch_size,
+                                         bool patch_last = true) {
+        if (has_time_axis) {
+            int64_t h_len = (H + patch_size - 1) / patch_size;
+            int64_t w_len = (W + patch_size - 1) / patch_size;
+            x             = unpatchify_3d(ctx, x, frames, h_len, w_len, 1, patch_size, patch_size, patch_last);
+            x             = ggml_ext_slice(ctx, x, 1, 0, H);
+            x             = ggml_ext_slice(ctx, x, 0, 0, W);
+        } else {
+            x = unpatchify_and_crop(ctx, x, H, W, patch_size, patch_size, patch_last);
+        }
+        return x;
+    }
+
+    inline ggml_tensor* pad_tokens(GGMLRunnerContext* ctx,
+                                   ggml_tensor* x,
+                                   ggml_tensor* pad_token,
+                                   int multiple_of) {
+        int64_t n_pad = (multiple_of - (x->ne[1] % multiple_of)) % multiple_of;
+        if (n_pad == 0) {
+            return x;
+        }
+        auto pads = ggml_repeat_4d(ctx->ggml_ctx, pad_token, pad_token->ne[0], n_pad, x->ne[2], 1);
+        return ggml_concat(ctx->ggml_ctx, x, pads, 1);
+    }
 }  // namespace DiT
 
 #endif  // __SD_MODEL_DIFFUSION_DIT_HPP__

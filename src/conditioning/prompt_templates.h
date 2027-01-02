@@ -45,11 +45,11 @@ namespace sd::prompt_templates {
         return prefix.substr(0, start) + segment + prefix.substr(finish + end.size());
     }
 
-    inline std::string ming_image(const std::string& text, const std::optional<std::string>& system, bool raw) {
+    inline std::string ming_image(const std::string& text, const std::optional<std::string>& system, bool raw, bool has_image = false) {
         if (raw)
             return text;
         return with_system("<role>SYSTEM</role>你是一个友好的AI助手。\n\ndetailed thinking off<|role_end|><role>HUMAN</role>", system, RoleFormat::Role) +
-               text + "<|role_end|><role>ASSISTANT</role>";
+               (has_image ? "<IMAGE>" : "") + text + "<|role_end|><role>ASSISTANT</role>";
     }
 
     inline std::string llada_image(std::string text, const std::optional<std::string>& system, bool raw) {

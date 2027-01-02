@@ -887,6 +887,7 @@ namespace Rope {
                                                                       int seq_multi_of,
                                                                       const std::vector<ggml_tensor*>& ref_latents,
                                                                       RefIndexMode ref_index_mode,
+                                                                      int frames             = 1,
                                                                       PositionLayout* layout = nullptr) {
         SD_UNUSED(ref_index_mode);
         int padded_context_len = context_len + bound_mod(context_len, seq_multi_of);
@@ -898,11 +899,29 @@ namespace Rope {
         if (layout) {
             layout->append_tokens(padded_context_len);
         }
-        int axes_dim_num = 3;
-        int index        = padded_context_len + 1;
-        auto img_ids     = gen_flux_img_ids(h, w, patch_size, bs, axes_dim_num, index, 0, 0, false, layout);
+        int index = padded_context_len + 1;
 
-        int img_pad_len = bound_mod(static_cast<int>(img_ids.size() / bs), seq_multi_of);
+        int h_len = (h + (patch_size / 2)) / patch_size;
+        int w_len = (w + (patch_size / 2)) / patch_size;
+        if (layout) {
+            layout->append_image(h_len, w_len, frames);
+        }
+        int img_len  = frames * h_len * w_len;
+        auto img_ids = std::vector<std::vector<float>>(bs * img_len, std::vector<float>(3, 0.0f));
+        for (int b = 0; b < bs; b++) {
+            for (int f = 0; f < frames; f++) {
+                for (int i = 0; i < h_len; i++) {
+                    for (int j = 0; j < w_len; j++) {
+                        auto& id = img_ids[b * img_len + f * h_len * w_len + i * w_len + j];
+                        id[0]    = static_cast<float>(index + f);
+                        id[1]    = static_cast<float>(i);
+                        id[2]    = static_cast<float>(j);
+                    }
+                }
+            }
+        }
+
+        int img_pad_len = bound_mod(img_len, seq_multi_of);
         if (layout) {
             layout->append_tokens(img_pad_len);
         }
@@ -913,7 +932,6 @@ namespace Rope {
 
         auto ids = concat_ids(txt_ids, img_ids, bs);
 
-        // ignore ref_latents for now
         return ids;
     }
 
@@ -1065,10 +1083,11 @@ namespace Rope {
                                                const std::vector<ggml_tensor*>& ref_latents,
                                                RefIndexMode ref_index_mode,
                                                int theta,
-                                               const std::vector<int>& axes_dim) {
+                                               const std::vector<int>& axes_dim,
+                                               int frames = 1) {
         Embedding result;
         result.batch_size = bs;
-        result.ids        = gen_z_image_ids(h, w, patch_size, bs, context_len, seq_multi_of, ref_latents, ref_index_mode, &result.positions);
+        result.ids        = gen_z_image_ids(h, w, patch_size, bs, context_len, seq_multi_of, ref_latents, ref_index_mode, frames, &result.positions);
         result.values     = embed_nd(result.ids, bs, static_cast<float>(theta), axes_dim, result.layout, &result.frequencies);
         return result;
     }

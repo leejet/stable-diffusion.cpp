@@ -1812,6 +1812,7 @@ struct AnimaConditioner : public Conditioner {
 
 struct MingImageEmbedder : public Conditioner {
     bool supports_prompt_formatting() const override { return true; }
+    size_t max_reference_images() const override { return 1; }
 
     std::shared_ptr<Tokenizer> tokenizer;
     std::shared_ptr<MingImageTE::MingImageTextRunner> text_model;
@@ -1843,12 +1844,74 @@ struct MingImageEmbedder : public Conditioner {
     void set_weight_adapter(const std::shared_ptr<WeightAdapter>& adapter) override { text_model->set_weight_adapter(adapter); }
     void runner_end() override { text_model->runner_end(); }
 
+    static std::pair<int64_t, int64_t> smart_resize(int64_t height, int64_t width, int64_t factor, int64_t min_pixels, int64_t max_pixels) {
+        if (height < factor || width < factor) {
+            throw std::runtime_error("Ming-Image reference image is smaller than the vision patch factor");
+        }
+        if (std::max(height, width) / std::min(height, width) > 200) {
+            throw std::runtime_error("Ming-Image reference image aspect ratio must be smaller than 200");
+        }
+        int64_t h_bar = std::max(factor, static_cast<int64_t>(std::nearbyint(static_cast<double>(height) / factor)) * factor);
+        int64_t w_bar = std::max(factor, static_cast<int64_t>(std::nearbyint(static_cast<double>(width) / factor)) * factor);
+        if (h_bar * w_bar > max_pixels) {
+            const double beta = std::sqrt(static_cast<double>(height * width) / static_cast<double>(max_pixels));
+            h_bar = static_cast<int64_t>(std::floor(height / beta / factor)) * factor;
+            w_bar = static_cast<int64_t>(std::floor(width / beta / factor)) * factor;
+        } else if (h_bar * w_bar < min_pixels) {
+            const double beta = std::sqrt(static_cast<double>(min_pixels) / static_cast<double>(height * width));
+            h_bar = static_cast<int64_t>(std::ceil(height * beta / factor)) * factor;
+            w_bar = static_cast<int64_t>(std::ceil(width * beta / factor)) * factor;
+        }
+        return {std::max<int64_t>(h_bar, factor), std::max<int64_t>(w_bar, factor)};
+    }
+
     SDCondition get_learned_condition(int n_threads, const ConditionerParams& input) override {
-        if (input.ref_images != nullptr && !input.ref_images->empty()) {
-            LOG_ERROR("Ming-Image currently supports text-to-image only");
+        const bool has_ref = input.ref_images != nullptr && !input.ref_images->empty();
+        if (has_ref && input.ref_images->size() > 1) {
+            LOG_ERROR("Ming-Image supports at most one reference image");
             return {};
         }
-        std::string prompt = sd::prompt_templates::ming_image(input.text, input.system_prompt, input.raw);
+        sd::Tensor<float> vision_input;
+        int64_t ref_tokens = 0;
+        if (has_ref) {
+            if (!text_model->config.have_vision) {
+                LOG_ERROR("Ming-Image reference conditioning requires vision weights in the text encoder");
+                return {};
+            }
+            const auto& ref = input.ref_images->front();
+            if (ref.dim() != 4 || ref.shape()[3] != 1 || ref.shape()[0] < 1 || ref.shape()[1] < 1) {
+                LOG_ERROR("Ming-Image reference image has an unsupported layout");
+                return {};
+            }
+            auto image             = sd::ensure_image_tensor_channels(ref, 3);
+            const int64_t width    = image.shape()[0];
+            const int64_t height   = image.shape()[1];
+            constexpr int64_t factor = 28;
+            auto [h1, w1]          = smart_resize(height, width, factor, 4 * 28 * 28, 1024 * 28 * 28);
+            image = sd::ops::interpolate(image, std::vector<int64_t>{w1, h1, 3, 1}, sd::ops::InterpolateMode::Bicubic, false, true);
+            auto [h2, w2]          = smart_resize(h1, w1, factor, 78400, 2007040);
+            image = sd::ops::interpolate(image, std::vector<int64_t>{w2, h2, 3, 1}, sd::ops::InterpolateMode::Bicubic, false, true);
+            image = sd::ops::clamp(image, 0.0f, 1.0f);
+            sd::Tensor<float> mean({1, 1, 3, 1}, {0.48145466f, 0.4578275f, 0.40821073f});
+            sd::Tensor<float> std_dev({1, 1, 3, 1}, {0.26862954f, 0.26130258f, 0.27577711f});
+            vision_input           = (image - mean) / std_dev;
+            const int64_t merge    = text_model->config.vision.spatial_merge_size;
+            ref_tokens             = (h2 / text_model->config.vision.patch_size / merge) * (w2 / text_model->config.vision.patch_size / merge);
+        }
+        std::string prompt = sd::prompt_templates::ming_image(input.text, input.system_prompt, input.raw, has_ref);
+        if (has_ref) {
+            std::string expanded = "<image>";
+            for (int64_t i = 0; i < ref_tokens; ++i) {
+                expanded += "<imagePatch>";
+            }
+            expanded += "</image>\n";
+            const auto pos = prompt.find("<IMAGE>");
+            if (pos == std::string::npos) {
+                LOG_ERROR("Ming-Image raw prompt with a reference image must contain an <IMAGE> placeholder");
+                return {};
+            }
+            prompt.replace(pos, std::string("<IMAGE>").size(), expanded);
+        }
         std::vector<int> tokens;
         if (!tokenizer->encode(prompt, tokens, nullptr) || tokens.empty()) {
             return {};
@@ -1857,7 +1920,7 @@ struct MingImageEmbedder : public Conditioner {
             LOG_ERROR("Ming-Image prompt exceeds the text encoder context length");
             return {};
         }
-        auto output = text_model->compute(n_threads, tokens);
+        auto output = text_model->compute(n_threads, tokens, has_ref ? &vision_input : nullptr);
         if (output.empty()) {
             return {};
         }
