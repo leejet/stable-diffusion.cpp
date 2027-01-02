@@ -2011,6 +2011,14 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
         }
     }
 
+    if (sd_version_is_lili_pixel(version)) {
+        // The voyage-4-nano head is a bare "linear.weight"; the runner keeps it under
+        // its block name.
+        if (name == "text_encoders.llm.linear.weight") {
+            name = "text_encoders.llm.linear.proj.weight";
+        }
+    }
+
     if (version == VERSION_IDEOGRAM4_6) {
         static const std::set<std::string> blocks{
             "input_proj", "ref_latent_proj", "llm_cond_norm", "llm_cond_proj", "t_embedding", "adaln_proj",

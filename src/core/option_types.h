@@ -68,6 +68,7 @@ enum prediction_t {
     FLUX3_FLOW_PRED,
     H3_AV_FLOW_PRED,
     MING_IMAGE_FLOW_PRED,
+    LILI_PIXEL_FLOW_PRED,
     PREDICTION_COUNT
 };
 

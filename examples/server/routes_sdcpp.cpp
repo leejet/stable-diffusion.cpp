@@ -368,15 +368,21 @@ static json make_capabilities_json(ServerRuntime& runtime) {
     result["supported_modes"]  = supported_modes;
     result["defaults"]         = top_level_defaults;
     result["defaults_by_mode"] = defaults_by_mode;
-    result["limits"]           = {
-        {"min_width", k_min_generation_dimension},
+    // Pixel-space models such as LiliPixel draw canvases below the stock floor;
+    // the recipe declares them so the Web UI accepts the supported sizes.
+    const auto& recipe_limits = runtime.models->current_recipe;
+    result["limits"]          = {
+        {"min_width", recipe_limits.is_object() ? recipe_limits.value("min_width", k_min_generation_dimension) : k_min_generation_dimension},
         {"max_width", k_max_generation_dimension},
-        {"min_height", k_min_generation_dimension},
+        {"min_height", recipe_limits.is_object() ? recipe_limits.value("min_height", k_min_generation_dimension) : k_min_generation_dimension},
         {"max_height", k_max_generation_dimension},
         {"max_generation_pixels", runtime.svr_params->max_generation_pixels},
         {"max_batch_count", 8},
         {"max_queue_size", manager.max_pending_jobs},
     };
+    // Pixel-space recipes may pin the generation form to discrete sprite canvases.
+    if (recipe_limits.is_object() && recipe_limits.contains("canvas_sizes"))
+        result["limits"]["canvas_sizes"] = recipe_limits.at("canvas_sizes");
     result["samplers"]               = samplers;
     result["schedulers"]             = schedulers;
     result["output_formats"]         = top_level_output_formats;

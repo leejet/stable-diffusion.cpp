@@ -28,6 +28,10 @@ fn main({{inputs}}) {
     positive_text = encode_prompt(text, prompt, width = width, height = height{{prompt_options}})
 {% if flags.minit2i %}
     negative_text = zero_out(positive_text, fields = ["vector"])
+{% elif flags.lilipixel %}
+    # The unconditional CFG branch swaps in the model's learned null caption when
+    # the text mask is all zero, so a zeroed vector is the whole negative condition.
+    negative_text = zero_out(positive_text, fields = ["vector"])
 {% else %}
 {% if flags.encode_negative %}
     negative_text = encode_prompt(text, {{negative_prompt_input}}, width = width, height = height{{negative_prompt_options}})
