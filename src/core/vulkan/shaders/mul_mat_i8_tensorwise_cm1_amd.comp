@@ -314,7 +314,10 @@ void main() {
             coopMatStore(sums[m * GEMM_COL_BLOCKS + n], accumulators, scratch, WMMA_EDGE, gl_CooperativeMatrixLayoutRowMajor);
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             const uint col = col_base + wave_col + n * WMMA_EDGE + gl_SubgroupInvocationID % WMMA_EDGE;
-            for (uint i = gl_SubgroupInvocationID; i < WMMA_ELEMENTS; i += WAVE) {
+            // The constant trip count lets Mesa 25.2 unroll the enclosing loops. Otherwise it
+            // keeps the accumulators of a large Wave64 tile in scratch memory.
+            [[unroll]] for (uint part = 0; part < WMMA_ELEMENTS / WAVE; ++part) {
+                const uint i   = part * WAVE + gl_SubgroupInvocationID;
                 const uint row = row_base + wave_row + m * WMMA_EDGE + i / WMMA_EDGE;
                 if (row < p.rows) {
                     precise float value = float(accumulators[scratch + i]) * data_as[row] * data_ws[col];

@@ -1048,11 +1048,10 @@ namespace sd_vulkan_i8 {
                 constexpr uint32_t panel_alignment = 2048;
                 const bool full_group = rows >= row_group * large_tile;
                 const bool interleaved = k % panel_alignment == 0;
-                // On gfx1151 deep interleaved panels beat the plain ones for residuals
-                // at every tested row count (300 to 4115).
+                // Long residuals also gain from unrolling and interleaving the deep panels.
+                // Below min_deep_k gfx1200 is up to 20% faster with the shallow ones.
                 constexpr uint32_t deep_unroll = 4;
-                const bool deep_residual       = d.radv && residual && k % (deep_unroll * deep_vectors * I8_VECTOR_ELEMENTS) == 0 &&
-                                                 d.compute.shared_memory >= i8_cm1_amd_shared(deep_vectors);
+                const bool deep_residual       = d.radv && residual && deep_k && k % (deep_unroll * deep_vectors * I8_VECTOR_ELEMENTS) == 0;
                 if (deep_residual) {
                     pipeline.required_subgroup_size = WAVE64;
                     return dispatch(pipeline, GEMM_TILE, GEMM_TILE,
@@ -1071,8 +1070,7 @@ namespace sd_vulkan_i8 {
                 const bool contraction = residual && k >= 2ull * output_cols && interleaved && rows % (I8_ROW_TILES * large_tile) == 0;
                 const bool plain       = !residual && ((full_group && output_cols > k) || (direct_wave32 && output_cols >= k));
                 const bool expansion   = glu ? (full_group || rows % large_tile == 0) : plain;
-                // RADV keeps the 32 accumulators of a large Wave64 tile in scratch memory.
-                const bool large       = wide && (direct_wave32 || !d.radv) && (expansion || contraction) && !op.bias &&
+                const bool large       = wide && (expansion || contraction) && !op.bias &&
                                          output_cols % (glu ? large_tile / 2 : large_tile) == 0 &&
                                          d.info.max_group_size[0] >= 2 * GEMM_THREADS && d.info.max_group_invocations >= 2 * GEMM_THREADS &&
                                          d.compute.shared_memory >= i8_cm1_amd_shared(I8_PANEL_VECTORS, glu != nullptr, large_tile);
