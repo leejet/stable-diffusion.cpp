@@ -1,3 +1,4 @@
+#include "core/cpu/int8_gemm.h"
 #include "core/cpu/registration.h"
 #include "core/ggml_extensions.h"
 
@@ -12,27 +13,22 @@ namespace sd_cpu {
     };
 
     static void multiply_w4(ggml_tensor*, int ith, int nth, void* data) {
-        auto& e         = *static_cast<W4Execution*>(data);
-        const auto& op  = e.op;
-        const int64_t k = op.input->ne[0], n = op.weight->ne[1];
-        const auto* w    = static_cast<const uint8_t*>(op.weight->data);
-        const auto* x    = static_cast<const int8_t*>(op.input->data);
-        const auto* xs   = reinterpret_cast<const float*>(x + k * ((e.rows + 3) / 4 * 4));
-        const auto* ws   = static_cast<const float*>(op.weight_scale->data);
-        const auto* bias = op.bias ? static_cast<const float*>(op.bias->data) : nullptr;
-        for (int64_t index = ith; index < n * e.rows; index += nth) {
-            const int64_t row = index / n, col = index % n;
-            const auto* packed = w + col * (k / 2);
-            uint32_t sum       = 0;
-            for (int64_t i = 0; i < k; ++i) {
-                const int nibble = (packed[i / 2] >> (4 * (i % 2))) & 15;
-                sum += uint32_t(((nibble ^ 8) - 8) * int32_t(x[row * k + i]));
-            }
-            int32_t signed_sum;
-            std::memcpy(&signed_sum, &sum, sizeof(sum));
-            const float value = float(signed_sum) * xs[row] * ws[col];
-            e.output[index]   = value + (bias ? bias[col] : 0.f);
-        }
+        const auto& e     = *static_cast<W4Execution*>(data);
+        const auto& op    = e.op;
+        const int64_t k   = op.input->ne[0];
+        const auto* input = static_cast<const int8_t*>(op.input->data);
+        I8GemmArgs args   = {};
+        args.input        = input;
+        args.input_scale  = reinterpret_cast<const float*>(input + k * ((e.rows + 3) / 4 * 4));
+        args.weight       = op.weight->data;
+        args.weight_scale = static_cast<const float*>(op.weight_scale->data);
+        args.bias         = op.bias ? static_cast<const float*>(op.bias->data) : nullptr;
+        args.packed_w4    = true;
+        args.rows         = e.rows;
+        args.n            = op.weight->ne[1];
+        args.k            = k;
+        args.output       = e.output;
+        i8_gemm(args, ith, nth);
     }
 
     static bool w4_supports(ggml_backend_dev_t, const ggml_tensor* node, void*) {
