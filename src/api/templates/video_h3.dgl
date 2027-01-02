@@ -61,10 +61,13 @@ fn main({{inputs}}) {
 {% if flags.hires %}
 {% include "video_hires" %}
 {% endif %}
+{% if flags.decode_audio %}
+    sound_latent = unpack_audio({{result_latent}}, channels = tensor::shape(video_base)[3], audio_shape = {{output_audio_shape}}, audio_scale = audio_scale)
+    audio_vae_prefetch(audio_vae, sound_latent)
+{% endif %}
     video_latent = {{result_latent}}[:, :, :{{output_video_frames}}, :tensor::shape(video_base)[3]]
     output_frames = vae_decode(vae, dit_to_vae_latents(vae, video_latent){{vae_run_options}})
 {% if flags.decode_audio %}
-    sound_latent = unpack_audio({{result_latent}}, channels = tensor::shape(video_base)[3], audio_shape = {{output_audio_shape}}, audio_scale = audio_scale)
     decoded_audio = audio_vae_decode(audio_vae, sound_latent)
     max_audio_samples = math::floor(tensor::shape(output_frames)[3] * decoded_audio.sample_rate / fps)
     audio = {samples = decoded_audio.samples[:, :max_audio_samples], sample_rate = decoded_audio.sample_rate}

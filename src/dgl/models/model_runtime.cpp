@@ -61,10 +61,10 @@ namespace sd::dgl::models {
         if (!candidate.refresh_files(false))
             return false;
         ready_ = false;
+        model_.invalidate_cached_state();
         model_.end_runners();
         model_.set_weight_adapter(nullptr);
         model_.reset_loras();
-        model_.invalidate_cached_state();
         for (auto registered : registered_components_) {
             if (!model_.model_weights->unregister_param_tensors(registered))
                 return false;
