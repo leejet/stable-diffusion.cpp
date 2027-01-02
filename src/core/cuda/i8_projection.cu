@@ -1,5 +1,5 @@
-#include "core/cuda/i8_projection.h"
 #include "core/cuda/i8_gemm_tiles.cuh"
+#include "core/cuda/i8_projection.h"
 #include "core/cuda/rope.h"
 #include "core/ggml_extensions.h"
 
@@ -74,7 +74,7 @@ struct I8RopeStore : cutlass::epilogue::threadblock::VisitorAuxStore<Map, float,
                         float4 value    = j ? vb : va;
                         const int local = unsigned(col) % 128;
                         const int head  = unsigned(col) / 128;
-                        int64_t token = row, offset;
+                        int64_t token   = row, offset;
                         if constexpr (full_single) {
                             offset = (head * int(extra->tokens) + row) * 128 + local;
                         } else {
@@ -348,7 +348,7 @@ static bool overlaps(const ggml_tensor* a, const ggml_tensor* b) {
 }
 
 static bool use_full_single_projection(ggml_backend_dev_t device, const ggml_tensor* mat, const ggml_tensor* view) {
-    using P = ProjectionKernel<float, true, true>;
+    using P            = ProjectionKernel<float, true, true>;
     const int64_t rows = ggml_nrows(mat), n = mat->ne[0];
     // The unpredicated store uses 32-bit offsets into one unprefixed sequence.
     if (rows != view->ne[2] || rows % P::Tile::kM || n % P::Tile::kN || rows * n > INT_MAX)

@@ -6,11 +6,16 @@
 layout(local_size_x = 128) in;
 layout(push_constant) uniform Parameters {
     uint w, h, d, ic, oc, src_offset, weight_offset, out_offset, previous_offset, bias_offset;
-} p;
+}
+p;
 
 #ifdef FILTER
-layout(binding = 0, std430) readonly buffer Weights { float16_t weights[]; };
-layout(binding = 1, std430) writeonly buffer Out { float16_t dst[]; };
+layout(binding = 0, std430) readonly buffer Weights {
+    float16_t weights[];
+};
+layout(binding = 1, std430) writeonly buffer Out {
+    float16_t dst[];
+};
 
 // Transpose each input panel in shared memory so a wave writes adjacent
 // channels instead of scattering the 27 taps across the filter bank.
@@ -18,11 +23,11 @@ const uint filters = gl_WorkGroupSize.x / 16;
 shared float16_t panel[filters][16 * 27];
 
 void main() {
-    uint lane = gl_LocalInvocationIndex % 16;
+    uint lane   = gl_LocalInvocationIndex % 16;
     uint kernel = gl_LocalInvocationIndex / 16;
-    uint oc = gl_WorkGroupID.y * filters + kernel;
-    uint ic = gl_WorkGroupID.x * 16;
-    uint src = p.weight_offset + (oc * p.ic + ic) * 27;
+    uint oc     = gl_WorkGroupID.y * filters + kernel;
+    uint ic     = gl_WorkGroupID.x * 16;
+    uint src    = p.weight_offset + (oc * p.ic + ic) * 27;
     [[unroll]] for (uint i = 0; i < 27; ++i)
         panel[kernel][i * 16 + lane] = weights[src + i * 16 + lane];
     barrier();
@@ -30,30 +35,36 @@ void main() {
         dst[((gl_WorkGroupID.x * 27 + tap) * p.oc + oc) * 16 + lane] = panel[kernel][lane * 27 + tap];
 }
 #else
-layout(binding = 0, std430) readonly buffer Input { float src[]; };
-layout(binding = 1, std430) writeonly buffer Out { f16vec4 dst[]; };
-layout(binding = 2, std430) readonly buffer Previous { float previous[]; };
-layout(constant_id = 0) const bool cached = false;
+layout(binding = 0, std430) readonly buffer Input {
+    float src[];
+};
+layout(binding = 1, std430) writeonly buffer Out {
+    f16vec4 dst[];
+};
+layout(binding = 2, std430) readonly buffer Previous {
+    float previous[];
+};
+layout(constant_id = 0) const bool cached  = false;
 layout(constant_id = 1) const bool shifted = false;
 
 void main() {
     uint pos = gl_GlobalInvocationID.x;
     // A matrix fragment can span rows. Keep each horizontal tap contiguous
     // across the row boundary by storing its own zero-padded samples.
-    uint w = shifted ? p.w : p.w + 2;
+    uint w    = shifted ? p.w : p.w + 2;
     uint span = w * (p.h + 2), d = p.d + 2;
     uint plane = shifted ? 3 * span : span;
     if (pos >= plane)
         return;
-    uint x = pos % w + (shifted ? pos / span : 0u) - 1;
-    uint y = (shifted ? pos % span : pos) / w - 1;
-    uint z = gl_WorkGroupID.y % d;
-    uint c = gl_WorkGroupID.y / d;
-    uint area = p.w * p.h;
-    uint stride = area * p.d;
-    uint t = clamp(z, 1u, p.d) - 1;
-    uint offset = p.src_offset + c * 16 * stride + t * area + y * p.w + x;
-    uint left = p.previous_offset + c * 16 * area + y * p.w + x;
+    uint x       = pos % w + (shifted ? pos / span : 0u) - 1;
+    uint y       = (shifted ? pos % span : pos) / w - 1;
+    uint z       = gl_WorkGroupID.y % d;
+    uint c       = gl_WorkGroupID.y / d;
+    uint area    = p.w * p.h;
+    uint stride  = area * p.d;
+    uint t       = clamp(z, 1u, p.d) - 1;
+    uint offset  = p.src_offset + c * 16 * stride + t * area + y * p.w + x;
+    uint left    = p.previous_offset + c * 16 * area + y * p.w + x;
     uint out_idx = ((c * d + z) * plane + pos) * 4;
     [[unroll]] for (uint j = 0; j < 4; ++j) {
         f16vec4 v = f16vec4(0);

@@ -1,8 +1,8 @@
 #define SD_CUDA_VENDOR_HIP 1
+#include "convrot_kernel.h"
 #include "core/ggml_compat.h"
 #include "core/vae_tile.h"
 #include "hip_wmma.cuh"
-#include "convrot_kernel.h"
 
 #include <algorithm>
 #include <cstring>
@@ -174,9 +174,9 @@ namespace sd_hip {
                 if (shift == peak)
                     continue;
                 const float scale = ldexpf(1.f, shift - peak);
-                using Half = _Float16 __attribute__((ext_vector_type(block_elements)));
-                const Acc values = __builtin_convertvector(__builtin_bit_cast(Half, hidden[at]), Acc);
-                hidden[at] = __builtin_bit_cast(Block, __builtin_convertvector(values * scale, Half));
+                using Half        = _Float16 __attribute__((ext_vector_type(block_elements)));
+                const Acc values  = __builtin_convertvector(__builtin_bit_cast(Half, hidden[at]), Acc);
+                hidden[at]        = __builtin_bit_cast(Block, __builtin_convertvector(values * scale, Half));
             }
         }
 
@@ -502,8 +502,8 @@ namespace sd_hip {
         desc.destroy              = [](void*, void*) {};
         desc.execute              = bias::execute;
         GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
-        desc.name  = "sd.wmma_bias_residual.hip.v1";
-        desc.match = bias::match_residual;
+        desc.name                = "sd.wmma_bias_residual.hip.v1";
+        desc.match               = bias::match_residual;
         constexpr uint32_t flags = GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE | GGML_EXT_KERNEL_GRAPH_SCRATCH;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
         desc.name     = "sd.wmma_bias_rms.hip.v1";

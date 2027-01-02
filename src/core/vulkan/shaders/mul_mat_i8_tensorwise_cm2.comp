@@ -202,7 +202,10 @@ int32_t dequantize_swiglu(const in uint row, const in uint col, const in int32_t
 #ifdef K_STEPS
 void accumulate_pair(inout coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum,
                      inout coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum_up,
-                     uint row, uint col, uint offset, uint base) {
+                     uint row,
+                     uint col,
+                     uint offset,
+                     uint base) {
     [[unroll]] for (uint step = 0; step < K_STEPS; ++step) {
         const uint pos = base + step * BK + offset;
         const uint k   = pos >= DIRECT_K ? pos - DIRECT_K : pos;
@@ -305,8 +308,8 @@ void main() {
     // The layout probe verifies that each warp owns a 64x64 quadrant.
     // Exchange 16 tokens at a time so a subgroup can reduce an entire
     // head in the same order as rms_rope_apply.
-    const uint id    = gl_LocalInvocationIndex;
-    const uint lane  = gl_SubgroupInvocationID;
+    const uint id   = gl_LocalInvocationIndex;
+    const uint lane = gl_SubgroupInvocationID;
 #ifdef CAST_KV
     const uint head  = col / 128;
     const uint total = p.prefix + p.rows;
@@ -337,7 +340,7 @@ void main() {
             const uint pos       = local_row * 128 + ((lane * 4) ^ shift);
             const vec4 channels  = vec4(stage[pos], stage[pos + 1], stage[pos + 2], stage[pos + 3]);
 #ifdef CAST_KV
-            const uint dst       = (head * total + p.prefix + token) * 32 + lane;
+            const uint dst = (head * total + p.prefix + token) * 32 + lane;
             if (VALUE) {
                 half_data[dst] = f16vec4(channels);
                 continue;
@@ -356,8 +359,8 @@ void main() {
             precise vec4 result   = weighted.xxzz * vec4(a.xz, b.xz) + weighted.yyww * vec4(a.yw, b.yw);
             const uint dst_row    = col / 128 * p.rows + token;
 #ifdef PACK_QUERY
-            const vec4 magnitude  = abs(result);
-            const float peak      = max(1e-12, subgroupMax(max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w))));
+            const vec4 magnitude = abs(result);
+            const float peak     = max(1e-12, subgroupMax(max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w))));
             if (lane == 0)
                 scales[dst_row] = quant_ratio(peak, SAGE_I8_PEAK);
             packed_query[dst_row * 32 + lane] = pack32(i8vec4(roundEven(result * quant_ratio(SAGE_I8_PEAK, peak))));

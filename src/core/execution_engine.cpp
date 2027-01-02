@@ -1213,7 +1213,7 @@ namespace sd {
                 }
                 return fail_segment("output cache allocation");
             }
-            new_cache_bytes = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
+            new_cache_bytes       = add_bytes(last ? 0 : session_.cut_cache_.estimate_output_bytes(graph, segment), session_.cache_.pending_bytes(segment_graph));
             const size_t required = measurement.buffers.front().bytes;
             if (growing && !multi_buffer &&
                 fits(memory_requests({{session_.backend_, planned}}, new_cache_bytes), weights.params(index), DeviceMemoryCheck::Inspect)) {

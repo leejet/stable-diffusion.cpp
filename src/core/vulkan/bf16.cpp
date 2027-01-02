@@ -5,8 +5,8 @@
 #include "ggml-ext-vulkan.h"
 #include "mul_mat_bf16_cm1_amd.h"
 #include "mul_mat_f16_cm1_amd.h"
-#include "mul_mat_f16_f32_cm1_amd.h"
 #include "mul_mat_f16_cm2.h"
+#include "mul_mat_f16_f32_cm1_amd.h"
 #include "pack_bf16.h"
 #include "pack_f16.h"
 #include "pack_swiglu_bf16.h"
@@ -719,9 +719,9 @@ namespace sd_vulkan_bf16 {
             auto matrix_pipeline = [&](const char* name, const auto& shader) {
                 return ggml_ext_vulkan_pipeline{name, shader, sizeof(shader), uint32_t(std::size(bindings)), sizeof(params), constants, uint32_t(std::size(constants)), WAVE64, true};
             };
-            const auto pipeline      = !fp16      ? matrix_pipeline("sd.matmul_bf16_cm1_amd.vulkan", mul_mat_bf16_cm1_amd)
+            const auto pipeline      = !fp16         ? matrix_pipeline("sd.matmul_bf16_cm1_amd.vulkan", mul_mat_bf16_cm1_amd)
                                        : wide_acc(i) ? matrix_pipeline("sd.matmul_f16_f32_cm1_amd.vulkan", mul_mat_f16_f32_cm1_amd)
-                                                  : matrix_pipeline("sd.matmul_f16_cm1_amd.vulkan", mul_mat_f16_cm1_amd);
+                                                     : matrix_pipeline("sd.matmul_f16_cm1_amd.vulkan", mul_mat_f16_cm1_amd);
             const uint32_t tile_rows = std::min(cols, tile_size);
             const uint32_t groups[]  = {pointwise ? params.cols / cols : uint32_t(weight->ne[1] / cols) * (split ? 2u : 1u),
                                         (rows + tile_rows - 1) / tile_rows, pointwise ? uint32_t(x->ne[3]) : 1u};
@@ -788,7 +788,7 @@ namespace sd_vulkan_bf16 {
         const int64_t pixels = dst->ne[0] * dst->ne[1];
         const auto tile      = base_tile(pixels, dst->ne[2]);
         // Keep small grids on the native convolution until there is at least one base tile per CU.
-        const auto groups    = dst->ne[3] * (pixels / tile) * ((dst->ne[2] + tile - 1) / tile);
+        const auto groups = dst->ne[3] * (pixels / tile) * ((dst->ne[2] + tile - 1) / tile);
         return groups >= *static_cast<const uint32_t*>(data) && pixels % HALF_SMALL_TILE == 0 && pixels / HALF_SMALL_TILE <= info.max_group_count[0] &&
                dst->ne[2] / HALF_SMALL_TILE <= info.max_group_count[1] && dst->ne[3] <= info.max_group_count[2];
     }
@@ -814,14 +814,14 @@ namespace sd_vulkan_bf16 {
 
     static ggml_status cm2_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
         using namespace sd_vulkan_shaders;
-        const auto* dst            = nodes[count - 1];
-        const auto* w              = nodes[0]->src[0];
-        const auto* x              = nodes[0]->src[1];
-        const bool geglu           = count == 4;
-        const bool residual        = dst->op == GGML_OP_ADD;
-        const uint32_t params[]    = {uint32_t(dst->ne[0]), uint32_t(ggml_nrows(x)), uint32_t(x->ne[0])};
-        const uint32_t constants[] = {cm2_m, cm2_n, cm2_k, geglu, !residual, cm2_threads};
-        const uint32_t groups[]    = {params[0] / cm2_m, params[1] / cm2_n, 1};
+        const auto* dst                          = nodes[count - 1];
+        const auto* w                            = nodes[0]->src[0];
+        const auto* x                            = nodes[0]->src[1];
+        const bool geglu                         = count == 4;
+        const bool residual                      = dst->op == GGML_OP_ADD;
+        const uint32_t params[]                  = {uint32_t(dst->ne[0]), uint32_t(ggml_nrows(x)), uint32_t(x->ne[0])};
+        const uint32_t constants[]               = {cm2_m, cm2_n, cm2_k, geglu, !residual, cm2_threads};
+        const uint32_t groups[]                  = {params[0] / cm2_m, params[1] / cm2_n, 1};
         const ggml_ext_vulkan_binding bindings[] = {{w}, {x}, {dst}, {geglu || residual ? nodes[1]->src[1] : w}, {residual ? dst->src[1] : w}};
         const ggml_ext_vulkan_pipeline pipeline  = {"sd.matmul_f16_cm2.vulkan", mul_mat_f16_cm2, sizeof(mul_mat_f16_cm2),
                                                     uint32_t(std::size(bindings)), sizeof(params), constants, uint32_t(std::size(constants))};
@@ -862,9 +862,9 @@ namespace sd_vulkan_bf16 {
         desc.destroy              = destroy;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_GRAPH_SCRATCH));
         if constexpr (fp16 && !FP32Acc) {
-            auto conv                      = desc;
-            conv.name                      = "sd.conv2d_pointwise_f16_cm1_amd.vulkan.v1";
-            conv.op                        = GGML_OP_CONV_2D;
+            auto conv     = desc;
+            conv.name     = "sd.conv2d_pointwise_f16_cm1_amd.vulkan.v1";
+            conv.op       = GGML_OP_CONV_2D;
             conv.supports = conv.preferred = pointwise_supported;
             conv.match                     = nullptr;
             GGML_ASSERT(ggml_ext_register_kernel(device, &conv));

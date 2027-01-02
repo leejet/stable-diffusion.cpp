@@ -254,7 +254,8 @@ namespace sd_hip {
         desc.prepare              = sage_prepare;
         desc.execute              = sage_execute;
         desc.destroy              = sage_destroy;
-        desc.user_data            = version == 1 ? &basic : wave64 ? &fp8_wave64 : &fp8;
+        desc.user_data            = version == 1 ? &basic : wave64 ? &fp8_wave64
+                                                                   : &fp8;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
         const char* disabled = std::getenv("GGML_CUDA_DISABLE_FUSION");
         if (!disabled || std::atoi(disabled) == 0) {

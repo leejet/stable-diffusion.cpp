@@ -429,15 +429,15 @@ namespace MiniMaxH3VAE {
                              ggml_tensor* pe,
                              const SolAttentionPlan::Inputs* sol,
                              int64_t rows_per_chunk) {
-            auto norm1  = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
-            auto attn   = std::dynamic_pointer_cast<DecoderAttention>(blocks["attn"]);
-            auto norm2  = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
-            auto ff     = std::dynamic_pointer_cast<DecoderFeedForward>(blocks["ff"]);
-            x           = ggml_add(ctx->ggml_ctx,
-                                   x,
-                                   ggml_mul(ctx->ggml_ctx,
-                                            attn->forward(ctx, x, pe, *norm1, sol),
-                                            params["scale1"]));
+            auto norm1   = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
+            auto attn    = std::dynamic_pointer_cast<DecoderAttention>(blocks["attn"]);
+            auto norm2   = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
+            auto ff      = std::dynamic_pointer_cast<DecoderFeedForward>(blocks["ff"]);
+            x            = ggml_add(ctx->ggml_ctx,
+                                    x,
+                                    ggml_mul(ctx->ggml_ctx,
+                                             attn->forward(ctx, x, pe, *norm1, sol),
+                                             params["scale1"]));
             auto project = [&](ggml_tensor* rows) {
                 return ff->forward(ctx, norm2->forward(ctx, rows));
             };

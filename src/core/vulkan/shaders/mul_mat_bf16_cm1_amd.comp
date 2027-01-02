@@ -171,8 +171,8 @@ void main() {
         const uint col = GLU ? row % (TILE / 2) + (SPLIT ? 0 : row / (TILE / 2) * p.cols) : row;
         if (POINTWISE) {
             const uint id = gl_LocalInvocationIndex + i * THREADS;
-            offset_w[i] = ((gl_WorkGroupID.z * p.k + id / IMAGE_WIDTH) * p.cols + col_base) / HALF_PER_VECTOR + id % IMAGE_WIDTH;
-            next_w[i] = load_image(offset_w[i]);
+            offset_w[i]   = ((gl_WorkGroupID.z * p.k + id / IMAGE_WIDTH) * p.cols + col_base) / HALF_PER_VECTOR + id % IMAGE_WIDTH;
+            next_w[i]     = load_image(offset_w[i]);
         } else {
             offset_w[i] = (col_base + col) * stride + vec;
             next_w[i]   = SPLIT && row >= TILE / 2 ? up_weights[offset_w[i]] : weights[offset_w[i]];
@@ -193,7 +193,7 @@ void main() {
                 const uint row = line + i * (THREADS / VECTORS);
                 if (i < A_LOADS)
                     tile_a[row * PITCH + vec] = next_a[i];
-                const uint id = gl_LocalInvocationIndex + i * THREADS;
+                const uint id                                                                             = gl_LocalInvocationIndex + i * THREADS;
                 tile_w[POINTWISE ? id / IMAGE_WIDTH * IMAGE_PITCH + id % IMAGE_WIDTH : row * PITCH + vec] = next_w[i];
             }
             if (!OVERLAP)

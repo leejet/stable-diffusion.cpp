@@ -58,8 +58,7 @@ namespace SD_CUDA_NAMESPACE {
     }
 
     namespace sd_bf16 {
-        ggml_status blas_gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output,
-                              bool narrow, ggml_prec acc = GGML_PREC_UNDEFINED, int batches = 1);
+        ggml_status blas_gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output, bool narrow, ggml_prec acc = GGML_PREC_UNDEFINED, int batches = 1);
     }
 
     static inline bool projection_overlaps_weight(const ggml_tensor* dst) {

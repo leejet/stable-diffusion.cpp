@@ -397,8 +397,8 @@ namespace sd_vulkan_rope {
             bindings[0] = {projection.tensor, projection.buffer, projection.offset + x->view_offs, ggml_nbytes(x)};
         ggml_ext_vulkan_buffer_info buffers[6];
         const int n_buffers = count == 1 || head64 ? 3 : sage.partial.size ? 6
-                                                     : pack                  ? 5
-                                                                             : 4;
+                                                     : pack                ? 5
+                                                                           : 4;
         for (int i = 0; i < n_buffers; ++i)
             if (!service->buffer_info(execution->backend, bindings + i, buffers + i))
                 return GGML_STATUS_FAILED;

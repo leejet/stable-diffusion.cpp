@@ -1,14 +1,14 @@
 #pragma once
 
 #include <climits>
-#include "ggml.h"
 #include "ggml-ext.h"
+#include "ggml.h"
 
 ggml_ext_op_t sd_ggml_norm_conv3d_replicate_op();
 
 inline constexpr ggml_op sd_pixel_norm_ops[] = {GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM,
                                                 GGML_OP_RESHAPE, GGML_OP_TRANSPOSE, GGML_OP_CONT};
-inline constexpr int sd_pixel_norm_count = sizeof(sd_pixel_norm_ops) / sizeof(*sd_pixel_norm_ops);
+inline constexpr int sd_pixel_norm_count     = sizeof(sd_pixel_norm_ops) / sizeof(*sd_pixel_norm_ops);
 
 inline bool sd_pixel_norm_chain(ggml_tensor* const* nodes) {
     const auto* src = nodes[0]->src[0];

@@ -333,12 +333,12 @@ namespace sd_vulkan_attention {
             desc.user_data            = sd_vulkan_bf16::active_compute_units(dev);
             if (!desc.user_data)
                 return;
-            desc.name                 = "sd.attention_cm2.vulkan.v1";
-            desc.op                   = GGML_OP_FLASH_ATTN_EXT;
-            desc.priority             = 200;
-            desc.supports             = supports;
-            desc.preferred            = supports;
-            desc.execute              = execute;
+            desc.name      = "sd.attention_cm2.vulkan.v1";
+            desc.op        = GGML_OP_FLASH_ATTN_EXT;
+            desc.priority  = 200;
+            desc.supports  = supports;
+            desc.preferred = supports;
+            desc.execute   = execute;
             GGML_ASSERT(ggml_ext_register_kernel(dev, &desc));
         }
     }
@@ -513,14 +513,14 @@ namespace sd_vulkan_attention {
             std::memcpy(&value_scale, nodes[prefix - value_scale_permute]->op_params, sizeof(float));
         nodes += prefix;
         count -= prefix;
-        const auto* dst  = nodes[0];
-        const auto* q    = dst->src[0];
-        const auto* k    = dst->src[1];
-        const auto* v    = dst->src[2];
-        const auto* mask = dst->src[3];
-        Parameters pc    = {uint32_t(q->ne[1]), uint32_t(k->ne[1]), uint32_t(q->ne[2] / k->ne[2]), 0.f,
-                            mask ? uint32_t(mask->ne[1]) : 0u, mask ? uint32_t(mask->ne[2]) : 1u, 1.f,
-                            mask ? uint32_t(mask->ne[3]) : 1u, strides(q), strides(k)};
+        const auto* dst        = nodes[0];
+        const auto* q          = dst->src[0];
+        const auto* k          = dst->src[1];
+        const auto* v          = dst->src[2];
+        const auto* mask       = dst->src[3];
+        Parameters pc          = {uint32_t(q->ne[1]), uint32_t(k->ne[1]), uint32_t(q->ne[2] / k->ne[2]), 0.f,
+                                  mask ? uint32_t(mask->ne[1]) : 0u, mask ? uint32_t(mask->ne[2]) : 1u, 1.f,
+                                  mask ? uint32_t(mask->ne[3]) : 1u, strides(q), strides(k)};
         const bool half_output = nodes[count - 1]->op == GGML_OP_CPY;
         if (!half_output && count >= scaled_count)
             std::memcpy(&pc.output_scale, nodes[1]->op_params, sizeof(float));
@@ -531,7 +531,8 @@ namespace sd_vulkan_attention {
         const bool paired                             = direct && q->ne[0] <= layout.wave64_channels;
         const auto tile                               = query_tile(layout, dst, direct);
         const bool interleave_v                       = !paired && layout.accumulator == INTERLEAVED_C;
-        const uint32_t output                         = count == projection_count ? (nodes[mat_node]->src[0]->type == GGML_TYPE_F16 ? ATTN_OUTPUT_HALF : ATTN_OUTPUT_BF16) : half_output ? ATTN_OUTPUT_HALF : ATTN_OUTPUT_FLOAT;
+        const uint32_t output                         = count == projection_count ? (nodes[mat_node]->src[0]->type == GGML_TYPE_F16 ? ATTN_OUTPUT_HALF : ATTN_OUTPUT_BF16) : half_output ? ATTN_OUTPUT_HALF
+                                                                                                                                                                                         : ATTN_OUTPUT_FLOAT;
         const uint32_t constants[]                    = {uint32_t(q->ne[0]), key_tile(q->ne[0]), layout.input, layout.accumulator, mask ? 1u : 0u, uint32_t(direct), output, PARTS32 * tile.rows, tile.staged};
         const uint32_t wave64[]                       = {constants[0], constants[1], output, tile.rows};
         const uint32_t pack_constants[]               = {constants[0], constants[1], uint32_t(tiled), uint32_t(v->type == GGML_TYPE_F32), uint32_t(interleave_v), uint32_t(prefix != 0)};
@@ -645,8 +646,8 @@ namespace sd_vulkan_attention {
                 vs         = quant_v ? reserve(2 * nc * sizeof(float)) : km;
                 correction = int8 ? reserve(nk / 64 * dim * sizeof(int32_t)) : km;
                 // Projected FP32 values are dead before the query is packed.
-                q          = reserve(nq * dim);
-                qs         = reserve(nq * sizeof(float));
+                q  = reserve(nq * dim);
+                qs = reserve(nq * sizeof(float));
             }
         };
 
@@ -1348,8 +1349,8 @@ namespace sd_vulkan_attention {
                     desc.priority  = 400;
                     desc.match     = match_value;
                     GGML_ASSERT(ggml_ext_register_kernel(dev, &desc));
-                    desc.name     = "sd.qkv_sage_attn.vulkan.v1";
-                    desc.match    = match_qkv;
+                    desc.name  = "sd.qkv_sage_attn.vulkan.v1";
+                    desc.match = match_qkv;
                     GGML_ASSERT(ggml_ext_register_kernel_ex(dev, &desc, GGML_EXT_KERNEL_GRAPH_SCRATCH));
                 }
             }
@@ -1385,7 +1386,7 @@ void sd_ggml_register_vulkan_attention(ggml_backend_t backend) {
     using namespace sd_vulkan_attention;
     const bool project_q = sd_vulkan_i8::register_projection(backend);
     sage::register_kernel(backend, project_q);
-    auto device            = ggml_backend_get_device(backend);
+    auto device = ggml_backend_get_device(backend);
     cm2::register_kernel(device);
     uint32_t shared_memory = 0;
     if (!available(device, shared_memory) || std::getenv("SD_VULKAN_DISABLE_CM1_ATTN"))

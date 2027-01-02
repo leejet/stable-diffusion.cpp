@@ -634,10 +634,10 @@ ggml_tensor* ggml_ext_conv_3d(GGMLRunnerContext* runner_ctx,
             if (auto* raw = sd_silu_pixel_norm_input(source, &eps)) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_CUDA)
                 ggml_tensor* args[] = {raw, previous};
-                auto* packed = ggml_ext_op_create(ctx, sd_ggml_norm_pack3d_op(), args, previous ? 2 : 1, eps);
+                auto* packed        = ggml_ext_op_create(ctx, sd_ggml_norm_pack3d_op(), args, previous ? 2 : 1, eps);
                 if (packed && ggml_backend_supports_op(backend, packed)) {
                     ggml_tensor* inputs[] = {w, packed, b};
-                    auto* norm = ggml_ext_op_create(ctx, sd_ggml_conv3d_replicate_op(), inputs, 3, nullptr);
+                    auto* norm            = ggml_ext_op_create(ctx, sd_ggml_conv3d_replicate_op(), inputs, 3, nullptr);
                     if (norm && ggml_are_same_shape(norm, x) && ggml_backend_supports_op(backend, norm))
                         return norm;
                 }

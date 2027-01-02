@@ -22,8 +22,7 @@ namespace SD_CUDA_NAMESPACE {
     }
 
     static bool projection(const ggml_tensor* mat, ggml_type weight, bool batched, bool fp32_acc = false) {
-        return mat->op == GGML_OP_MUL_MAT && (ggml_prec_get_acc(mat) == GGML_PREC_UNDEFINED ||
-                                             (fp32_acc && ggml_prec_get_acc(mat) == GGML_PREC_F32)) &&
+        return mat->op == GGML_OP_MUL_MAT && (ggml_prec_get_acc(mat) == GGML_PREC_UNDEFINED || (fp32_acc && ggml_prec_get_acc(mat) == GGML_PREC_F32)) &&
                ggml_prec_get_src(mat, 1) == GGML_PREC_UNDEFINED && matrix(mat, GGML_TYPE_F32, batched) &&
                !mat->src[2] && !mat->src[3] && !mat->view_src && matrix(mat->src[0], weight) &&
                matrix(mat->src[1], GGML_TYPE_F32, batched) && mat->ne[0] % 8 == 0 && mat->src[0]->ne[0] % 8 == 0;
@@ -123,7 +122,7 @@ namespace SD_CUDA_NAMESPACE {
             return GGML_STATUS_SUCCESS;
         }
         const bool fp32_result = *static_cast<const bool*>(user_data);
-        *workspace = activation_bytes(nodes) + projection_bytes(nodes, fp32_result);
+        *workspace             = activation_bytes(nodes) + projection_bytes(nodes, fp32_result);
         if (ggml_get_glu_op(nodes[GLUNodes::Glu]) == GGML_GLU_OP_GEGLU)
             *workspace += ggml_nrows(nodes[GLUNodes::Down]) * sizeof(float);
         return GGML_STATUS_SUCCESS;
@@ -180,7 +179,7 @@ namespace SD_CUDA_NAMESPACE {
         const float2 bias_a = bias[i];
         const float2 bias_b = bias[pairs + i];
         dst[row + i]        = pack_activation_pair<Pair>(glu_bias<Op>(a.x, b.x, bias_a.x, bias_b.x),
-                                                  glu_bias<Op>(a.y, b.y, bias_a.y, bias_b.y));
+                                                         glu_bias<Op>(a.y, b.y, bias_a.y, bias_b.y));
     }
 
     template <typename Input>
@@ -196,14 +195,14 @@ namespace SD_CUDA_NAMESPACE {
             const float2 u = bias[i], v = bias[pairs + i];
             const float x = glu_bias<GGML_GLU_OP_GEGLU>(a.x, b.x, u.x, v.x);
             const float y = glu_bias<GGML_GLU_OP_GEGLU>(a.y, b.y, u.y, v.y);
-            values[i] = make_float2(x, y);
-            peak      = fmaxf(peak, fmaxf(fabsf(x), fabsf(y)));
+            values[i]     = make_float2(x, y);
+            peak          = fmaxf(peak, fmaxf(fabsf(x), fabsf(y)));
         }
         peak = warp_reduce_max<logical_warp>(peak);
         if (!lane)
             maxima[threadIdx.x / logical_warp] = peak;
         __syncthreads();
-        peak = warp_reduce_max<logical_warp>(lane < blockDim.x / logical_warp ? maxima[lane] : 0.f);
+        peak                 = warp_reduce_max<logical_warp>(lane < blockDim.x / logical_warp ? maxima[lane] : 0.f);
         const unsigned shift = geglu_shift(peak);
         const float scale    = shift ? ldexpf(1.f, int(shift)) : 1.f;
         if (!threadIdx.x)
@@ -264,15 +263,15 @@ namespace SD_CUDA_NAMESPACE {
         // The first projection is dead after packing GLU, so it can hold an aliased result.
         void* output = fp32_result && !projection_overlaps_weight(dst) ? dst->data : projection;
         if constexpr (Op == GGML_GLU_OP_GEGLU) {
-            const auto* up      = nodes[GLUNodes::Input];
-            const int in_pairs  = int(input->ne[0] / 2);
-            const int capacity  = int(projection_elements(nodes) / up->ne[0]);
-            auto* scales        = reinterpret_cast<float*>(reinterpret_cast<char*>(projection) + projection_bytes(nodes, fp32_result));
+            const auto* up     = nodes[GLUNodes::Input];
+            const int in_pairs = int(input->ne[0] / 2);
+            const int capacity = int(projection_elements(nodes) / up->ne[0]);
+            auto* scales       = reinterpret_cast<float*>(reinterpret_cast<char*>(projection) + projection_bytes(nodes, fp32_result));
             // Fill the space reserved for one up projection or the full down projection.
             // Expanding the packed input from the end keeps unread rows intact.
             for (int remaining = int(grid.y); remaining > 0;) {
-                const int rows = std::min(remaining, capacity);
-                const int row  = gate_pairs > in_pairs ? remaining - rows : int(grid.y) - remaining;
+                const int rows    = std::min(remaining, capacity);
+                const int row     = gate_pairs > in_pairs ? remaining - rows : int(grid.y) - remaining;
                 const int batches = rows == int(grid.y) ? int(up->ne[2] * up->ne[3]) : 1;
                 if (sd_bf16::blas_gemm(handle, up->src[0], activation + row * in_pairs, rows / batches, projection,
                                        !fp32_result, GGML_PREC_UNDEFINED, batches) != GGML_STATUS_SUCCESS)
@@ -350,15 +349,15 @@ namespace SD_CUDA_NAMESPACE {
         desc.prepare              = glu_prepare;
         desc.destroy              = glu_destroy;
         desc.execute              = glu_execute<half2>;
-        constexpr uint32_t flags = GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE | GGML_EXT_KERNEL_GRAPH_SCRATCH;
+        constexpr uint32_t flags  = GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE | GGML_EXT_KERNEL_GRAPH_SCRATCH;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
 #if defined(SD_CUDA_VENDOR_HIP)
         if (!caps.rdna_wmma)
             return;
-        const bool geglu = fp32_result;
+        const bool geglu         = fp32_result;
         const bool shared_weight = fp32_result;
 #else
-        const bool geglu = configure_geglu(info);
+        const bool geglu             = configure_geglu(info);
         constexpr bool shared_weight = true;
 #endif
         if (geglu) {
@@ -368,10 +367,10 @@ namespace SD_CUDA_NAMESPACE {
             GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
         }
         if (shared_weight) {
-            auto shared     = desc;
-            shared.name     = "sd.shared_f16_matmul." SD_CUDA_NAME ".v1";
-            shared.match    = shared_projection_cast;
-            shared.execute  = glu_execute<half2>;
+            auto shared    = desc;
+            shared.name    = "sd.shared_f16_matmul." SD_CUDA_NAME ".v1";
+            shared.match   = shared_projection_cast;
+            shared.execute = glu_execute<half2>;
             // Standalone matmul writes FP32. Narrow GEMMs require a following cast.
             shared.supports = fp32_result ? shared_projection : nullptr;
             GGML_ASSERT(ggml_ext_register_kernel_ex(device, &shared, flags));

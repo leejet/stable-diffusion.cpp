@@ -30,7 +30,7 @@ void main() {
     precise float second = projection[i + pc.columns] + bias[b + pc.columns];
     if (geglu_swapped) {
         // Match ggml's Vulkan GEGLU approximation and multiplication order.
-        const float val = 0.7978845608028654 * second * (1.0 + 0.044715 * second * second);
+        const float val                           = 0.7978845608028654 * second * (1.0 + 0.044715 * second * second);
         output_data[pc.output_offset + row + col] = 0.5 * second * (2.0 - 2.0 / (exp(2.0 * val) + 1.0)) * first;
     } else {
         output_data[pc.output_offset + row + col] = first / (1.0 + exp(-first)) * second;

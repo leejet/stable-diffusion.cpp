@@ -80,7 +80,7 @@ namespace sd_hip::sage {
             store_scale<Key>(w, index, peak / 127.f);
 #pragma unroll
         for (int i = 0; i < rotary_items; i++) {
-            const int offset = quant_offset<rotary_dim>(index, token, lane + i * wave32::lanes, w.wave64);
+            const int offset          = quant_offset<rotary_dim>(index, token, lane + i * wave32::lanes, w.wave64);
             (Key ? w.k : w.q)[offset] = int8_t(rintf(a[i] * (127.f / peak)));
         }
     }

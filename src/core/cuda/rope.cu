@@ -939,7 +939,7 @@ namespace SD_CUDA_NAMESPACE {
         reinterpret_cast<float2*>(out + 2 * plane)[lane] = value;
         if (lane < rot_half) {
             const float* m = pe + 4 * ((row / heads) * rot_half + lane);
-            auto rotate = [&](const float* values) {
+            auto rotate    = [&](const float* values) {
                 const float a = values[lane], b = values[lane + rot_half];
 #if defined(SD_CUDA_VENDOR_HIP)
                 // Pin the contracted operand to match the standalone HIP rotation.

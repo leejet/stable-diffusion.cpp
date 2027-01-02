@@ -22,9 +22,9 @@ namespace sd_hip::wmma_i8 {
     template <int group = 8>
     static __device__ __forceinline__ int2 block_origin() {
         // Visit a group of row tiles per column to reuse packed weights.
-        const int first     = blockIdx.y / group * group;
-        const int height    = min(group, int(gridDim.y) - first);
-        const int index     = (blockIdx.y - first) * gridDim.x + blockIdx.x;
+        const int first  = blockIdx.y / group * group;
+        const int height = min(group, int(gridDim.y) - first);
+        const int index  = (blockIdx.y - first) * gridDim.x + blockIdx.x;
         return make_int2(index / height * block_cols, (first + index % height) * block_rows);
     }
 
@@ -52,7 +52,7 @@ namespace sd_hip::wmma_i8 {
     static __device__ __forceinline__ void store(const Acc (&sums)[Columns], const F32* ws, F32* dst, int row, int col0, int n, float scale, Epilogue epilogue) {
         constexpr bool glu    = is_swiglu<pass>;
         constexpr int outputs = sizeof(F32) / sizeof(float);
-        auto dequantize = [&](Acc sum, int col) {
+        auto dequantize       = [&](Acc sum, int col) {
             if constexpr (pass == Pass::ScaledResidual) {
                 // Keep the graph's scale after both dequantization products under fast math.
 #pragma clang fp reassociate(off)

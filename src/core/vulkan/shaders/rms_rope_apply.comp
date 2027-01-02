@@ -125,14 +125,14 @@ vec4 rotate_row(uint batch, uint head, uint token, uint lane) {
         [[unroll]] for (uint i = 0; i < 4; ++i) {
             const uint col = lane + i * 32;
             if (col < 2 * split) {
-                const bool first  = col < split;
-                const uint pair   = first ? col : col - split;
-                const uint matrix = pc.pe_offset + pair * pc.pe_stride[2] + token * pc.pe_stride[3];
-                const float c     = data_pe[matrix];
-                const float s     = data_pe[matrix + pc.pe_stride[1]];
+                const bool first    = col < split;
+                const uint pair     = first ? col : col - split;
+                const uint matrix   = pc.pe_offset + pair * pc.pe_stride[2] + token * pc.pe_stride[3];
+                const float c       = data_pe[matrix];
+                const float s       = data_pe[matrix + pc.pe_stride[1]];
                 precise float value = first ? weighted[i] * c - ahead[(col + split) / 32] * s
                                             : behind[pair / 32] * s + weighted[i] * c;
-                result[i] = value;
+                result[i]           = value;
             }
         }
     } else {

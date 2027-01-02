@@ -209,18 +209,18 @@ void accumulate(const uint blocks, const uint steps, const uint line, const uint
 void main() {
     // Schedule adjacent workgroups on the same weights for a group of row tiles.
     // The final group absorbs the remainder so short groups do not reload the weights.
-    const uint last     = max(gl_NumWorkGroups.y / ROW_TILES, 1) - 1;
-    const uint first    = min(gl_WorkGroupID.y / ROW_TILES, last) * ROW_TILES;
-    const uint count    = first == last * ROW_TILES ? gl_NumWorkGroups.y - first : ROW_TILES;
-    const uint index    = (gl_WorkGroupID.y - first) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    const uint row_base = (first + index % count) * TILE;
-    const uint col_base = (index / count) * TILE_COLS;
+    const uint last        = max(gl_NumWorkGroups.y / ROW_TILES, 1) - 1;
+    const uint first       = min(gl_WorkGroupID.y / ROW_TILES, last) * ROW_TILES;
+    const uint count       = first == last * ROW_TILES ? gl_NumWorkGroups.y - first : ROW_TILES;
+    const uint index       = (gl_WorkGroupID.y - first) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint row_base    = (first + index % count) * TILE;
+    const uint col_base    = (index / count) * TILE_COLS;
     const uint tile_rows   = min(TILE, p.rows - row_base);
     const uint tail_blocks = (tile_rows + WAVE_ROWS * WMMA_EDGE - 1) / (WAVE_ROWS * WMMA_EDGE);
     const uint blocks      = tail_blocks == 1 ? 1 : tail_blocks <= ROW_BLOCKS / 2 ? ROW_BLOCKS / 2
                                                                                   : ROW_BLOCKS;
-    const uint wave_row = gl_SubgroupID / (WAVES / WAVE_ROWS) * blocks * WMMA_EDGE;
-    const uint wave_col = gl_SubgroupID % (WAVES / WAVE_ROWS) * WAVE_COLS;
+    const uint wave_row    = gl_SubgroupID / (WAVES / WAVE_ROWS) * blocks * WMMA_EDGE;
+    const uint wave_col    = gl_SubgroupID % (WAVES / WAVE_ROWS) * WAVE_COLS;
 
     [[unroll]] for (uint i = 0; i < ROW_BLOCKS * GEMM_COL_BLOCKS; ++i) {
         sums[i] = coopmat<int32_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator>(0);
@@ -234,7 +234,7 @@ void main() {
     // Stagger aligned reads by two panels across neighboring groups. Integer
     // dot products stay exact when the accumulation wraps around K.
     const bool stagger = ROW_TILES == I8_ROW_TILES && INTERLEAVE >= WAVE / VECTORS;
-    panel = stagger ? (gl_WorkGroupID.x * 2 % (stride / VECTORS)) * VECTORS : 0;
+    panel              = stagger ? (gl_WorkGroupID.x * 2 % (stride / VECTORS)) * VECTORS : 0;
     [[unroll]] for (uint i = 0; i < LOADS; ++i) {
         const uint row = line + i * (THREADS / VECTORS);
         offset_a[i]    = min(row_base + row, p.rows - 1) * stride + vec;

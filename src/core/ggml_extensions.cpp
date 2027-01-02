@@ -23,9 +23,9 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group) {
 }
 
 #ifndef SD_USE_UPSTREAM_GGML
-#include "core/vae_fusion.h"
 #include "core/cpu/registration.h"
 #include "core/indexed_modulation.h"
+#include "core/vae_fusion.h"
 #include "ggml-ext.h"
 
 #include <algorithm>
@@ -321,9 +321,9 @@ static bool norm_pack3d_infer(ggml_tensor* const* inputs, int count, const void*
 static bool conv3d_replicate_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
     if (count != 3 && count != 4)
         return false;
-    const auto* w = inputs[0];
-    const auto* x = inputs[1];
-    const auto* b = inputs[2];
+    const auto* w     = inputs[0];
+    const auto* x     = inputs[1];
+    const auto* b     = inputs[2];
     const bool packed = ggml_ext_op_get(x) == sd_ggml_norm_pack3d_op();
     if (count == 4 && (packed || !valid_previous_frame(x, inputs[3])))
         return false;
@@ -336,7 +336,7 @@ static bool conv3d_replicate_infer(ggml_tensor* const* inputs, int count, const 
     if (x->ne[3] % ic || x->ne[3] / ic > INT64_MAX / b->ne[0])
         return false;
     const int border = packed ? 2 : 0;
-    *out = {GGML_TYPE_F32, {x->ne[0] - border, x->ne[1] - border, x->ne[2] - border, x->ne[3] / ic * b->ne[0]}};
+    *out             = {GGML_TYPE_F32, {x->ne[0] - border, x->ne[1] - border, x->ne[2] - border, x->ne[3] / ic * b->ne[0]}};
     return true;
 }
 

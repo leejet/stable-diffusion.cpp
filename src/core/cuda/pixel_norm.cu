@@ -23,8 +23,7 @@ namespace SD_CUDA_NAMESPACE {
         // Load adjacent pixels together, then transpose only the partial sums. Match the
         // float4 grouping and the reduction order of each backend (HIP combines neighbours first).
         template <int groups, bool silu, bool pack>
-        static __global__ void normalize(const float* src, void* dst, int spatial, int channels, float eps,
-                                         int length, int width, int height) {
+        static __global__ void normalize(const float* src, void* dst, int spatial, int channels, float eps, int length, int width, int height) {
             __shared__ float partial[groups][pixels][33];
             __shared__ float scales[pixels];
             const int tid        = threadIdx.x;
@@ -78,8 +77,8 @@ namespace SD_CUDA_NAMESPACE {
             int stride = length, offset = pos;
             if constexpr (pack) {
                 const int row = pos / width;
-                offset = ((row / height + 1) * (height + 2) + row % height + 1) * (width + 2) + pos % width + 1;
-                stride = (spatial / (width * height) + 2) * (height + 2) * (width + 2);
+                offset        = ((row / height + 1) * (height + 2) + row % height + 1) * (width + 2) + pos % width + 1;
+                stride        = (spatial / (width * height) + 2) * (height + 2) * (width + 2);
             }
 #pragma unroll
             for (int i = 0; i < groups; ++i) {
@@ -135,8 +134,8 @@ namespace SD_CUDA_NAMESPACE {
         static __global__ void fill_border(half* data, int w, int h, int d, const float* previous) {
             const int pw = w + 2, ph = h + 2, plane = pw * ph;
             const int block = blockIdx.x % (d + 2 * h);
-            const int c = blockIdx.x / (d + 2 * h);
-            auto* base = data + c * (d + 2) * plane;
+            const int c     = blockIdx.x / (d + 2 * h);
+            auto* base      = data + c * (d + 2) * plane;
             if (block < d) {
                 auto* frame = base + (block + 1) * plane;
                 for (int i = threadIdx.x; i < pw; i += blockDim.x)
@@ -146,8 +145,8 @@ namespace SD_CUDA_NAMESPACE {
                 return;
             }
             const bool front = block - d < h;
-            const int y = (block - d) % h;
-            auto* dst = base + (front ? 0 : d + 1) * plane + (y + 1) * pw;
+            const int y      = (block - d) % h;
+            auto* dst        = base + (front ? 0 : d + 1) * plane + (y + 1) * pw;
             for (int i = threadIdx.x; i < pw; i += blockDim.x) {
                 half v = __float2half(0.f);
                 if (i && i <= w)
@@ -217,17 +216,17 @@ namespace SD_CUDA_NAMESPACE {
         desc.supports             = pixel_norm::can_pack;
         desc.execute              = pixel_norm::pack_input;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
-        desc.custom_op            = nullptr;
-        desc.supports             = nullptr;
-        desc.op                   = GGML_OP_CONT;
-        desc.execute              = pixel_norm::execute;
-        desc.name                 = "sd.pixel_norm_slice." SD_CUDA_NAME ".v1";
-        desc.match                = pixel_norm::match_slice;
-        desc.priority             = 1;
+        desc.custom_op = nullptr;
+        desc.supports  = nullptr;
+        desc.op        = GGML_OP_CONT;
+        desc.execute   = pixel_norm::execute;
+        desc.name      = "sd.pixel_norm_slice." SD_CUDA_NAME ".v1";
+        desc.match     = pixel_norm::match_slice;
+        desc.priority  = 1;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
-        desc.priority             = 0;
-        desc.name                 = "sd.pixel_norm." SD_CUDA_NAME ".v1";
-        desc.match                = pixel_norm::match;
+        desc.priority = 0;
+        desc.name     = "sd.pixel_norm." SD_CUDA_NAME ".v1";
+        desc.match    = pixel_norm::match;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
     }
 }

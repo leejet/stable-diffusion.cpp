@@ -186,7 +186,7 @@ namespace sd_hip {
 #pragma unroll
                 for (int j = 0; j < rotation_group / logical_warp; ++j) {
                     values[g * rotation_group + j * logical_warp + lane] = v[j];
-                    maximum = fmaxf(maximum, fabsf(v[j]));
+                    maximum                                              = fmaxf(maximum, fabsf(v[j]));
                 }
             }
             maximum = warp_reduce_max<logical_warp>(maximum);
@@ -420,9 +420,10 @@ namespace sd_hip {
             const auto* xs  = reinterpret_cast<const float*>(src + sd_convrot::padded_rows(m) * (k / vector_bytes));
             auto* output    = static_cast<float*>(nodes[count - 1]->data);
             Epilogue up{}, down{};
-            up.bias         = p.up_bias ? data(5) : nullptr;
-            down.bias       = p.down_bias ? data(5 + p.up_bias) : nullptr;
-            const Pass pass = count == 3 ? gated_residual(nodes, count, down) : p.down_bias ? Pass::DenseBias : Pass::Dense;
+            up.bias          = p.up_bias ? data(5) : nullptr;
+            down.bias        = p.down_bias ? data(5 + p.up_bias) : nullptr;
+            const Pass pass  = count == 3 ? gated_residual(nodes, count, down) : p.down_bias ? Pass::DenseBias
+                                                                                             : Pass::Dense;
             const auto* skip = static_cast<const float*>(down.skip);
             for (int row = 0; row < m; row += batch) {
                 const int rows = std::min(batch, m - row);
@@ -520,10 +521,10 @@ namespace sd_hip {
             if constexpr (wide) {
                 return wave64::launch(stream, pass, x, w, xs, ws, dst->data, m, n, k, post);
             }
-            auto kernel = pass == Pass::SwigluBias ? project<Pass::SwigluBias> :
-                          pass == Pass::DenseBias  ? project<Pass::DenseBias> :
-                          pass == Pass::Swiglu     ? project<Pass::Swiglu> :
-                          pass == Pass::Residual   ? project<Pass::Residual> : project<Pass::Dense>;
+            auto kernel = pass == Pass::SwigluBias ? project<Pass::SwigluBias> : pass == Pass::DenseBias ? project<Pass::DenseBias>
+                                                                             : pass == Pass::Swiglu      ? project<Pass::Swiglu>
+                                                                             : pass == Pass::Residual    ? project<Pass::Residual>
+                                                                                                         : project<Pass::Dense>;
             kernel<<<project_grid(m, n), threads, 0, stream>>>(x, w, xs, ws, static_cast<F32*>(dst->data), m, n, k, post);
             return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
@@ -560,8 +561,8 @@ namespace sd_hip {
         desc.match    = match;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
         if (wide) {
-            desc.name      = "sd.wmma_i8.bias_residual.hip.v1";
-            desc.match     = match_residual;
+            desc.name  = "sd.wmma_i8.bias_residual.hip.v1";
+            desc.match = match_residual;
             GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
             desc.match     = nullptr;
             desc.supports  = supports_ffn;

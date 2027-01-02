@@ -175,8 +175,7 @@ namespace SD_CUDA_NAMESPACE {
                 dst[i] = float(src[i]);
         }
 
-        ggml_status blas_gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output,
-                              bool narrow, ggml_prec acc, int batches) {
+        ggml_status blas_gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output, bool narrow, ggml_prec acc, int batches) {
 #if !defined(SD_CUDA_VENDOR_MUSA)
             const bool half_compute = narrow && w->type == GGML_TYPE_F16 && acc == GGML_PREC_UNDEFINED;
             const float alpha = 1.f, beta = 0.f;

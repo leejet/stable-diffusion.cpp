@@ -90,13 +90,13 @@ namespace sd_hip {
 
         static __global__ __launch_bounds__(wave32::lanes) void convolve(const Vec* __restrict__ src, const Block* __restrict__ weights, Acc* dst, int width, int height, int ic) {
 #ifdef SD_HIP_WMMA_16
-            const int lane    = threadIdx.x;
-            const int pos     = blockIdx.x * panel_rows;
-            const int oc      = blockIdx.y * panel_rows;
-            const int pitch   = width + side - 1;
-            const int spatial = pitch * (height + side - 1);
-            const int pixels  = width * height;
-            using Half = _Float16 __attribute__((ext_vector_type(sizeof(Operand) / sizeof(short))));
+            const int lane          = threadIdx.x;
+            const int pos           = blockIdx.x * panel_rows;
+            const int oc            = blockIdx.y * panel_rows;
+            const int pitch         = width + side - 1;
+            const int spatial       = pitch * (height + side - 1);
+            const int pixels        = width * height;
+            using Half              = _Float16 __attribute__((ext_vector_type(sizeof(Operand) / sizeof(short))));
             constexpr bool prefetch = operand_lanes == wave32::lanes;
             constexpr int parts     = operand_lanes / fragment;
             weights += oc * (ic / block_elements) * taps + lane % operand_lanes;

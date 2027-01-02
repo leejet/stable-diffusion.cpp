@@ -300,7 +300,7 @@ namespace SD_CUDA_NAMESPACE {
             constexpr bool warp = warp_norm || kind == SCALE || rms || kind == MOD || kind == GELU || kind == HEAD_GATE;
             constexpr int extra = scratch_bytes(normalize, rms);
             auto kernel         = quantize<glu, false, normalize, kind == SCALE, warp, float, kind == SIGMOID, rms,
-                                   modulate, kind == SITU, kind == GELU, kind == RMS_MOD_VEC, rotate, kind == HEAD_GATE>;
+                                           modulate, kind == SITU, kind == GELU, kind == RMS_MOD_VEC, rotate, kind == HEAD_GATE>;
             if (!p.configured) {
                 auto status = cuda_set_shared_memory(kernel, int(p.device.shared_memory - extra));
                 if (status != cuda_success)

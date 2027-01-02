@@ -148,7 +148,7 @@ void main() {
     uint plane = gl_WorkGroupID.y;
     if (p.head_stride < p.token_stride) {
         // Visit adjacent heads together for token-major inputs, keeping batches separate.
-        const uint id    = group + plane % p.heads * gl_NumWorkGroups.x;
+        const uint id = group + plane % p.heads * gl_NumWorkGroups.x;
 #ifdef SPLIT_INPUT
         // Consume all channel blocks of a head together, starting with the last projected tile.
         const uint parts = D / 16;

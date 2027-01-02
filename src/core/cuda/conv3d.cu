@@ -56,7 +56,8 @@ namespace SD_CUDA_NAMESPACE {
                 return false;
             int64_t padded = x->ne[3];
             for (int i = 0; i < 3; ++i) {
-                const auto size = x->ne[i] + 2LL * (packed ? 0 : fused ? side / 2 : p[3 + i]);
+                const auto size = x->ne[i] + 2LL * (packed ? 0 : fused ? side / 2
+                                                                       : p[3 + i]);
                 if (size != dst->ne[i] + side - 1 || size > INT_MAX / padded)
                     return false;
                 padded *= size;
@@ -462,18 +463,18 @@ namespace SD_CUDA_NAMESPACE {
             ggml_ext_gpu_context context;
             if (!cuda_context(execution->backend, &context))
                 return GGML_STATUS_FAILED;
-            const auto stream  = static_cast<CUDAStream>(context.stream);
-            void* scratch      = execution->scratch ? execution->scratch->data :
-                                 execution->workspace ? ggml_backend_buffer_get_base(execution->workspace) : nullptr;
-            auto* dst          = nodes[0];
-            const auto* x      = dst->src[1];
-            const auto* w      = dst->src[0];
-            const bool fused   = dst->op == GGML_OP_CUSTOM;
-            const auto* p      = dst->op_params;
-            const int oc       = fused ? int(dst->src[2]->ne[0]) : p[11];
-            const int ic       = int(w->ne[3] / oc);
-            const int batch    = int(x->ne[3] / ic);
-            const int count    = int(padded_size(dst));
+            const auto stream    = static_cast<CUDAStream>(context.stream);
+            void* scratch        = execution->scratch ? execution->scratch->data : execution->workspace ? ggml_backend_buffer_get_base(execution->workspace)
+                                                                                                        : nullptr;
+            auto* dst            = nodes[0];
+            const auto* x        = dst->src[1];
+            const auto* w        = dst->src[0];
+            const bool fused     = dst->op == GGML_OP_CUSTOM;
+            const auto* p        = dst->op_params;
+            const int oc         = fused ? int(dst->src[2]->ne[0]) : p[11];
+            const int ic         = int(w->ne[3] / oc);
+            const int batch      = int(x->ne[3] / ic);
+            const int count      = int(padded_size(dst));
             const auto* previous = fused && dst->src[3] ? static_cast<const float*>(dst->src[3]->data) : nullptr;
             const auto* src      = static_cast<const float*>(x->data);
             const int width = int(x->ne[0]), height = int(x->ne[1]), depth = int(x->ne[2]);
@@ -517,8 +518,8 @@ namespace SD_CUDA_NAMESPACE {
                 constexpr int full = tile * waves_across;
                 const int channels = oc % full == 0 ? full : tile;
                 const dim3 grid(unsigned((positions + wide_tile - 1) / wide_tile), (oc + channels - 1) / channels, batch);
-                const auto kernel    = residual ? (channels == full ? convolve_wide<full, true> : convolve_wide<tile, true>)
-                                                : (channels == full ? convolve_wide<full> : convolve_wide<tile>);
+                const auto kernel = residual ? (channels == full ? convolve_wide<full, true> : convolve_wide<tile, true>)
+                                             : (channels == full ? convolve_wide<full> : convolve_wide<tile>);
                 kernel<<<grid, dim3(wave_width, warps), 0, stream>>>(
                     tmp, weights, fused ? static_cast<const float*>(dst->src[2]->data) : nullptr,
                     static_cast<float*>(nodes[n_nodes - 1]->data), int(dst->ne[0]), int(dst->ne[1]), int(dst->ne[2]), ic, oc, residual);
@@ -558,9 +559,9 @@ namespace SD_CUDA_NAMESPACE {
         };
         const bool wide = can_launch(reinterpret_cast<const void*>(conv3d::convolve_wide<conv3d::tile>)) &&
                           can_launch(reinterpret_cast<const void*>(conv3d::convolve_wide<conv3d::tile * conv3d::waves_across>));
-        const bool add = can_launch(reinterpret_cast<const void*>(conv3d::convolve<conv3d::tile, true>)) &&
-                         (!wide || (can_launch(reinterpret_cast<const void*>(conv3d::convolve_wide<conv3d::tile, true>)) &&
-                         can_launch(reinterpret_cast<const void*>(conv3d::convolve_wide<conv3d::tile * conv3d::waves_across, true>))));
+        const bool add  = can_launch(reinterpret_cast<const void*>(conv3d::convolve<conv3d::tile, true>)) &&
+                          (!wide || (can_launch(reinterpret_cast<const void*>(conv3d::convolve_wide<conv3d::tile, true>)) &&
+                                     can_launch(reinterpret_cast<const void*>(conv3d::convolve_wide<conv3d::tile * conv3d::waves_across, true>))));
         // The stub built without wave32 WMMA has no shared storage.
         if (hipSetDevice(previous) != hipSuccess || error != hipSuccess || !attributes.sharedSizeBytes ||
             attributes.sharedSizeBytes > info.shared_memory || attributes.maxThreadsPerBlock < 32 * conv3d::warps)

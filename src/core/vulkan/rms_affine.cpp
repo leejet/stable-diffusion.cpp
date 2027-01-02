@@ -325,12 +325,12 @@ void sd_ggml_register_vulkan_rms_affine(ggml_backend_dev_t device) {
     desc.match                = sd_vulkan_rms_affine::match_layer_norm;
     desc.execute              = sd_vulkan_rms_affine::execute_layer_norm;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
-    desc.name                 = "sd.rms_affine.vulkan.v1";
-    desc.op                   = GGML_OP_RMS_NORM;
-    desc.match                = sd_vulkan_rms_affine::match;
-    desc.optimize             = sd_vulkan_rms_affine::optimize;
-    desc.prepare              = sd_vulkan_rms_affine::prepare;
-    desc.execute              = sd_vulkan_rms_affine::execute;
-    desc.destroy              = sd_vulkan_rms_affine::destroy;
+    desc.name     = "sd.rms_affine.vulkan.v1";
+    desc.op       = GGML_OP_RMS_NORM;
+    desc.match    = sd_vulkan_rms_affine::match;
+    desc.optimize = sd_vulkan_rms_affine::optimize;
+    desc.prepare  = sd_vulkan_rms_affine::prepare;
+    desc.execute  = sd_vulkan_rms_affine::execute;
+    desc.destroy  = sd_vulkan_rms_affine::destroy;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
 }

@@ -1,9 +1,9 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include "core/ggml_extensions.h"
 #include "ggml-ext.h"
 #include "runtime.h"
-#include "core/ggml_extensions.h"
 
 namespace SD_CUDA_NAMESPACE {
     namespace sd_affine_cuda {
@@ -156,8 +156,7 @@ namespace SD_CUDA_NAMESPACE {
             return dst->ne[0] % 4 == 0 && ggml_nelements(dst) <= INT_MAX && aligned(dst, sizeof(half2));
         }
 
-        static __global__ void gather_cast(const float4* a, const int32_t* ia, const float4* b, const int32_t* ib,
-                                           half2* dst, int columns, int tokens, int prefix) {
+        static __global__ void gather_cast(const float4* a, const int32_t* ia, const float4* b, const int32_t* ib, half2* dst, int columns, int tokens, int prefix) {
             const int row   = blockIdx.x;
             const int batch = row / tokens;
             const int token = row % tokens;
@@ -176,9 +175,9 @@ namespace SD_CUDA_NAMESPACE {
             ggml_ext_gpu_context context;
             if (!cuda_context(execution->backend, &context))
                 return GGML_STATUS_FAILED;
-            const auto* dst = nodes[0];
-            auto rows       = [&](int i) { return dst->src[i] ? static_cast<const float4*>(dst->src[i]->data) : nullptr; };
-            auto ids        = [&](int i) { return dst->src[i] ? static_cast<const int32_t*>(dst->src[i]->data) : nullptr; };
+            const auto* dst            = nodes[0];
+            auto rows                  = [&](int i) { return dst->src[i] ? static_cast<const float4*>(dst->src[i]->data) : nullptr; };
+            auto ids                   = [&](int i) { return dst->src[i] ? static_cast<const int32_t*>(dst->src[i]->data) : nullptr; };
             constexpr int pack_threads = 256;
             gather_cast<<<unsigned(ggml_nrows(dst)), pack_threads, 0, static_cast<CUDAStream>(context.stream)>>>(
                 rows(0), ids(1), rows(2), ids(3), static_cast<half2*>(dst->data), int(dst->ne[0] / 4), int(dst->ne[1]), int(dst->src[1]->ne[0]));

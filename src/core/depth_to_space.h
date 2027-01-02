@@ -5,7 +5,7 @@
 #include <climits>
 
 inline bool sd_subpixel_permutation(const ggml_tensor* view, int x, int y, int z) {
-    const auto* src = view->src[0];
+    const auto* src  = view->src[0];
     const int axes[] = {x, y, z, 3};
     if (!src || view->op != GGML_OP_PERMUTE || !ggml_is_contiguous(src))
         return false;
@@ -16,10 +16,10 @@ inline bool sd_subpixel_permutation(const ggml_tensor* view, int x, int y, int z
 }
 
 inline int sd_depth_to_space_match(const ggml_cgraph* graph, int first) {
-    auto* g = const_cast<ggml_cgraph*>(graph);
+    auto* g                 = const_cast<ggml_cgraph*>(graph);
     constexpr ggml_op ops[] = {GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CONT,
                                GGML_OP_RESHAPE, GGML_OP_PERMUTE, GGML_OP_CONT};
-    constexpr int count = sizeof(ops) / sizeof(*ops);
+    constexpr int count     = sizeof(ops) / sizeof(*ops);
     if (first + count > ggml_graph_n_nodes(g))
         return 0;
     const auto* src = ggml_graph_node(g, first)->src[0];

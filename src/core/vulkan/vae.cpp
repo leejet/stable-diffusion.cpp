@@ -8,8 +8,8 @@
 #include "core/depth_to_space.h"
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_extensions.h"
-#include "core/vae_tile.h"
 #include "core/vae_fusion.h"
+#include "core/vae_tile.h"
 #include "depth_to_space.h"
 #include "norm_pack3d.h"
 #include "pixel_norm.h"
@@ -136,7 +136,7 @@ namespace sd_vulkan_vae {
         const int count = sd_depth_to_space_match(graph, first);
         if (!count)
             return 0;
-        auto* g = const_cast<ggml_cgraph*>(graph);
+        auto* g         = const_cast<ggml_cgraph*>(graph);
         const auto* src = ggml_graph_node(g, first)->src[0];
         const auto* dst = ggml_graph_node(g, first + count - 1);
         ggml_ext_vulkan_device_info info;
@@ -147,8 +147,8 @@ namespace sd_vulkan_vae {
     }
 
     static ggml_status shuffle_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
-        const auto* src = nodes[0]->src[0];
-        const auto* dst = nodes[count - 1];
+        const auto* src  = nodes[0]->src[0];
+        const auto* dst  = nodes[count - 1];
         const uint32_t r = uint32_t(nodes[2]->ne[0]), q = uint32_t(dst->ne[1]);
         struct {
             uint32_t w, h, frames, ft, q, r, horizontal_first, offsets[2];
@@ -164,9 +164,9 @@ namespace sd_vulkan_vae {
         auto* g = const_cast<ggml_cgraph*>(graph);
         if (first + 4 > ggml_graph_n_nodes(g))
             return 0;
-        auto** nodes = ggml_graph_nodes(g) + first;
-        auto* front = nodes[0];
-        auto* dst = nodes[3];
+        auto** nodes      = ggml_graph_nodes(g) + first;
+        auto* front       = nodes[0];
+        auto* dst         = nodes[3];
         ggml_tensor* prev = nullptr;
         if (nodes[1]->op != GGML_OP_VIEW || nodes[1]->src[0] != front ||
             nodes[2]->op != GGML_OP_CONT || nodes[2]->src[0] != nodes[1] ||
@@ -221,10 +221,10 @@ namespace sd_vulkan_vae {
     }
 
     namespace conv3d {
-        constexpr uint32_t edge = 16;
-        constexpr uint32_t columns = 4;
-        constexpr uint32_t positions = edge * columns;
-        constexpr uint32_t threads = 128;
+        constexpr uint32_t edge              = 16;
+        constexpr uint32_t columns           = 4;
+        constexpr uint32_t positions         = edge * columns;
+        constexpr uint32_t threads           = 128;
         constexpr uint32_t filters_per_group = threads / edge;
         constexpr size_t filter_shared_bytes = threads * 27 * sizeof(ggml_fp16_t);
 
@@ -240,8 +240,8 @@ namespace sd_vulkan_vae {
             return 1;
         }
 
-        constexpr uint32_t pack_pixels = 8;
-        constexpr uint32_t pack_lanes = 64;
+        constexpr uint32_t pack_pixels  = 8;
+        constexpr uint32_t pack_lanes   = 64;
         constexpr uint32_t pack_threads = pack_pixels * pack_lanes;
 
         static size_t packed_plane(const ggml_tensor* x) {
@@ -279,7 +279,7 @@ namespace sd_vulkan_vae {
             // Native halo uses up to 64 channels and 256 pixels per tile.
             // Keep its split-K reduction when the grid can fall below two tiles per CU.
             const auto volume = ggml_nelements(dst) / dst->ne[3];
-            const auto units = *static_cast<const uint32_t*>(data);
+            const auto units  = *static_cast<const uint32_t*>(data);
             if (volume % positions || uint64_t(volume / positions) > uint64_t(info.max_group_count[0]) * info.max_group_count[2] ||
                 ggml_nelements(dst) / (64 * 256) < 2 * units)
                 return false;
@@ -293,8 +293,8 @@ namespace sd_vulkan_vae {
             auto* g = const_cast<ggml_cgraph*>(graph);
             if (first + 1 >= ggml_graph_n_nodes(g))
                 return 0;
-            const auto* conv = ggml_graph_node(g, first);
-            const auto* sum  = ggml_graph_node(g, first + 1);
+            const auto* conv              = ggml_graph_node(g, first);
+            const auto* sum               = ggml_graph_node(g, first + 1);
             constexpr size_t vector_bytes = 4 * sizeof(float);
             if (sum->op != GGML_OP_ADD || sum->src[0] != conv || sum->src[1] == conv || sum->view_src ||
                 !ggml_are_same_shape(conv, sum->src[1]) || sum->src[1]->view_offs % vector_bytes)
@@ -308,20 +308,20 @@ namespace sd_vulkan_vae {
 
         template <bool unroll>
         static ggml_status execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
-            const auto* dst = nodes[0];
-            const auto* w = dst->src[0];
-            const auto* x = nodes[0]->src[1];
-            const auto* prev = dst->src[3] ? dst->src[3] : x;
-            const auto* bias = dst->src[2];
-            const auto* output = nodes[count - 1];
+            const auto* dst      = nodes[0];
+            const auto* w        = dst->src[0];
+            const auto* x        = nodes[0]->src[1];
+            const auto* prev     = dst->src[3] ? dst->src[3] : x;
+            const auto* bias     = dst->src[2];
+            const auto* output   = nodes[count - 1];
             const auto* residual = count == 2 ? output->src[1] : bias;
-            const auto* service = api(ggml_backend_get_device(e->backend));
-            const size_t size = input_bytes(dst->src[1]);
+            const auto* service  = api(ggml_backend_get_device(e->backend));
+            const size_t size    = input_bytes(dst->src[1]);
             Parameters p{uint32_t(dst->ne[0]), uint32_t(dst->ne[1]), uint32_t(dst->ne[2]), uint32_t(x->ne[3]), uint32_t(dst->ne[3])};
             const ggml_ext_vulkan_binding input{e->scratch, e->scratch ? nullptr : e->workspace, 0, size};
             const ggml_ext_vulkan_binding filter{e->scratch, e->scratch ? nullptr : e->workspace, size, ggml_nbytes(w)};
             const ggml_ext_vulkan_binding tensors[] = {{x}, {w}, {output}, {prev}, {bias}, {residual}};
-            uint32_t* offsets[] = {&p.src_offset, &p.weight_offset, &p.out_offset, &p.previous_offset, &p.bias_offset, &p.residual_offset};
+            uint32_t* offsets[]                     = {&p.src_offset, &p.weight_offset, &p.out_offset, &p.previous_offset, &p.bias_offset, &p.residual_offset};
             for (size_t i = 0; i < std::size(tensors); ++i) {
                 ggml_ext_vulkan_buffer_info info;
                 if (!service->buffer_info(e->backend, &tensors[i], &info))
@@ -334,20 +334,20 @@ namespace sd_vulkan_vae {
             ggml_ext_vulkan_device_info info;
             if (!service->device_info(ggml_backend_get_device(e->backend), &info))
                 return GGML_STATUS_FAILED;
-            const uint32_t tiles = p.w * p.h * p.d / positions;
-            const uint32_t slices = uint32_t((uint64_t(tiles) + info.max_group_count[0] - 1) / info.max_group_count[0]);
-            const uint32_t gc[] = {(tiles + slices - 1) / slices, p.oc / (rows(p.oc) * edge), slices};
-            const uint32_t cached = dst->src[3] != nullptr;
+            const uint32_t tiles   = p.w * p.h * p.d / positions;
+            const uint32_t slices  = uint32_t((uint64_t(tiles) + info.max_group_count[0] - 1) / info.max_group_count[0]);
+            const uint32_t gc[]    = {(tiles + slices - 1) / slices, p.oc / (rows(p.oc) * edge), slices};
+            const uint32_t cached  = dst->src[3] != nullptr;
             const uint32_t shifted = p.w % edge != 0;
-            const uint32_t pack[] = {cached, shifted};
-            const uint32_t tile[] = {rows(p.oc), columns, count == 2, shifted};
+            const uint32_t pack[]  = {cached, shifted};
+            const uint32_t tile[]  = {rows(p.oc), columns, count == 2, shifted};
             using namespace sd_vulkan_shaders;
             const ggml_ext_vulkan_pipeline pa{"sd.conv3d_pack.vulkan", conv3d_pack, sizeof(conv3d_pack), 3, sizeof(p), pack, 2};
             const ggml_ext_vulkan_pipeline pb{"sd.conv3d_filter.vulkan", conv3d_filter, sizeof(conv3d_filter), 2, sizeof(p)};
             const ggml_ext_vulkan_pipeline pc{"sd.conv3d_cm1.vulkan", unroll ? conv3d_cm1_unrolled : conv3d_cm1,
                                               unroll ? sizeof(conv3d_cm1_unrolled) : sizeof(conv3d_cm1), 5, sizeof(p), tile, 4, 32, true};
             if (ggml_ext_op_get(dst) == sd_ggml_norm_conv3d_replicate_op()) {
-                const uint32_t groups[] = {p.w / pack_pixels, p.h + 2, p.d + 2};
+                const uint32_t groups[]    = {p.w / pack_pixels, p.h + 2, p.d + 2};
                 const uint32_t constants[] = {pack_threads, pack_pixels, p.ic, pixel_block(p.ic),
                                               p.ic == 128 && info.subgroup_size == 32, cached, shifted};
                 PixelParameters norm{};
@@ -358,7 +358,7 @@ namespace sd_vulkan_vae {
                 norm.stride     = norm.frame_size * p.d;
                 std::memcpy(&norm.eps, ggml_ext_op_attributes(dst), sizeof(norm.eps));
                 const ggml_ext_vulkan_pipeline pipeline{"sd.norm_pack3d.vulkan", norm_pack3d, sizeof(norm_pack3d), 3,
-                                                       sizeof(norm), constants, uint32_t(std::size(constants)), 0, true};
+                                                        sizeof(norm), constants, uint32_t(std::size(constants)), 0, true};
                 if (service->dispatch(e->backend, &pipeline, a, &norm, groups) != GGML_STATUS_SUCCESS)
                     return GGML_STATUS_FAILED;
             } else if (service->dispatch(e->backend, &pa, a, &p, ga) != GGML_STATUS_SUCCESS) {
@@ -376,7 +376,7 @@ namespace sd_vulkan_vae {
                 !info.subgroup_size_control || info.subgroup_min_size > 32 || info.subgroup_max_size < 32 ||
                 info.max_push_constants < sizeof(Parameters) || std::getenv("GGML_VK_DISABLE_CONV_HALO"))
                 return;
-            auto* units = sd_vulkan_bf16::active_compute_units(device);
+            auto* units         = sd_vulkan_bf16::active_compute_units(device);
             const auto* compute = compute_api(device);
             ggml_ext_vulkan_compute_info props;
             if (!units || !*units || !compute || !compute->properties(device, &props) || props.graph_optimization_disabled ||
@@ -389,18 +389,18 @@ namespace sd_vulkan_vae {
                     prop.m != edge || prop.n != edge || prop.k != edge)
                     continue;
                 ggml_ext_kernel_desc desc = {};
-                desc.abi_version = GGML_EXT_ABI_VERSION;
-                desc.name = "sd.conv3d_replicate.vulkan.v1";
-                desc.op = GGML_OP_CUSTOM;
-                desc.custom_op = sd_ggml_conv3d_replicate_op();
-                desc.user_data = units;
-                desc.supports = supports;
-                desc.match = match_residual;
+                desc.abi_version          = GGML_EXT_ABI_VERSION;
+                desc.name                 = "sd.conv3d_replicate.vulkan.v1";
+                desc.op                   = GGML_OP_CUSTOM;
+                desc.custom_op            = sd_ggml_conv3d_replicate_op();
+                desc.user_data            = units;
+                desc.supports             = supports;
+                desc.match                = match_residual;
                 // Unrolling improves RDNA throughput but increases the NVIDIA driver's pipeline compilation time.
                 desc.execute = sd_backend_is_amd_vulkan(device) ? execute<true> : execute<false>;
                 desc.prepare = [](ggml_backend_t, ggml_tensor* const* nodes, int, void**, size_t* workspace, void*) {
                     const auto* conv = nodes[0];
-                    *workspace = input_bytes(conv->src[1]) + ggml_nbytes(conv->src[0]);
+                    *workspace       = input_bytes(conv->src[1]) + ggml_nbytes(conv->src[0]);
                     return GGML_STATUS_SUCCESS;
                 };
                 desc.destroy = [](void*, void*) {};
@@ -408,7 +408,7 @@ namespace sd_vulkan_vae {
                 if (props.subgroup_arithmetic && info.subgroup_shuffle && (info.subgroup_size == 32 || info.subgroup_size == 64) &&
                     info.max_group_invocations >= pack_threads && info.max_group_size[0] >= pack_threads &&
                     props.shared_memory >= pixel_shared_bytes(pack_pixels, max_pixel_block)) {
-                    desc.name = "sd.norm_conv3d_replicate.vulkan.v1";
+                    desc.name      = "sd.norm_conv3d_replicate.vulkan.v1";
                     desc.custom_op = sd_ggml_norm_conv3d_replicate_op();
                     GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_GRAPH_SCRATCH));
                 }
@@ -678,7 +678,8 @@ namespace sd_vulkan_vae {
         const auto* bias  = add->src[1];
         return input->ne[0] == 2 * glu->ne[0] && bias->ne[0] == input->ne[0] && ggml_is_vector(bias) &&
                        ggml_are_same_shape(add, input) && glu_supported(device, glu, input, bias)
-                   ? 2 : 0;
+                   ? 2
+                   : 0;
     }
 
     static ggml_status glu_execute(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
@@ -738,20 +739,20 @@ void sd_ggml_register_vulkan_vae(ggml_backend_dev_t device) {
     desc.match     = sd_vulkan_vae::match_temporal_pad;
     desc.execute   = sd_vulkan_vae::temporal_pad_execute;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
-    desc.name      = "sd.depth_to_space.vulkan.v1";
-    desc.op        = GGML_OP_CONT;
-    desc.match     = sd_vulkan_vae::match_shuffle;
-    desc.execute   = sd_vulkan_vae::shuffle_execute;
+    desc.name    = "sd.depth_to_space.vulkan.v1";
+    desc.op      = GGML_OP_CONT;
+    desc.match   = sd_vulkan_vae::match_shuffle;
+    desc.execute = sd_vulkan_vae::shuffle_execute;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
-    desc.name      = "sd.pixel_norm_slice.vulkan.v1";
-    desc.match     = sd_vulkan_vae::match_pixel_slice;
-    desc.execute   = sd_vulkan_vae::pixel_execute;
+    desc.name    = "sd.pixel_norm_slice.vulkan.v1";
+    desc.match   = sd_vulkan_vae::match_pixel_slice;
+    desc.execute = sd_vulkan_vae::pixel_execute;
     ++desc.priority;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
     --desc.priority;
-    desc.name      = "sd.pixel_norm.vulkan.v1";
-    desc.match     = sd_vulkan_vae::match_pixel;
-    desc.execute   = sd_vulkan_vae::pixel_execute;
+    desc.name    = "sd.pixel_norm.vulkan.v1";
+    desc.match   = sd_vulkan_vae::match_pixel;
+    desc.execute = sd_vulkan_vae::pixel_execute;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
     desc.name  = "sd.conv3d_bias.vulkan.v1";
     desc.op    = GGML_OP_ADD;

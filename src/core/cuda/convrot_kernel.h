@@ -162,8 +162,8 @@ namespace SD_CUDA_NAMESPACE {
                         sums[index / logical_warp] = partial;
                 }
                 __syncthreads();
-                const float2 total   = warp_reduce_sum(sums[tid % logical_warp]);
-                mean                 = total.x / k;
+                const float2 total = warp_reduce_sum(sums[tid % logical_warp]);
+                mean               = total.x / k;
                 // Preserve the fast-math contraction of the shared-memory kernel.
                 // Fusing the mean square instead changes INT8 rounding.
                 const float variance = fmaxf(0.0f, warp_rotation ? __fmaf_rn(total.y, 1.0f / k, -__fmul_rn(mean, mean)) : total.y / k - mean * mean);
