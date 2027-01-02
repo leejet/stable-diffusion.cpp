@@ -37,6 +37,7 @@ const std::vector<ModelDefinition>& moss_image_definitions();
 const std::vector<ModelDefinition>& seedvr2_definitions();
 const std::vector<ModelDefinition>& kandinsky_imagesr_definitions();
 const std::vector<ModelDefinition>& nucleus_image_definitions();
+const std::vector<ModelDefinition>& rd_flow_definitions();
 
 static bool valid_model_id(std::string_view id) {
     if (id.empty() || id == "auto" || id.front() < 'a' || id.front() > 'z')
@@ -103,6 +104,7 @@ static const std::array<const ModelDefinition*, VERSION_COUNT>& model_definition
         append(seedvr2_definitions());
         append(kandinsky_imagesr_definitions());
         append(nucleus_image_definitions());
+        append(rd_flow_definitions());
         for (const auto* definition : result) {
             if (!definition)
                 throw std::logic_error("missing model registration");

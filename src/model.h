@@ -77,6 +77,7 @@ enum SDVersion {
     VERSION_KANDINSKY_IMAGESR,
     VERSION_NUCLEUS_IMAGE,
     VERSION_IDEOGRAM4_6,
+    VERSION_RD_FLOW_64,
     VERSION_COUNT,
 };
 
@@ -259,6 +260,10 @@ static inline bool sd_version_is_lens(SDVersion version) {
         return true;
     }
     return false;
+}
+
+static inline bool sd_version_is_rd_flow(SDVersion version) {
+    return version == VERSION_RD_FLOW_64;
 }
 
 static inline bool sd_version_is_minit2i(SDVersion version) {

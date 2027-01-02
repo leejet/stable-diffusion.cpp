@@ -78,6 +78,7 @@ and [NumPy and safetensors files](../dgl.md#tensor-files).
 | [Qwen Image](../models/qwen_image.md) | [Text to image](../../dgl-templates/qwen_image/qwen-image-txt2img.dgl) |
 | [Qwen Image 2.1](../models/qwen_image_2.1.md) | [Text to image](../../dgl-templates/qwen_image_2.1/qwen-image-2-1-txt2img.dgl) · [Image editing](../../dgl-templates/qwen_image_2.1/qwen-image-2-1-edit.dgl) |
 | [Qwen Image Edit](../models/qwen_image_edit.md) | [Qwen Image Edit](../../dgl-templates/qwen_image_edit/qwen-image-edit.dgl) · [Qwen Image Edit 2509](../../dgl-templates/qwen_image_edit/qwen-image-edit-2509.dgl) · [Qwen Image Edit 2511](../../dgl-templates/qwen_image_edit/qwen-image-edit-2511.dgl) |
+| [RD Flow 64](../models/rd_flow_64.md) | [Text to image](../../dgl-templates/rd_flow_64/rd-flow-64-txt2img.dgl) |
 | [Stable Diffusion – generation](../models/sd.md) | [SD 1.4](../../dgl-templates/sd/sd1-4-txt2img.dgl) · [SD 1.5](../../dgl-templates/sd/sd1-5-txt2img.dgl) · [SDXL](../../dgl-templates/sd/sdxl-txt2img.dgl) · [NitroFusion](../../dgl-templates/sd/nitrosd-realism-nitrofusion.dgl) |
 | [Stable Diffusion – image conditioning](../models/sd.md) | [SD 1.4 image to image](../../dgl-templates/sd/sd1-4-img2img.dgl) · [SD 1.5 ControlNet](../../dgl-templates/sd/sd1-5-controlnet.dgl) · [SD 1.5 inpainting](../../dgl-templates/sd/sd1-5-inpainting.dgl) |
 | [Stable Diffusion 3](../models/sd3.md) | [SD 3.5 Large text to image](../../dgl-templates/sd3/sd3-5-large-txt2img.dgl) |
