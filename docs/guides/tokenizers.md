@@ -6,9 +6,12 @@ DGL versions of the generation examples are linked below. Edit each script's
 
 Use a Hugging Face `tokenizer.json` to supply the tokenizer vocabulary, merges,
 added tokens, and processing stages. **PiD (including PiD 1.5) and Lens (including
-Lens Turbo) require an external JSON**; their Gemma 2 and GPT-OSS tokenizers are
-not embedded. Initialization fails if the main tokenizer is missing. Other
-models keep their embedded tokenizer when this option is omitted.
+Lens Turbo) are not covered by the general embedded-GGUF fallback** described
+below: PiD may use Gemma vocabulary/merges reconstructed from a `llama` GGUF,
+and Lens only an embedded `tokenizer.huggingface.json` (or `gpt2` metadata);
+otherwise they require an external JSON. Initialization fails if the main
+tokenizer is missing. Other text-encoder GGUFs may also carry their own
+tokenizer metadata, see [Tokenizers embedded in GGUF](#tokenizers-embedded-in-gguf).
 
 ```shell
 sd-cli --diffusion-model model.gguf --llm text_encoder.gguf \
@@ -26,7 +29,8 @@ vocabulary is not loaded in this case.
 | PiD / PiD 1.5 | Gemma 2 matching the text encoder checkpoint | `--tokenizer tokenizer_gemma2.json` |
 | Lens / Lens Turbo | GPT-OSS matching the text encoder checkpoint | `--tokenizer tokenizer_gpt_oss.json` |
 
-The Gemma 3/4 tokenizer used by LTX-2 remains embedded.
+The Gemma 3/4 tokenizer used by LTX-2 remains built-in unless the text encoder
+GGUF carries Gemma vocabulary and merges, which take precedence.
 
 | Option | Encoder |
 | --- | --- |
@@ -46,7 +50,8 @@ quote the complete argument when paths contain spaces.
 SD3 overrides must name the `clip-l` or `clip-g` slot. SDXL uses one shared
 tokenizer for both CLIP encoders. Do not supply both `main` and `clip-l` for Flux.
 A slot targeting an absent or unsupported encoder fails initialization.
-T5/SentencePiece Unigram tokenizers are outside this implementation's scope.
+T5/SentencePiece Unigram tokenizers are supplied from the T5 GGUF's embedded
+metadata (see below); no external Unigram JSON is accepted.
 
 For example, SD3 can load the same CLIP JSON into both slots:
 
@@ -60,7 +65,8 @@ sd-cli --diffusion-model sd3.gguf --clip_l clip_l.safetensors \
 
 The C API accepts the same string through the `tokenizer` context-option key. An unset or
 empty value keeps an embedded tokenizer where available; PiD and Lens require
-a nonempty main tokenizer path. The CLI passes the string through;
+a nonempty main tokenizer path unless the GGUF supplies embedded tokenizer data
+as described above. The CLI passes the string through;
 `TokenizerConfig` parses and validates it when text encoders are initialized.
 
 ```c
@@ -73,6 +79,33 @@ sd_opt_free(opt);
 
 Rebuild applications against the updated public header when using the updated
 library.
+
+## Tokenizers embedded in GGUF
+
+A text encoder GGUF may carry its tokenizer as `tokenizer.ggml.*` metadata
+(model, `pre`, tokens, token types, merges, scores and the special-token ids).
+When the main tokenizer slot is empty, that metadata supplies the tokenizer
+instead of failing: BPE (`gpt2`) vocabularies and merges, T5 SentencePiece
+Unigram, and Gemma vocabulary/merges (for the LTX-2 Gemma text encoder) are all
+supported. PiD and Lens are exceptions to this general rule (see above): PiD
+only via reconstructed Gemma vocabulary/merges, Lens only via an embedded
+`tokenizer.huggingface.json` (or `gpt2` metadata). An explicit `--tokenizer` main slot always wins over the embedded
+metadata. When present, `tokenizer.huggingface.json` takes precedence as the
+main tokenizer document; the `tokenizer.ggml.*` fields remain the fallback.
+LTX-2 is the exception: it attempts Gemma vocabulary/merges reconstruction
+first and only falls back to `tokenizer.huggingface.json` when reconstruction
+fails.
+
+MOSS-Image additionally requires the Qwen3.5 vocabulary: its profile fills the
+seven audio/TTS tokens that the official MOSS-Image tokenizer adds at ids
+248070..248076, keeping the slots of conversions that already carry them and
+failing when `tokenizer.ggml.pre` is not `qwen35`, the vocabulary is too small,
+or an existing slot holds a different token. Its profile always uses the
+`tokenizer.ggml.*` metadata, because `tokenizer.huggingface.json` may be the
+base Qwen3.5 tokenizer without the MOSS tokens.
+
+The metadata is re-read on every text-encoder (re)build, so a replaced GGUF's
+embedded tokenizer replaces the previous one instead of being retained.
 
 ## Supported components
 

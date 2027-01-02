@@ -3117,7 +3117,17 @@ namespace LLM {
             } else if (arch == LLMArch::LLADA2_MOE) {
                 pad_id = 156892;
             }
-            tokenizer = tokenizers.create(TokenizerConfig::MAIN, model.config.vocab_size, pad_id);
+            try {
+                tokenizer = tokenizers.create(TokenizerConfig::MAIN, model.config.vocab_size, pad_id);
+            } catch (const std::exception& error) {
+                if (!tokenizers.paths()[TokenizerConfig::MAIN].empty()) {
+                    throw;
+                }
+                if (arch == LLMArch::GPT_OSS_20B || arch == LLMArch::GEMMA2_2B || arch == LLMArch::LLADA2_MOE) {
+                    throw std::runtime_error("GPT-OSS, Gemma 2 and LLaDA2 require an external tokenizer.json in the main tokenizer slot; the embedded tokenizer is not usable");
+                }
+                LOG_WARN("embedded tokenizer is not usable for LLM embedder (%s); using the built-in tokenizer", error.what());
+            }
             if (!tokenizer) {
                 if (arch == LLMArch::GPT_OSS_20B || arch == LLMArch::GEMMA2_2B || arch == LLMArch::LLADA2_MOE) {
                     throw std::runtime_error("GPT-OSS, Gemma 2 and LLaDA2 require an external tokenizer.json in the main tokenizer slot");

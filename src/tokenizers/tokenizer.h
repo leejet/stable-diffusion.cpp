@@ -35,6 +35,11 @@ public:
 
     virtual void add_special_token(const std::string& token);
     bool is_special_token(const std::string& token) const;
+    // Selects the padding side used by pad_tokens; external Gemma paths pad on
+    // the right, so reconstructed Gemma tokenizers must opt out of the default
+    // GemmaTokenizer left padding to match.
+    void set_padding(bool left) { pad_left = left; }
+
     // An empty output may be valid; failures return false and clear the output.
     virtual bool encode(const std::string& text, std::vector<int>& tokens, on_new_token_cb_t on_new_token_cb = nullptr, std::string* error = nullptr) = 0;
     bool tokenize(const std::string& text,

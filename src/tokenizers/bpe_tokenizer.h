@@ -39,6 +39,11 @@ protected:
 public:
     explicit BPETokenizer(const std::string& pattern);
     virtual ~BPETokenizer() = default;
+    int vocab_size() const { return encoder_len; }
+    // The largest retained token ID (-1 for an empty table). The decoder is
+    // sparse: GGUF vocab entries with empty slots are skipped, so max ID + 1
+    // can exceed the entry count.
+    int max_token_id() const { return decoder.empty() ? -1 : decoder.rbegin()->first; }
 
     bool encode(const std::string& text, std::vector<int>& tokens, on_new_token_cb_t on_new_token_cb = nullptr, std::string* error = nullptr) override;
 };
