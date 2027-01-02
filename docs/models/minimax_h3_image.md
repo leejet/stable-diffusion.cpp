@@ -75,6 +75,7 @@ Select optional components when required by your checkpoint or task.
 | --- | --- |
 | [Text to image](../../dgl-templates/minimax_h3_image/minimax-h3-image-txt2img.dgl) | MiniMax-H3-Image generation. |
 | [Image editing](../../dgl-templates/minimax_h3_image/minimax-h3-image-edit.dgl) | Edit with up to 16 reference images. |
+| [Full-frame enhancement](../../dgl-templates/minimax_h3_image/minimax-h3-image-enhance.dgl) | Re-render the whole photo as its own reference for a clarity and detail polish. |
 
 #### Run a script
 
@@ -239,6 +240,25 @@ by the model. Prompts are passed through without an automatic editing prefix.
 Reference images keep their aspect ratio. The text encoder sees a 1024-pixel
 short edge, while VAE inputs use a short edge between 1024 and 2048 pixels.
 Small references are enlarged and dimensions are rounded to multiples of 32.
+
+### Full-frame enhancement
+
+The `minimax-h3-image-enhance` DGL template re-renders the whole photo with
+the photo itself as the single reference. It needs no cropping or inpainting,
+which makes it a useful polish step after pipelines that locate regions of
+interest externally (ADetailer-style workflows). Preservation of the scene and
+subject is the intended result, not a guarantee: sampling starts from pure
+noise and the photo enters only through reference conditioning, so generated
+details and the subject's identity can change.
+
+Run it like the other scripts listed in the [DGL task table](#dgl), then set
+`width` and `height` to an aspect-preserving multiple of 32 for the input
+photo (for example 2048 x 1536 for 4:3). Use a conservative prompt that asks
+the model not to invent details, such as "Edit <Picture 1>. Improve the
+overall clarity, sharpness and fine texture of the photo ... do not add or
+invent new details." The reference is passed to the text encoder with a
+1024-pixel short edge and as VAE-encoded reference latents with a short edge
+between 1024 and 2048 pixels, mirroring reference-image editing.
 
 ## Notes and limitations
 
