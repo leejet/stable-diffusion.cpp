@@ -193,8 +193,8 @@ enum ggml_sage_attn_mode {
     GGML_SAGE_ATTN_3,
 };
 
-// scale is the softmax scale. v_scale multiplies V before kernels that need an FP16 copy of
-// it and divides their output; quantized kernels are invariant to it.
+// scale is the softmax scale. v_scale keeps an FP16 copy of V, or an FP16 copy of the output of
+// the FP8 kernels, in range; the result does not otherwise depend on it.
 struct SDSageAttentionParams {
     float scale;
     ggml_sage_attn_mode mode;
