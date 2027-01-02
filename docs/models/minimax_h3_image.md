@@ -240,6 +240,27 @@ Reference images keep their aspect ratio. The text encoder sees a 1024-pixel
 short edge, while VAE inputs use a short edge between 1024 and 2048 pixels.
 Small references are enlarged and dimensions are rounded to multiples of 32.
 
+#### Masked editing (honest mask)
+
+The edit pipeline re-renders the whole photo from pure noise with the source
+image only as reference conditioning. To keep everything outside an edited
+region pixel-perfect, the
+[honest-mask edit](dgl-templates/minimax_h3_image/minimax-h3-image-mask-edit.dgl)
+template blends the full-frame edit with the original through a feathered mask:
+white (255) keeps the edit, black (0) keeps the original bit-exactly, and the
+mask edge is feathered with a Gaussian blur (`mask_blur`, ~8 px at ~3 MP).
+
+The template runs the regular reference edit (the source photo as the only
+reference, PDD schedule, 6 steps, euler, cfg 1) and then composites the result
+with the original. An optional Kandinsky-ImageSR-2.0 x1 polish stage
+(`run_kisr = true`) sharpens the blended output.
+
+**Dilate the mask with a margin before submitting it.** The model re-renders
+freely inside the masked region and the regeneration typically extends beyond
+the drawn area, so a tight mask leaves pieces of the old content around the
+edited zone. Resize the mask to the canvas with nearest and feather it with
+`mask_blur`.
+
 ## Notes and limitations
 
 - Width and height are aligned upward to a multiple of 32.
