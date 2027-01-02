@@ -35,48 +35,30 @@ namespace sd_i8_cutlass {
 
     using namespace sd_i8_tiles;
 
-    // The iterator pairs gate/up columns while reading the original checkpoint layout.
-    struct WeightLayout : cutlass::layout::PermuteBase {
-        int stride, half_n;
-        CUTLASS_HOST_DEVICE WeightLayout(cutlass::PitchLinearCoord extent, int64_t ld)
-            : stride(static_cast<int>(ld)), half_n(extent.strided() / 2) {}
-        CUTLASS_HOST_DEVICE WeightLayout(cutlass::MatrixCoord extent, int64_t ld)
-            : stride(static_cast<int>(ld)), half_n(extent.column() / 2) {}
-        CUTLASS_HOST_DEVICE int64_t operator()(cutlass::PitchLinearCoord c) const { return c.contiguous() + int64_t(c.strided() / 2 + (c.strided() % 2) * half_n) * stride; }
-        CUTLASS_HOST_DEVICE int64_t operator()(cutlass::MatrixCoord c) const { return c.row() + int64_t(c.column() / 2 + (c.column() % 2) * half_n) * stride; }
-    };
-
-    template <class Base>
-    struct SplitWeightIterator : Base {
+    // A thread visits either even (first half) or odd (second half) columns
+    // throughout the K loop. Select the half once, then use the regular iterator
+    // with half the stride instead of permuting each individual load.
+    template <class Base, bool Split>
+    struct PairedWeightIterator : Base {
         using Layout      = typename Base::Layout;
         using Pointer     = typename Base::Pointer;
         using TensorCoord = typename Base::TensorCoord;
-        using AccessType  = typename Base::AccessType;
+        using Map         = typename Base::ThreadMap;
+        static_assert(Map::Delta::kStrided % 2 == 0 && Base::Shape::kColumn % 2 == 0);
+
         struct Params : Base::Params {
             const int8_t* up = nullptr;
-            int64_t k        = 0;
+            int64_t half_k   = 0;
             Params()         = default;
             CUTLASS_HOST_DEVICE Params(const Layout& layout)
-                : Base::Params(layout), k(layout.stride(0)) {}
+                : Base::Params(Layout(layout.stride(0) / 2)), half_k(layout.stride(0) / 2) {}
         };
-        uintptr_t gate, up;
-        size_t gate_bytes;
-        CUTLASS_DEVICE SplitWeightIterator(const Params& params, Pointer pointer, TensorCoord extent, int thread, TensorCoord offset, const int* indices = nullptr)
-            : Base(params, pointer, extent, thread, offset, indices),
-              gate(reinterpret_cast<uintptr_t>(pointer)),
-              up(reinterpret_cast<uintptr_t>(params.up)),
-              gate_bytes(size_t(params.k) * (extent.column() / 2)) {}
 
-        CUTLASS_DEVICE AccessType* get() const {
-            auto* address = Base::get();
-            if (!address)
-                return nullptr;
-            // Keep the packed SwiGLU iterator's column pairing, but redirect its
-            // virtual up half to a separate allocation. Params.k stays full-sized
-            // even when Stream-K restricts this iterator's K extent.
-            const uintptr_t offset = reinterpret_cast<uintptr_t>(address) - gate;
-            return offset < gate_bytes ? address : reinterpret_cast<AccessType*>(up + offset - gate_bytes);
-        }
+        CUTLASS_DEVICE PairedWeightIterator(const Params& params, Pointer pointer, TensorCoord extent, int thread, TensorCoord offset, const int* indices = nullptr)
+            : PairedWeightIterator(params, pointer, extent, thread, offset, indices, Map::initial_offset(thread).strided() % 2) {}
+
+        CUTLASS_DEVICE PairedWeightIterator(const Params& params, Pointer pointer, TensorCoord extent, int thread, TensorCoord offset, const int* indices, bool second)
+            : Base(params, second ? (Split ? const_cast<Pointer>(params.up) : pointer + params.half_k * extent.column()) : pointer, extent, thread, TensorCoord(offset.row(), offset.column() - second), indices) {}
     };
 
     template <class Map>
@@ -215,22 +197,21 @@ namespace sd_i8_cutlass {
         using Biased                 = cutlass::epilogue::threadblock::Sm80EVT<Add, ScaleW, Row>;
         using Store                  = GatedStore<Map>;
         using Epilogue               = cutlass::epilogue::threadblock::Sm80EVT<Store, std::conditional_t<kBias, Biased, ScaleW>>;
-        using GemmBase               = typename cutlass::gemm::kernel::DefaultGemmUniversal<int8_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 16, int8_t, cutlass::layout::ColumnMajor, cutlass::ComplexTransform::kNone, 16, float, cutlass::layout::RowMajor, int, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80, Tile, Warp, cutlass::gemm::GemmShape<16, 8, 32>, cutlass::epilogue::thread::LinearCombination<float, 4, int, float>, Swizzle, Config::kStages, cutlass::arch::OpMultiplyAddSaturate, cutlass::gemm::SharedMemoryClearOption::kNone, false, false, false, cutlass::layout::NoPermute, cutlass::layout::NoPermute, WeightLayout>::GemmKernel;
+        using GemmBase               = typename cutlass::gemm::kernel::DefaultGemmUniversal<int8_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 16, int8_t, cutlass::layout::ColumnMajor, cutlass::ComplexTransform::kNone, 16, float, cutlass::layout::RowMajor, int, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80, Tile, Warp, cutlass::gemm::GemmShape<16, 8, 32>, cutlass::epilogue::thread::LinearCombination<float, 4, int, float>, Swizzle, Config::kStages, cutlass::arch::OpMultiplyAddSaturate>::GemmKernel;
         using VisitorEpilogue        = cutlass::epilogue::threadblock::EpilogueWithVisitorCallbacks<typename GemmBase::Epilogue, Epilogue, 1>;
         using BaseMma                = typename GemmBase::Mma;
-        using SplitMma               = cutlass::gemm::threadblock::MmaMultistage<
+        using Mma                    = cutlass::gemm::threadblock::MmaMultistage<
             typename BaseMma::Shape,
             typename BaseMma::IteratorA,
             typename BaseMma::SmemIteratorA,
             BaseMma::kCacheOpA,
-            SplitWeightIterator<typename BaseMma::IteratorB>,
+            PairedWeightIterator<typename BaseMma::IteratorB, Split>,
             typename BaseMma::SmemIteratorB,
             BaseMma::kCacheOpB,
             typename BaseMma::ElementC,
             typename BaseMma::LayoutC,
             typename BaseMma::Policy,
             BaseMma::Detail::kStages>;
-        using Mma    = std::conditional_t<Split, SplitMma, BaseMma>;
         using Kernel = std::conditional_t<StreamK,
                                           cutlass::gemm::kernel::GemmWithEpilogueVisitorStreamk<Mma, VisitorEpilogue, Swizzle>,
                                           cutlass::gemm::kernel::GemmWithEpilogueVisitor<Mma, VisitorEpilogue, Swizzle>>;
@@ -393,7 +374,10 @@ namespace sd_i8_cutlass {
             if (p.activation == SDI8GemmActivation::Swiglu && configure_wide<GatedTypes<Wide, false>>(p))
                 return true;
         }
-        if (p.activation == SDI8GemmActivation::Situ && !p.split && prefer_square(p.device, p.rows, p.n) &&
+        // Two resident CTAs help hide the gated epilogue for tall SwiGLU
+        // expansions. For long reductions the wide tile reuses more input.
+        const bool swiglu_expansion = p.activation == SDI8GemmActivation::Swiglu && p.rows >= p.k && p.n / 2 >= p.k;
+        if ((p.activation == SDI8GemmActivation::Situ || swiglu_expansion) && !p.split && prefer_square(p.device, p.rows, p.n) &&
             configure_kernel<GatedTypes<Square, false>>(p))
             return true;
         auto try_tile = [&](Tile tile) {

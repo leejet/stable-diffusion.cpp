@@ -1,6 +1,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include "core/ggml_extensions.h"
 #include "ggml-ext.h"
 #include "runtime.h"
 
@@ -41,7 +42,7 @@ namespace SD_CUDA_NAMESPACE {
                 return 0;
             const auto* node = ggml_graph_node(g, first);
             const auto* next = ggml_graph_node(g, first + 1);
-            if (node->op == GGML_OP_MUL) {
+            if (node->op == GGML_OP_MUL || node->op == GGML_OP_ADD) {
                 if (next->op != GGML_OP_ADD || (next->src[0] != node && next->src[1] != node))
                     return 0;
                 const auto* x        = node->src[0];
@@ -87,14 +88,17 @@ namespace SD_CUDA_NAMESPACE {
             }
             return 0;
         }
-        static __global__ void gated_residual(const float4* x, const float4* gate, const float4* residual, float4* dst, int64_t n4, int64_t count4) {
+        template <ggml_op Op>
+        static __global__ void affine_residual(const float4* x, const float4* gate, const float4* residual, float4* dst, int64_t n4, int64_t count4) {
             const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
             if (i >= count4)
                 return;
             const float4 a = x[i], g = gate[i % n4], r = residual[i];
-            // The graph performs two FP32 operations; contracting them into FMA changes rounding.
-            dst[i] = make_float4(__fadd_rn(__fmul_rn(a.x, g.x), r.x), __fadd_rn(__fmul_rn(a.y, g.y), r.y),
-                                 __fadd_rn(__fmul_rn(a.z, g.z), r.z), __fadd_rn(__fmul_rn(a.w, g.w), r.w));
+            // Preserve the two FP32 rounding points even with fast math enabled.
+            const auto apply = [](float v, float p, float skip) {
+                return __fadd_rn(Op == GGML_OP_MUL ? __fmul_rn(v, p) : __fadd_rn(v, p), skip);
+            };
+            dst[i] = make_float4(apply(a.x, g.x, r.x), apply(a.y, g.y, r.y), apply(a.z, g.z, r.z), apply(a.w, g.w, r.w));
         }
         template <bool Permuted>
         static __global__ void concat_cast(const float4* prefix, const float4* current, half2* dst, int64_t columns4, int64_t prefix_tokens, int64_t tokens, int64_t heads, int64_t count4) {
@@ -102,15 +106,25 @@ namespace SD_CUDA_NAMESPACE {
             if (i >= count4)
                 return;
             const int64_t col = i % columns4, row = i / columns4;
-            const int64_t token = row % tokens, head = row / tokens % heads, batch = row / (tokens * heads);
+            int64_t token = row % tokens, head = row / tokens % heads;
+            const int64_t batch = row / (tokens * heads);
+            int64_t out         = i;
+#if defined(SD_CUDA_VENDOR_HIP)
+            // Keep adjacent waves on consecutive input heads when transposing V.
+            if constexpr (Permuted) {
+                token = row / heads % tokens;
+                head  = row % heads;
+                out   = ((batch * heads + head) * tokens + token) * columns4 + col;
+            }
+#endif
             const bool from_prefix   = token < prefix_tokens;
             const int64_t src_tokens = from_prefix ? prefix_tokens : tokens - prefix_tokens;
             const int64_t src_token  = from_prefix ? token : token - prefix_tokens;
             const int64_t src_row    = Permuted ? (batch * src_tokens + src_token) * heads + head
                                                 : (batch * heads + head) * src_tokens + src_token;
             const float4 value       = (from_prefix ? prefix : current)[src_row * columns4 + col];
-            dst[2 * i]               = __floats2half2_rn(value.x, value.y);
-            dst[2 * i + 1]           = __floats2half2_rn(value.z, value.w);
+            dst[2 * out]             = __floats2half2_rn(value.x, value.y);
+            dst[2 * out + 1]         = __floats2half2_rn(value.z, value.w);
         }
         template <bool Scaled>
         static __global__ void cast_strided(const float* src, half2* dst, int64_t dim, int64_t ne1, int64_t ne2, int64_t count, int64_t stride1, int64_t stride2, int64_t stride3, float scale) {
@@ -135,6 +149,41 @@ namespace SD_CUDA_NAMESPACE {
             dst[output / 2]     = __floats2half2_rn(value.x, value.y);
             dst[output / 2 + 1] = __floats2half2_rn(value.z, value.w);
         }
+        static bool gather_cast_supports(ggml_backend_dev_t, const ggml_tensor* dst, void*) {
+            for (int i = 0; i < (dst->src[2] ? 4 : 2); i += 2)
+                if (!contiguous_f32(dst->src[i]) || !aligned(dst->src[i + 1], sizeof(int32_t)))
+                    return false;
+            return dst->ne[0] % 4 == 0 && ggml_nelements(dst) <= INT_MAX && aligned(dst, sizeof(half2));
+        }
+
+        static __global__ void gather_cast(const float4* a, const int32_t* ia, const float4* b, const int32_t* ib, half2* dst, int columns, int tokens, int prefix) {
+            const int row   = blockIdx.x;
+            const int batch = row / tokens;
+            const int token = row % tokens;
+            const bool left = token < prefix;
+            const int index = left ? ia[batch * prefix + token] : ib[batch * (tokens - prefix) + token - prefix];
+            const auto* src = (left ? a : b) + int64_t(index) * columns;
+            for (int col = threadIdx.x; col < columns; col += blockDim.x) {
+                const float4 v = src[col];
+                const int i    = 2 * (row * columns + col);
+                dst[i]         = __floats2half2_rn(v.x, v.y);
+                dst[i + 1]     = __floats2half2_rn(v.z, v.w);
+            }
+        }
+
+        static ggml_status gather_cast_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
+            ggml_ext_gpu_context context;
+            if (!cuda_context(execution->backend, &context))
+                return GGML_STATUS_FAILED;
+            const auto* dst            = nodes[0];
+            auto rows                  = [&](int i) { return dst->src[i] ? static_cast<const float4*>(dst->src[i]->data) : nullptr; };
+            auto ids                   = [&](int i) { return dst->src[i] ? static_cast<const int32_t*>(dst->src[i]->data) : nullptr; };
+            constexpr int pack_threads = 256;
+            gather_cast<<<unsigned(ggml_nrows(dst)), pack_threads, 0, static_cast<CUDAStream>(context.stream)>>>(
+                rows(0), ids(1), rows(2), ids(3), static_cast<half2*>(dst->data), int(dst->ne[0] / 4), int(dst->ne[1]), int(dst->src[1]->ne[0]));
+            return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+        }
+
         static bool overlaps(const ggml_tensor* a, const ggml_tensor* b) {
             const auto x = reinterpret_cast<uintptr_t>(a->data), y = reinterpret_cast<uintptr_t>(b->data);
             return x <= y ? y - x < ggml_nbytes(a) : x - y < ggml_nbytes(b);
@@ -153,18 +202,21 @@ namespace SD_CUDA_NAMESPACE {
             const auto* a        = node->src[0];
             const auto* b        = node->op == GGML_OP_CONT || node->op == GGML_OP_CPY ? nullptr : node->src[1];
             auto* dst            = nodes[count - 1];
-            const auto* residual = node->op == GGML_OP_MUL ? (dst->src[0] == node ? dst->src[1] : dst->src[0]) : nullptr;
+            const auto* residual = node->op == GGML_OP_MUL || node->op == GGML_OP_ADD ? (dst->src[0] == node ? dst->src[1] : dst->src[0]) : nullptr;
             const bool gate      = residual != nullptr;
             const bool alias     = (overlaps(dst, a) && !(gate && dst->data == a->data)) || (b && overlaps(dst, b)) ||
                                    (residual && overlaps(dst, residual) && dst->data != residual->data);
-            if (alias && !execution->workspace)
+            if (alias && !execution->workspace && !execution->scratch)
                 return GGML_STATUS_FAILED;
-            void* output          = alias ? ggml_backend_buffer_get_base(execution->workspace) : dst->data;
+            void* output = dst->data;
+            if (alias)
+                output = execution->scratch ? execution->scratch->data : ggml_backend_buffer_get_base(execution->workspace);
             const int64_t count4  = ggml_nelements(dst) / 4;
             const unsigned blocks = unsigned((count4 + 255) / 256);
             if (gate) {
-                gated_residual<<<blocks, 256, 0, stream>>>(static_cast<const float4*>(a->data), static_cast<const float4*>(b->data),
-                                                           static_cast<const float4*>(residual->data), static_cast<float4*>(output), a->ne[0] / 4, count4);
+                auto kernel = node->op == GGML_OP_MUL ? affine_residual<GGML_OP_MUL> : affine_residual<GGML_OP_ADD>;
+                kernel<<<blocks, 256, 0, stream>>>(static_cast<const float4*>(a->data), static_cast<const float4*>(b->data),
+                                                   static_cast<const float4*>(residual->data), static_cast<float4*>(output), a->ne[0] / 4, count4);
             } else if (node->op == GGML_OP_CONCAT) {
                 const bool permuted = count == 3;
                 auto kernel         = permuted ? concat_cast<true> : concat_cast<false>;
@@ -196,6 +248,11 @@ namespace SD_CUDA_NAMESPACE {
         desc.name                 = "sd.gated_residual." SD_CUDA_NAME ".v1";
         desc.op                   = GGML_OP_MUL;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#if !defined(SD_CUDA_VENDOR_MUSA)
+        desc.name = "sd.bias_residual." SD_CUDA_NAME ".v1";
+        desc.op   = GGML_OP_ADD;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE | GGML_EXT_KERNEL_GRAPH_SCRATCH));
+#endif
         desc.name = "sd.concat_cast." SD_CUDA_NAME ".v1";
         desc.op   = GGML_OP_CONCAT;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
@@ -208,6 +265,23 @@ namespace SD_CUDA_NAMESPACE {
         desc.supports  = sd_affine_cuda::cast_supports;
         desc.preferred = sd_affine_cuda::cast_supports;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+
+#if !defined(SD_CUDA_VENDOR_MUSA)
+        if (sd_affine_cuda::disabled())
+            return;
+#if defined(SD_CUDA_VENDOR_HIP)
+        if (std::getenv("SD_HIP_DISABLE_WMMA_ATTN"))
+            return;
+#endif
+        ggml_ext_kernel_desc gather = {};
+        gather.abi_version          = GGML_EXT_ABI_VERSION;
+        gather.name                 = "sd.gather_cast." SD_CUDA_NAME ".v1";
+        gather.op                   = GGML_OP_CUSTOM;
+        gather.custom_op            = sd_ggml_gather_cast_op();
+        gather.supports             = sd_affine_cuda::gather_cast_supports;
+        gather.execute              = sd_affine_cuda::gather_cast_execute;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &gather, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#endif
     }
 
 }

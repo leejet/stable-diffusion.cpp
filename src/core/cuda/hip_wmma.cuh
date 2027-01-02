@@ -153,8 +153,8 @@ namespace sd_hip {
             return (reinterpret_cast<uintptr_t>(t->data) + offset) % alignment == 0;
         }
 
-        static bool dense(const ggml_tensor* t, ggml_type type, size_t alignment) {
-            return t && t->type == type && ggml_is_matrix(t) && ggml_is_contiguous(t) &&
+        static bool dense(const ggml_tensor* t, ggml_type type, size_t alignment, bool batched = false) {
+            return t && t->type == type && (batched || ggml_is_matrix(t)) && ggml_is_contiguous(t) &&
                    ggml_nelements(t) <= INT_MAX && aligned(t, alignment);
         }
 
@@ -162,11 +162,12 @@ namespace sd_hip {
             return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
         }
 
-        static bool projection(const ggml_tensor* mat) {
+        static bool projection(const ggml_tensor* mat, bool batched = false, bool allow_f32 = false) {
             return mat->op == GGML_OP_MUL_MAT && !mat->view_src && !mat->src[2] &&
-                   ggml_prec_get_acc(mat) == GGML_PREC_UNDEFINED && ggml_prec_get_src(mat, 1) == GGML_PREC_UNDEFINED &&
+                   (ggml_prec_get_acc(mat) == GGML_PREC_UNDEFINED || (allow_f32 && ggml_prec_get_acc(mat) == GGML_PREC_F32)) &&
+                   ggml_prec_get_src(mat, 1) == GGML_PREC_UNDEFINED &&
                    weight_type(mat->src[0]->type) && dense(mat->src[0], mat->src[0]->type, sizeof(Block)) &&
-                   dense(mat->src[1], GGML_TYPE_F32, sizeof(Acc)) && dense(mat, GGML_TYPE_F32, sizeof(Acc));
+                   dense(mat->src[1], GGML_TYPE_F32, sizeof(Acc), batched) && dense(mat, GGML_TYPE_F32, sizeof(Acc), batched);
         }
 
         static bool swiglu(const ggml_tensor* gate, const ggml_tensor* input) {
@@ -182,7 +183,7 @@ namespace sd_hip {
 
         template <bool fp16>
         static void pack_input(CUDAStream stream, const ggml_tensor* input, Block* dst) {
-            const int m = input->ne[1], k = input->ne[0];
+            const int m = int(ggml_nrows(input)), k = input->ne[0];
             pack<true, fp16><<<dim3(k / pack_depth, (m + panel_rows - 1) / panel_rows * (panel_rows / pack_rows)), pack_threads, 0, stream>>>(input->data, dst, m, k);
         }
 

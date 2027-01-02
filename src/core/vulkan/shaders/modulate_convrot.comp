@@ -22,6 +22,7 @@ layout(constant_id = 3) const bool ROTATE    = true;
 layout(constant_id = 4) const bool WEIGHTED = true;
 #else
 layout(constant_id = 4) const bool NORMALIZE = false;
+layout(constant_id = 5) const bool RADV_NORM = false;
 #endif
 layout(local_size_x = SD_RMS_THREADS, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) readonly buffer X {
@@ -90,7 +91,8 @@ float rms_weight(float scale, float value, float weight) {
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
-    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
+    // Visit the last rows of the preceding projection while they are still in cache.
+    for (uint row = gl_NumWorkGroups.x - 1 - gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
 #ifdef RMS_AFFINE
         const uint blocks = (K + SD_RMS_THREADS - 1) / SD_RMS_THREADS;
         float inv_std;
@@ -124,9 +126,14 @@ void main() {
                 barrier();
             }
             mean = sums[0].x / p.k;
-            // Match NORM's contraction even when precise propagates from the quantized output.
-            const float variance = fma(-mean, mean, sums[0].y / p.k);
-            inv_std              = inversesqrt(variance + p.eps);
+            // Match the native NORM contraction order before rounding to INT8.
+            if (RADV_NORM) {
+                precise float variance_eps = fma(sums[0].y, 1.0 / float(p.k), p.eps) - mean * mean;
+                inv_std                    = inversesqrt(variance_eps);
+            } else {
+                const float variance = fma(-mean, mean, sums[0].y / p.k);
+                inv_std              = inversesqrt(variance + p.eps);
+            }
         }
 #endif
 #ifdef INDEXED

@@ -319,9 +319,23 @@ namespace sd_i8_gated {
                 return true;
             }
         }
-        if (op.scale == 1.f && prefer_square(plan.device, op.rows, op.n) &&
-            configure<Square, false, false>(op, plan))
-            return true;
+        if (prefer_square(plan.device, op.rows, op.n)) {
+            // Ada timing sweeps favor two resident square CTAs for smaller inputs.
+            // Wide tiles reuse more input data for long reductions on larger inputs.
+            constexpr int64_t square_input_bytes = 40LL << 20;
+            constexpr int wide_min_k_tiles       = 176;
+            const bool small_input               = op.rows * op.k <= square_input_bytes;
+            if (op.scale == 1.f) {
+                if (!small_input && op.k >= wide_min_k_tiles * Wide::Tile::kK && op.n % Wide::Tile::kN == 0 &&
+                    full_waves(tile_count<Wide>(op.rows, op.n), plan.device.sms) &&
+                    configure<Wide, false, false>(op, plan))
+                    return true;
+                if (configure<Square, false, false>(op, plan))
+                    return true;
+            } else if (small_input && op.k <= op.n && configure<Square, true, false>(op, plan)) {
+                return true;
+            }
+        }
         auto try_tile = [&](Tile tile) {
             switch (tile) {
                 case TILE_128_256:

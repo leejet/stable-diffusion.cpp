@@ -292,10 +292,15 @@ namespace SD_CUDA_NAMESPACE {
             constexpr bool modulate  = kind == MOD || kind == NORM_MOD;
             constexpr bool rms       = kind == RMS_MOD || kind == RMS_MOD_VEC;
             constexpr bool glu       = kind == SWIGLU || kind == SITU || kind == SILU || kind == SIGMOID;
-            constexpr bool warp      = kind == SCALE || rms || kind == MOD || kind == GELU || kind == HEAD_GATE;
-            constexpr int extra      = scratch_bytes(normalize, rms);
-            auto kernel              = quantize<glu, false, normalize, kind == SCALE, warp, float, kind == SIGMOID, rms,
-                                                modulate, kind == SITU, kind == GELU, kind == RMS_MOD_VEC, rotate, kind == HEAD_GATE>;
+#if defined(SD_CUDA_VENDOR_CUDA)
+            constexpr bool warp_norm = normalize;
+#else
+            constexpr bool warp_norm = false;
+#endif
+            constexpr bool warp = warp_norm || kind == SCALE || rms || kind == MOD || kind == GELU || kind == HEAD_GATE;
+            constexpr int extra = scratch_bytes(normalize, rms);
+            auto kernel         = quantize<glu, false, normalize, kind == SCALE, warp, float, kind == SIGMOID, rms,
+                                           modulate, kind == SITU, kind == GELU, kind == RMS_MOD_VEC, rotate, kind == HEAD_GATE>;
             if (!p.configured) {
                 auto status = cuda_set_shared_memory(kernel, int(p.device.shared_memory - extra));
                 if (status != cuda_success)
@@ -306,7 +311,7 @@ namespace SD_CUDA_NAMESPACE {
             constexpr int large_threads  = 512;
             constexpr int max_threads    = reduction_threads;
             int threads                  = medium_threads;
-            if constexpr (normalize) {
+            if constexpr (normalize && !warp_norm) {
                 threads = max_threads;
             } else if constexpr (rms) {
                 if (op.k <= 1024)

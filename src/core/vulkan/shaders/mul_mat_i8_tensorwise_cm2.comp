@@ -11,13 +11,67 @@
 #extension GL_NV_cooperative_matrix2 : require
 #extension GL_KHR_memory_scope_semantics : require
 
+#if defined(ROPE) || defined(PROBE) || defined(VALUE_MAX)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+#ifdef CAST_KV
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(constant_id = 5) const bool VALUE = false;
+#endif
+
+#ifdef PACK_QUERY
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "sage_quant.glsl"
+#endif
+
 layout(constant_id = 0) const uint BN        = 128;
 layout(constant_id = 1) const uint ALIGNMENT = 0;
 layout(constant_id = 2) const bool SWIGLU    = false;
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 3) const uint BM = 128;
 layout(constant_id = 4) const uint BK = 64;
+#ifdef K_STEPS
+layout(constant_id = 7) const uint DIRECT_K = 128;
+#else
+const uint DIRECT_K = 0;
+#endif
+#if defined(RESIDUAL) && defined(K_STEPS)
+layout(constant_id = 8) const bool ROW_MAJOR = false;
+#else
+const bool ROW_MAJOR = false;
+#endif
 
+#ifdef PROBE
+layout(binding = 0, std430) writeonly buffer Result {
+    uint matches[];
+};
+shared uint valid[128];
+
+int coordinate(const in uint channel, const in uint token, const in int32_t value) {
+    return int(channel + token * 128);
+}
+
+void main() {
+    coopmat<int32_t, gl_ScopeWorkgroup, 128, 128, gl_MatrixUseAccumulator> coords =
+        coopmat<int32_t, gl_ScopeWorkgroup, 128, 128, gl_MatrixUseAccumulator>(0);
+    coopMatPerElementNV(coords, coords, coordinate);
+    const uint id = gl_LocalInvocationIndex;
+    bool ok       = coords.length() == 128;
+    [[unroll]] for (uint i = 0; i < coords.length(); ++i) {
+        const uint channel = id / 4 % 8 + id / 64 * 64 + i / 16 * 8;
+        const uint token   = id % 4 * 2 + id / 32 % 2 * 64 + i / 2 % 8 * 8 + i % 2;
+        ok                 = ok && coords[i] == int(channel + token * 128);
+    }
+    valid[id] = uint(ok);
+    barrier();
+    if (id < 32)
+        matches[id] = valid[id] & valid[id + 32] & valid[id + 64] & valid[id + 96];
+}
+#else
 layout(push_constant) uniform parameter {
     uint n;
     uint rows;
@@ -28,6 +82,10 @@ layout(push_constant) uniform parameter {
     uint group_cols;
     uint output_stride;
     uint output_col;
+#ifdef ROPE
+    float eps;
+    uint prefix;
+#endif
 }
 p;
 
@@ -49,10 +107,41 @@ layout(constant_id = 6) const uint GATE_ROWS   = 0;
 layout(binding = 4, std430) readonly buffer Indices {
     uint ids[];
 };
-#else
+#elif !defined(PACK_QUERY) && !defined(CAST_KV)
 layout(binding = 4, std430) readonly buffer B {
     float data_b[];
 };
+#endif
+#ifdef ROPE
+#ifdef CAST_KV
+layout(binding = 4, std430) readonly buffer Prefix {
+    vec4 prefix_data[];
+};
+layout(binding = 5, std430) writeonly buffer D {
+    f16vec4 half_data[];
+};
+#elif defined(PACK_QUERY)
+layout(binding = 4, std430) writeonly buffer Scales {
+    float scales[];
+};
+layout(binding = 5, std430) writeonly buffer D {
+    uint packed_query[];
+};
+#else
+layout(binding = 5, std430) writeonly buffer D {
+    vec4 output_data[];
+};
+#endif
+layout(binding = 6, std430) readonly buffer Norm {
+    vec4 weights[];
+};
+layout(binding = 7, std430) readonly buffer Rotation {
+    vec4 pe[];
+};
+shared float stage[16 * 128];
+#else
+#ifdef VALUE_MAX
+shared float partial[2][128];
 #endif
 // Store FP32 bit patterns without changing the integer accumulator fragment layout.
 layout(binding = 5, std430) writeonly buffer D {
@@ -75,8 +164,8 @@ layout(binding = 7, std430) readonly buffer R {
 };
 #endif
 int32_t dequantize(const in uint row, const in uint col, const in int32_t acc, const in uint row_base, const in uint col_base) {
-    const uint r = row_base + col;
-    const uint c = col_base + row;
+    const uint r = row_base + (ROW_MAJOR ? row : col);
+    const uint c = col_base + (ROW_MAJOR ? col : row);
     if (ALIGNMENT != 1 && (r >= p.rows || c >= p.n)) {
         return 0;
     }
@@ -109,8 +198,37 @@ int32_t dequantize_swiglu(const in uint row, const in uint col, const in int32_t
     return floatBitsToInt(gate / (1.0 + exp(-gate)) * up);
 }
 
+#endif
+#ifdef K_STEPS
+void accumulate_pair(inout coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum,
+                     inout coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum_up,
+                     uint row,
+                     uint col,
+                     uint offset,
+                     uint base) {
+    [[unroll]] for (uint step = 0; step < K_STEPS; ++step) {
+        const uint pos = base + step * BK + offset;
+        const uint k   = pos >= DIRECT_K ? pos - DIRECT_K : pos;
+        coopmat<int8_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> w;
+        coopmat<int8_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> a;
+        if (ROW_MAJOR) {
+            coopMatLoad(w, data_a, row * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a, data_w, col * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutColumnMajor);
+        } else {
+            coopMatLoad(w, data_w, col * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a, data_a, row * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        sum = coopMatMulAdd(w, a, sum);
+        if (SWIGLU) {
+            coopMatLoad(w, data_w, (col + p.n / 2) * DIRECT_K + k, DIRECT_K, gl_CooperativeMatrixLayoutRowMajor);
+            sum_up = coopMatMulAdd(w, a, sum_up);
+        }
+    }
+}
+#endif
+
 void main() {
-    const uint k_size                                                   = p.k & ~63u;
+    const uint k_size                                                   = DIRECT_K != 0 ? DIRECT_K : p.k & ~63u;
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> a_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> w_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> d_layout = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
@@ -131,38 +249,43 @@ void main() {
     const uint col                                                              = (first_col + within_group % cols) * BM;
     coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum    = coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0);
     coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum_up = coopmat<int32_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0);
+#ifdef K_STEPS
+    // Stagger complete K tiles. The host bounds the dot product so any order is exact.
+    const uint offset = (linear % max(1u, DIRECT_K / BK)) * BK;
+    // On Ada a partial group of eight pairs can trigger excessive unrolling
+    // of the entire loop. Isolate the remainder only for long projections.
+    const uint pair_k  = K_STEPS * BK;
+    const uint group_k = 8 * pair_k;
+    const uint main_k  = DIRECT_K <= 2 * group_k ? DIRECT_K : DIRECT_K / group_k * group_k;
+    for (uint base = 0; base < main_k; base += pair_k)
+        accumulate_pair(sum, sum_up, row, col, offset, base);
+    for (uint base = main_k; base < DIRECT_K; base += pair_k)
+        accumulate_pair(sum, sum_up, row, col, offset, base);
+#else
     if (ALIGNMENT != 0) {
         tensorLayoutNV<2> a_full = createTensorLayoutNV(2);
         tensorLayoutNV<2> w_full = createTensorLayoutNV(2);
         a_full                   = setTensorLayoutDimensionNV(a_full, p.rows, k_size);
         w_full                   = setTensorLayoutDimensionNV(w_full, p.n, k_size);
-#ifdef K_STEPS
-        // A literal trip count lets glslc unroll the paired loads before specialization.
-        for (uint base = 0; base < p.k; base += K_STEPS * BK)
-            [[unroll]]
-            for (uint step = 0; step < K_STEPS; ++step) {
-                const uint k = base + step * BK;
-#else
         for (uint k = 0; k < p.k; k += BK) {
-#endif
-                coopmat<int8_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> w;
-                coopmat<int8_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> a;
-                coopMatLoadTensorNV(w, data_w, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
-                if (ALIGNMENT == 1) {
-                    coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_full, row, BN, k, BK), transpose);
-                } else {
-                    coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_layout, row, BN, k, BK), transpose);
-                }
-                sum = coopMatMulAdd(w, a, sum);
-                if (SWIGLU) {
+            coopmat<int8_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> w;
+            coopmat<int8_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> a;
+            coopMatLoadTensorNV(w, data_w, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
+            if (ALIGNMENT == 1) {
+                coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_full, row, BN, k, BK), transpose);
+            } else {
+                coopMatLoadTensorNV(a, data_a, 0, sliceTensorLayoutNV(a_layout, row, BN, k, BK), transpose);
+            }
+            sum = coopMatMulAdd(w, a, sum);
+            if (SWIGLU) {
 #ifdef SPLIT_SWIGLU
-                    coopMatLoadTensorNV(w, data_uw, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
+                coopMatLoadTensorNV(w, data_uw, 0, sliceTensorLayoutNV(w_full, col, BM, k, BK));
 #else
                 coopMatLoadTensorNV(w, data_w, 0, sliceTensorLayoutNV(w_full, col + p.n / 2, BM, k, BK));
 #endif
-                    sum_up = coopMatMulAdd(w, a, sum_up);
-                }
+                sum_up = coopMatMulAdd(w, a, sum_up);
             }
+        }
     } else {
         for (uint k = 0; k < p.k; k += BK) {
             coopmat<int8_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> w;
@@ -180,17 +303,107 @@ void main() {
             }
         }
     }
+#endif
+#ifdef ROPE
+    // The layout probe verifies that each warp owns a 64x64 quadrant.
+    // Exchange 16 tokens at a time so a subgroup can reduce an entire
+    // head in the same order as rms_rope_apply.
+    const uint id   = gl_LocalInvocationIndex;
+    const uint lane = gl_SubgroupInvocationID;
+#ifdef CAST_KV
+    const uint head  = col / 128;
+    const uint total = p.prefix + p.rows;
+    for (uint token = row / 32 + id / 32; token < p.prefix; token += p.rows / 32) {
+        const uint src                                   = VALUE ? token * (p.n / 128) + head : head * p.prefix + token;
+        half_data[(head * total + token) * 32 + id % 32] = f16vec4(prefix_data[src * 32 + id % 32]);
+    }
+#endif
+    [[unroll]] for (uint t = 0; t < 8; ++t) {
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            [[unroll]] for (uint j = 0; j < 2; ++j) {
+                const uint channel   = id / 4 % 8 + id / 64 * 64 + i * 8;
+                const uint local_row = id % 4 * 2 + j + id / 32 % 2 * 8;
+                const uint token     = row + local_row % 8 + t * 8 + local_row / 8 * 64;
+                precise float value  = float(sum[i * 16 + t * 2 + j]) * data_as[token] * data_ws[col + channel];
+#if !defined(PACK_QUERY) && !defined(CAST_KV)
+                if (p.has_bias != 0)
+                    value += data_b[col + channel];
+#endif
+                stage[local_row * 128 + (channel ^ (local_row % 4 * 8))] = value;
+            }
+        }
+        barrier();
+        [[unroll]] for (uint z = 0; z < 4; ++z) {
+            const uint local_row = z * 4 + gl_SubgroupID;
+            const uint token     = row + local_row % 8 + t * 8 + local_row / 8 * 64;
+            const uint shift     = local_row % 4 * 8;
+            const uint pos       = local_row * 128 + ((lane * 4) ^ shift);
+            const vec4 channels  = vec4(stage[pos], stage[pos + 1], stage[pos + 2], stage[pos + 3]);
+#ifdef CAST_KV
+            const uint dst = (head * total + p.prefix + token) * 32 + lane;
+            if (VALUE) {
+                half_data[dst] = f16vec4(channels);
+                continue;
+            }
+#endif
+            const uint base    = local_row * 128 + (lane ^ shift);
+            precise vec4 x     = vec4(stage[base], stage[base + 32], stage[base + 64], stage[base + 96]);
+            precise vec4 sq    = x * x;
+            precise float norm = (sq.x + sq.z) + (sq.y + sq.w);
+            [[unroll]] for (uint stride = 16; stride > 0; stride >>= 1)
+                norm += subgroupShuffle(norm, lane ^ stride);
+            const float scale     = inversesqrt(subgroupShuffle(norm, 0) / 128.0 + p.eps);
+            precise vec4 weighted = channels * scale * weights[lane];
+            const vec4 a          = pe[token * 64 + lane * 2];
+            const vec4 b          = pe[token * 64 + lane * 2 + 1];
+            precise vec4 result   = weighted.xxzz * vec4(a.xz, b.xz) + weighted.yyww * vec4(a.yw, b.yw);
+            const uint dst_row    = col / 128 * p.rows + token;
+#ifdef PACK_QUERY
+            const vec4 magnitude = abs(result);
+            const float peak     = max(1e-12, subgroupMax(max(max(magnitude.x, magnitude.y), max(magnitude.z, magnitude.w))));
+            if (lane == 0)
+                scales[dst_row] = quant_ratio(peak, SAGE_I8_PEAK);
+            packed_query[dst_row * 32 + lane] = pack32(i8vec4(roundEven(result * quant_ratio(SAGE_I8_PEAK, peak))));
+#elif defined(CAST_KV)
+            half_data[dst] = f16vec4(result);
+#else
+            output_data[dst_row * 32 + lane] = result;
+#endif
+        }
+        barrier();
+    }
+#else
     if (SWIGLU) {
         coopMatPerElementNV(sum, sum, dequantize_swiglu, sum_up, row, col);
     } else {
         coopMatPerElementNV(sum, sum, dequantize, row, col);
     }
     // The aligned dispatch contains only complete tiles and a 128-aligned output width.
-    if (ALIGNMENT == 1) {
+    if (ROW_MAJOR) {
+        coopMatStore(sum, data_d, row * p.output_stride + p.output_col + col, p.output_stride, gl_CooperativeMatrixLayoutRowMajor);
+    } else if (ALIGNMENT == 1) {
         tensorLayoutNV<2> d_full = createTensorLayoutNV(2);
         d_full                   = setTensorLayoutDimensionNV(d_full, p.rows, p.output_stride & ~127u);
         coopMatStoreTensorNV(sum, data_d, 0, sliceTensorLayoutNV(d_full, row, BN, p.output_col + col, BM), transpose);
     } else {
         coopMatStoreTensorNV(sum, data_d, 0, sliceTensorLayoutNV(d_layout, row, BN, p.output_col + col, BM), transpose);
     }
+#ifdef VALUE_MAX
+    // Each subgroup holds one quadrant in the probed accumulator layout.
+    // Append one channel maximum per token tile to the projection.
+    const uint id = gl_LocalInvocationIndex;
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        float peak = 0.0;
+        [[unroll]] for (uint t = 0; t < 16; ++t)
+            peak = max(peak, abs(intBitsToFloat(sum[j * 16 + t])));
+        peak = max(peak, subgroupShuffle(peak, gl_SubgroupInvocationID ^ 1));
+        peak = max(peak, subgroupShuffle(peak, gl_SubgroupInvocationID ^ 2));
+        if (id % 4 == 0)
+            partial[id / 32 % 2][id / 4 % 8 + id / 64 * 64 + j * 8] = peak;
+    }
+    barrier();
+    data_d[(p.rows + row / BN) * p.n + col + id] = floatBitsToInt(max(partial[0][id], partial[1][id]));
+#endif
+#endif
 }
+#endif

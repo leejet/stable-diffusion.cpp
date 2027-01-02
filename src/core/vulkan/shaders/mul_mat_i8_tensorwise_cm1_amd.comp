@@ -11,12 +11,15 @@
 
 layout(local_size_x = GEMM_THREADS, local_size_x_id = 5) in;
 
-// Two wave rows cover a square tile. Each wave computes 64 projection columns.
+// Each wave computes 64 projection columns. The large Wave32 tile
+// doubles the number of wave rows to keep the workgroup size fixed.
 layout(constant_id = 6) const uint WAVE = WAVE64;
 const uint THREADS                      = gl_WorkGroupSize.x;
 const uint WAVES                        = THREADS / WAVE;
-const uint TILE                         = WAVES / GEMM_WAVE_ROWS * GEMM_WAVE_COLS;
-const uint ROW_BLOCKS                   = TILE / GEMM_WAVE_ROWS / WMMA_EDGE;
+const bool LARGE_WAVE32                 = WAVE == WAVE32 && THREADS == 2 * GEMM_THREADS;
+const uint WAVE_ROWS                    = LARGE_WAVE32 ? 2 * GEMM_WAVE_ROWS : GEMM_WAVE_ROWS;
+const uint TILE                         = WAVES / WAVE_ROWS * GEMM_WAVE_COLS;
+const uint ROW_BLOCKS                   = TILE / WAVE_ROWS / WMMA_EDGE;
 
 layout(push_constant) uniform parameter {
     uint n;
@@ -70,6 +73,12 @@ layout(binding = 6, std430) readonly buffer G {
 layout(binding = 7, std430) readonly buffer R {
     float data_r[];
 };
+layout(binding = 6, std430) readonly buffer GateBits {
+    int gate_bits[];
+};
+layout(binding = 7, std430) readonly buffer ResidualBits {
+    int residual_bits[];
+};
 #endif
 
 #ifdef SPLIT
@@ -81,7 +90,7 @@ layout(binding = 7, std430) readonly buffer UpScale {
 };
 #endif
 
-#if !defined(RESIDUAL) && !defined(W4)
+#ifndef W4
 // Integer views keep the scale and result fragments in the same lane layout
 // as the INT32 accumulator without requiring FP32 cooperative matrices.
 layout(binding = 2, std430) readonly buffer WeightScaleBits {
@@ -115,18 +124,31 @@ uvec4 load_weight(uint index, uint row) {
 #endif
 }
 
-// Pad each row by one vector to spread the matrix loads across LDS banks.
 layout(constant_id = 0) const uint VECTORS    = I8_PANEL_VECTORS;
 layout(constant_id = 1) const uint ROW_TILES  = I8_ROW_TILES;
 layout(constant_id = 2) const uint INTERLEAVE = 1;
-const uint STRIDE                             = VECTORS + LDS_PAD_VECTORS;
-const uint LOADS                              = TILE * VECTORS / THREADS;
-shared uvec4 activations[TILE * STRIDE];
-shared uvec4 weights[TILE * STRIDE];
-shared int32_t accumulators[WAVES * WMMA_ELEMENTS];
+layout(constant_id = 7) const uint K_STEPS    = 1;
+// Large unrolled tiles load adjacent rows at each K vector. Pad the
+// slower dimension by one vector in either layout to spread LDS accesses.
+#if defined(RESIDUAL) || defined(SWIGLU)
+const bool CONTIGUOUS_ROWS = K_STEPS > 1 && TILE == 2 * GEMM_TILE;
+#else
+const bool CONTIGUOUS_ROWS = false;
+#endif
+const uint ROW_STRIDE    = CONTIGUOUS_ROWS ? 1 : VECTORS + LDS_PAD_VECTORS;
+const uint VECTOR_STRIDE = CONTIGUOUS_ROWS ? TILE + LDS_PAD_VECTORS : 1;
+const uint PANEL_SIZE    = CONTIGUOUS_ROWS ? VECTORS * VECTOR_STRIDE : TILE * ROW_STRIDE;
+const uint LOADS         = TILE * VECTORS / THREADS;
+shared uvec4 activations[PANEL_SIZE];
+shared uvec4 weights[PANEL_SIZE];
+
+// Large Wave32 tiles always store complete fragments directly. Two full
+// scratch arrays for sixteen waves would exceed the LDS budget.
+const uint SCRATCH_SIZE = LARGE_WAVE32 ? 1 : WAVES * WMMA_ELEMENTS;
+shared int32_t accumulators[SCRATCH_SIZE];
 
 #ifdef SWIGLU
-shared int32_t up_accumulators[WAVES * WMMA_ELEMENTS];
+shared int32_t up_accumulators[SCRATCH_SIZE];
 const uint TILE_COLS = TILE / 2;
 const uint WAVE_COLS = GEMM_WAVE_COLS / 2;
 #else
@@ -134,17 +156,72 @@ const uint TILE_COLS = TILE;
 const uint WAVE_COLS = GEMM_WAVE_COLS;
 #endif
 
+// glslang cannot pass arrays sized by specialization constants to a function.
+coopmat<int32_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator> sums[ROW_BLOCKS * GEMM_COL_BLOCKS];
+uvec4 next_a[LOADS], next_w[LOADS];
+uint offset_a[LOADS], offset_w[LOADS];
+uint panel;
+
+void accumulate(const uint blocks, const uint steps, const uint line, const uint vec, const uint wave_row, const uint wave_col, const bool stagger) {
+    const uint stride = p.k / I8_VECTOR_ELEMENTS;
+    for (uint base = 0; base < stride; base += steps * VECTORS) {
+        [[unroll]] for (uint step = 0; step < steps; ++step) {
+            const uint k = base + step * VECTORS;
+            barrier();
+            [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+                const uint row                                      = line + i * (THREADS / VECTORS);
+                activations[row * ROW_STRIDE + vec * VECTOR_STRIDE] = next_a[i];
+                weights[row * ROW_STRIDE + vec * VECTOR_STRIDE]     = next_w[i];
+            }
+            barrier();
+
+            // Overlap global reads for the next panel with WMMA on the current one.
+            panel = stagger ? (panel + VECTORS == stride ? 0 : panel + VECTORS) : min(k + VECTORS, stride - VECTORS);
+            [[unroll]] for (uint i = 0; i < LOADS; ++i) {
+                next_a[i] = data_a[offset_a[i] + panel];
+                next_w[i] = load_weight(offset_w[i] + panel, line + i * (THREADS / VECTORS));
+            }
+            [[unroll]] for (uint j = 0; j < VECTORS; ++j) {
+                coopmat<int8_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseA> a[ROW_BLOCKS];
+                coopmat<int8_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseB> b[GEMM_COL_BLOCKS];
+                [[unroll]] for (uint i = 0; i < blocks; ++i) {
+                    coopMatLoad(a[i], activations, (wave_row + i * WMMA_EDGE) * ROW_STRIDE + j * VECTOR_STRIDE, ROW_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                [[unroll]] for (uint i = 0; i < GEMM_COL_BLOCKS; ++i) {
+#ifdef SWIGLU
+                    // Each wave computes 32 gate columns and their matching 32 up columns.
+                    const uint col = wave_col + i % GEMM_GLU_BLOCKS * WMMA_EDGE + i / GEMM_GLU_BLOCKS * (TILE / 2);
+#else
+                    const uint col = wave_col + i * WMMA_EDGE;
+#endif
+                    coopMatLoad(b[i], weights, col * ROW_STRIDE + j * VECTOR_STRIDE, ROW_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                }
+                [[unroll]] for (uint m = 0; m < blocks; ++m) {
+                    [[unroll]] for (uint n = 0; n < GEMM_COL_BLOCKS; ++n) {
+                        sums[m * GEMM_COL_BLOCKS + n] = coopMatMulAdd(a[m], b[n], sums[m * GEMM_COL_BLOCKS + n]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 void main() {
     // Schedule adjacent workgroups on the same weights for a group of row tiles.
-    const uint first    = gl_WorkGroupID.y / ROW_TILES * ROW_TILES;
-    const uint count    = min(ROW_TILES, gl_NumWorkGroups.y - first);
-    const uint index    = (gl_WorkGroupID.y % ROW_TILES) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    const uint row_base = (first + index % count) * TILE;
-    const uint col_base = (index / count) * TILE_COLS;
-    const uint wave_row = gl_SubgroupID / (WAVES / GEMM_WAVE_ROWS) * (TILE / GEMM_WAVE_ROWS);
-    const uint wave_col = gl_SubgroupID % (WAVES / GEMM_WAVE_ROWS) * WAVE_COLS;
+    // The final group absorbs the remainder so short groups do not reload the weights.
+    const uint last        = max(gl_NumWorkGroups.y / ROW_TILES, 1) - 1;
+    const uint first       = min(gl_WorkGroupID.y / ROW_TILES, last) * ROW_TILES;
+    const uint count       = first == last * ROW_TILES ? gl_NumWorkGroups.y - first : ROW_TILES;
+    const uint index       = (gl_WorkGroupID.y - first) * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint row_base    = (first + index % count) * TILE;
+    const uint col_base    = (index / count) * TILE_COLS;
+    const uint tile_rows   = min(TILE, p.rows - row_base);
+    const uint tail_blocks = (tile_rows + WAVE_ROWS * WMMA_EDGE - 1) / (WAVE_ROWS * WMMA_EDGE);
+    const uint blocks      = tail_blocks == 1 ? 1 : tail_blocks <= ROW_BLOCKS / 2 ? ROW_BLOCKS / 2
+                                                                                  : ROW_BLOCKS;
+    const uint wave_row    = gl_SubgroupID / (WAVES / WAVE_ROWS) * blocks * WMMA_EDGE;
+    const uint wave_col    = gl_SubgroupID % (WAVES / WAVE_ROWS) * WAVE_COLS;
 
-    coopmat<int32_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator> sums[ROW_BLOCKS * GEMM_COL_BLOCKS];
     [[unroll]] for (uint i = 0; i < ROW_BLOCKS * GEMM_COL_BLOCKS; ++i) {
         sums[i] = coopmat<int32_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator>(0);
     }
@@ -154,8 +231,10 @@ void main() {
     // Interleave rows with long, power-of-two-aligned strides across waves.
     const uint seq  = gl_LocalInvocationIndex / VECTORS;
     const uint line = seq % INTERLEAVE * (THREADS / VECTORS / INTERLEAVE) + seq / INTERLEAVE;
-    uvec4 next_a[LOADS], next_w[LOADS];
-    uint offset_a[LOADS], offset_w[LOADS];
+    // Stagger aligned reads by two panels across neighboring groups. Integer
+    // dot products stay exact when the accumulation wraps around K.
+    const bool stagger = ROW_TILES == I8_ROW_TILES && INTERLEAVE >= WAVE / VECTORS;
+    panel              = stagger ? (gl_WorkGroupID.x * 2 % (stride / VECTORS)) * VECTORS : 0;
     [[unroll]] for (uint i = 0; i < LOADS; ++i) {
         const uint row = line + i * (THREADS / VECTORS);
         offset_a[i]    = min(row_base + row, p.rows - 1) * stride + vec;
@@ -168,54 +247,32 @@ void main() {
         const uint col = col_base + row;
 #endif
         offset_w[i] = col * stride + vec;
-        next_a[i]   = data_a[offset_a[i]];
-        next_w[i]   = load_weight(offset_w[i], row);
+        next_a[i]   = data_a[offset_a[i] + panel];
+        next_w[i]   = load_weight(offset_w[i] + panel, row);
     }
-    for (uint k = 0; k < stride; k += VECTORS) {
-        barrier();
-        [[unroll]] for (uint i = 0; i < LOADS; ++i) {
-            const uint row                  = line + i * (THREADS / VECTORS);
-            activations[row * STRIDE + vec] = next_a[i];
-            weights[row * STRIDE + vec]     = next_w[i];
-        }
-        barrier();
-
-        // Overlap global reads for the next panel with WMMA on the current one.
-        const uint next = min(k + VECTORS, stride - VECTORS);
-        [[unroll]] for (uint i = 0; i < LOADS; ++i) {
-            next_a[i] = data_a[offset_a[i] + next];
-            next_w[i] = load_weight(offset_w[i] + next, line + i * (THREADS / VECTORS));
-        }
-        [[unroll]] for (uint j = 0; j < VECTORS; ++j) {
-            coopmat<int8_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseA> a[ROW_BLOCKS];
-            coopmat<int8_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseB> b[GEMM_COL_BLOCKS];
-            [[unroll]] for (uint i = 0; i < ROW_BLOCKS; ++i) {
-                coopMatLoad(a[i], activations, (wave_row + i * WMMA_EDGE) * STRIDE + j, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-            }
-            [[unroll]] for (uint i = 0; i < GEMM_COL_BLOCKS; ++i) {
-#ifdef SWIGLU
-                // Each wave computes 32 gate columns and their matching 32 up columns.
-                const uint col = wave_col + i % GEMM_GLU_BLOCKS * WMMA_EDGE + i / GEMM_GLU_BLOCKS * (TILE / 2);
-#else
-                const uint col = wave_col + i * WMMA_EDGE;
-#endif
-                coopMatLoad(b[i], weights, col * STRIDE + j, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-            }
-            [[unroll]] for (uint m = 0; m < ROW_BLOCKS; ++m) {
-                [[unroll]] for (uint n = 0; n < GEMM_COL_BLOCKS; ++n) {
-                    sums[m * GEMM_COL_BLOCKS + n] = coopMatMulAdd(a[m], b[n], sums[m * GEMM_COL_BLOCKS + n]);
-                }
-            }
-        }
-    }
+    // Keep complete tiles on a loop with a constant row count. A short last
+    // tile splits its rows across the same waves and skips the padding.
+    if (blocks == ROW_BLOCKS)
+        accumulate(ROW_BLOCKS, K_STEPS, line, vec, wave_row, wave_col, stagger);
+    else if (blocks == 1)
+        accumulate(1u, 1u, line, vec, wave_row, wave_col, stagger);
+    else
+        accumulate(ROW_BLOCKS / 2, 1u, line, vec, wave_row, wave_col, stagger);
 
     const uint scratch = gl_SubgroupID * WMMA_ELEMENTS;
     [[unroll]] for (uint m = 0; m < ROW_BLOCKS; ++m) {
+        if (m >= blocks)
+            break;
         [[unroll]] for (uint n = 0; n < WAVE_COLS / WMMA_EDGE; ++n) {
-#if !defined(RESIDUAL) && !defined(W4)
+#ifndef W4
             const uint tile_row = row_base + wave_row + m * WMMA_EDGE;
             const uint tile_col = col_base + wave_col + n * WMMA_EDGE;
-            if (tile_row + WMMA_EDGE <= p.rows && p.has_bias == 0) {
+#ifdef RESIDUAL
+            const bool direct = GATE_ROWS == 0;
+#else
+            const bool direct = p.has_bias == 0;
+#endif
+            if (LARGE_WAVE32 || (tile_row + WMMA_EDGE <= p.rows && direct)) {
                 coopmat<int32_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator> activation_scale, weight_scale, value;
                 // Zero stride broadcasts one scale per row or column across the tile.
                 coopMatLoad(activation_scale, activation_scale_bits, tile_row, 0, gl_CooperativeMatrixLayoutColumnMajor);
@@ -228,11 +285,21 @@ void main() {
                 coopMatLoad(up_scale, weight_scale_bits, tile_col + p.n / 2, 0, gl_CooperativeMatrixLayoutRowMajor);
 #endif
 #endif
+#ifdef RESIDUAL
+                coopmat<int32_t, gl_ScopeSubgroup, WMMA_EDGE, WMMA_EDGE, gl_MatrixUseAccumulator> gate, skip;
+                coopMatLoad(gate, gate_bits, tile_col, 0, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(skip, residual_bits, tile_row * p.n + tile_col, p.n, gl_CooperativeMatrixLayoutRowMajor);
+#endif
                 [[unroll]] for (int j = 0; j < sums[m * GEMM_COL_BLOCKS + n].length(); ++j) {
                     precise float v = float(sums[m * GEMM_COL_BLOCKS + n][j]) * intBitsToFloat(activation_scale[j]) * intBitsToFloat(weight_scale[j]);
 #ifdef SWIGLU
                     precise float u = float(sums[m * GEMM_COL_BLOCKS + n + GEMM_GLU_BLOCKS][j]) * intBitsToFloat(activation_scale[j]) * intBitsToFloat(up_scale[j]);
                     v               = v / (1.0 + exp(-v)) * u;
+#endif
+#ifdef RESIDUAL
+                    v *= p.output_scale;
+                    v *= intBitsToFloat(gate[j]);
+                    v += intBitsToFloat(skip[j]);
 #endif
                     value[j] = floatBitsToInt(v);
                 }
@@ -247,7 +314,10 @@ void main() {
             coopMatStore(sums[m * GEMM_COL_BLOCKS + n], accumulators, scratch, WMMA_EDGE, gl_CooperativeMatrixLayoutRowMajor);
             controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
             const uint col = col_base + wave_col + n * WMMA_EDGE + gl_SubgroupInvocationID % WMMA_EDGE;
-            for (uint i = gl_SubgroupInvocationID; i < WMMA_ELEMENTS; i += WAVE) {
+            // The constant trip count lets Mesa 25.2 unroll the enclosing loops. Otherwise it
+            // keeps the accumulators of a large Wave64 tile in scratch memory.
+            [[unroll]] for (uint part = 0; part < WMMA_ELEMENTS / WAVE; ++part) {
+                const uint i   = part * WAVE + gl_SubgroupInvocationID;
                 const uint row = row_base + wave_row + m * WMMA_EDGE + i / WMMA_EDGE;
                 if (row < p.rows) {
                     precise float value = float(accumulators[scratch + i]) * data_as[row] * data_ws[col];
