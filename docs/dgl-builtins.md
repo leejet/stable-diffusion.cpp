@@ -42,6 +42,8 @@ Optional parameters are marked with `?`. Default values follow `=`. See [DGL syn
 | `ip_adapter::apply` | `condition: dict`, `adapter: ip_adapter`, `tokens: tensor`, `strength?: number = 1`, `start_sigma?: number`, `end_sigma?: number` | same type as `condition`<br>`ip_adapters: ip_adapter_bindings` |
 | `ip_adapter::load` (resource) | `path: string`, `family?: string = "auto"`, `wtype?: string = "auto"`, `conv_scale?: number = 0`, `linear_scale?: number = 0`, `attn_scale?: number = 0`, `backend?: string = ""`, `params_backend?: string = ""`, `split_mode?: string = ""`, `model_args?: string = ""`, `tensor_type_rules?: string = ""`, `attn_type?: string = "auto"`, `flash_attn_mode?: string = "auto"`, `conv_direct_mode?: string = "auto"`, `sage_attn?: bool = false`, `linear_type?: string = "auto"` | `ip_adapter` |
 | `ip_adapter::project` | `adapter: ip_adapter`, `embedding: tensor` | `tensor` |
+| `kandinsky_s2v::lite_distill` | `dit: string`, `vae: string`, `omni: string`, `tokenizer: string`, `clip: string`, `image: tensor`, `samples: tensor`, `sample_rate: int`, `prompt: string`, `seed?: int = 42`, `width?: int = 512`, `height?: int = 512` | `tensor` |
+| `kandinsky_s2v::pro_distill` | `dit: string`, `vae: string`, `omni: string`, `tokenizer: string`, `clip: string`, `image: tensor`, `samples: tensor`, `sample_rate: int`, `prompt: string`, `seed?: int = 42`, `width?: int = 512`, `height?: int = 512` | `tensor` |
 | `latent_shape` | `vae: vae`, `width: int`, `height: int`, `batch?: int = 1`, `frames?: int` | `tensor` |
 | `list::concat` | `first: list<any>`, `second: list<any>` | `list<any>` |
 | `list::replace` | `items: list<any>`, `index: int`, `value: any` | `list<any>` |

@@ -1,5 +1,14 @@
 set(TARGET sd-cli)
 
+get_filename_component(KANDINSKY_DGL "${CMAKE_CURRENT_SOURCE_DIR}/../../dgl-templates/kandinsky_s2v/lite-distill.dgl" ABSOLUTE)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KANDINSKY_DGL}")
+file(READ "${KANDINSKY_DGL}" KANDINSKY_SOURCE)
+get_filename_component(KANDINSKY_PRO_DGL "${CMAKE_CURRENT_SOURCE_DIR}/../../dgl-templates/kandinsky_s2v/pro-distill.dgl" ABSOLUTE)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KANDINSKY_PRO_DGL}")
+file(READ "${KANDINSKY_PRO_DGL}" KANDINSKY_PRO_SOURCE)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kandinsky_s2v_script.h"
+    CONTENT "#pragma once\ninline constexpr char kandinsky_s2v_source[] = R\"SD_DGL(${KANDINSKY_SOURCE})SD_DGL\";\ninline constexpr char kandinsky_pro_source[] = R\"SD_DGL(${KANDINSKY_PRO_SOURCE})SD_DGL\";\n")
+
 add_executable(${TARGET}
     ../common/common.cpp
     ../common/dgl_model_sources.cpp
@@ -15,6 +24,7 @@ if(APPLE)
     sd_set_macos_rpaths(${TARGET})
 endif()
 target_include_directories(${TARGET} PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/.."
 )
 install(TARGETS ${TARGET} RUNTIME)

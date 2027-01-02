@@ -461,6 +461,11 @@ if (SD_CUDA)
             CUDA_STANDARD 17
             CUDA_STANDARD_REQUIRED ON
             CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+        target_sources(${SD_LIB} PRIVATE src/model/kandinsky_s2v/inference.cu)
+        target_link_libraries(${SD_LIB} PRIVATE CUDA::cublas)
+        set_source_files_properties(src/model/kandinsky_s2v/inference.cu PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+        set_property(SOURCE src/runtime/kandinsky_s2v.cpp src/dgl/bindings/kandinsky_s2v.cpp
+                     APPEND PROPERTY COMPILE_DEFINITIONS SD_KANDINSKY_CUDA)
         if (SD_CUDA_CUTLASS_PATH)
             target_sources(${SD_LIB} PRIVATE src/core/cuda/cute_attention.cu src/core/cuda/i8_projection.cu src/core/cuda/i8_gated_residual.cu src/core/cuda/i8_gemm.cu src/core/cuda/bf16_gemm.cu)
             set_source_files_properties(src/core/cuda/cute_attention.cu src/core/cuda/i8_projection.cu src/core/cuda/i8_gated_residual.cu src/core/cuda/i8_gemm.cu src/core/cuda/bf16_gemm.cu PROPERTIES

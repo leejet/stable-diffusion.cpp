@@ -12,6 +12,7 @@
 #include "dgl/bindings/detailer.h"
 #include "dgl/bindings/detections.h"
 #include "dgl/bindings/image.h"
+#include "dgl/bindings/kandinsky_s2v.h"
 #include "dgl/bindings/latents.h"
 #include "dgl/bindings/lora.h"
 #include "dgl/bindings/media.h"
@@ -691,6 +692,14 @@ namespace sd::dgl {
              integer("fps", 1, 1000, 24), integer("spatial_scale", 1, 128, 32),
              integer("temporal_scale", 1, 128, 8), optional("causal", Kind::Boolean, true)},
             {Kind::Tensor}, execute_ltx_video_positions);
+        for (bool pro : {false, true}) {
+            registry[pro ? "kandinsky_s2v::pro_distill" : "kandinsky_s2v::lite_distill"] = make_operation(
+                {required("dit", Kind::String), required("vae", Kind::String), required("omni", Kind::String),
+                 required("tokenizer", Kind::String), required("clip", Kind::String), required("image", Kind::Tensor),
+                 required("samples", Kind::Tensor), integer("sample_rate", 1000, 384000), required("prompt", Kind::String),
+                 integer("seed", 0, INT64_MAX, 42), integer("width", 512, 768, 512), integer("height", 512, 768, 512)},
+                {Kind::Tensor}, [pro](Values& args, RunState& state) { return execute_kandinsky_s2v(args, state, pro); });
+        }
         registry["wan::s2v_audio_window"] = make_operation(
             {required("embedding", Kind::Tensor), integer("latent_frames", 1, 65536)}, {Kind::Tensor}, execute_s2v_audio_window);
         registry["encode_vision"] = make_operation(

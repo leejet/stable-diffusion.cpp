@@ -104,6 +104,7 @@ and [NumPy and safetensors files](../dgl.md#tensor-files).
 | [Wan 2.1 VACE 14B](../models/wan.md) | [Text to video](../../dgl-templates/wan/wan2-1-vace-14b-txt2video.dgl) · [Reference to video](../../dgl-templates/wan/wan2-1-vace-14b-ref2video.dgl) · [Video to video](../../dgl-templates/wan/wan2-1-vace-14b-video2video.dgl) |
 | [Wan 2.2 A14B](../models/wan.md) | [Text to video](../../dgl-templates/wan/wan2-2-t2v-a14b.dgl) · [Image to video](../../dgl-templates/wan/wan2-2-i2v-a14b.dgl) · [Single image](../../dgl-templates/wan/wan2-2-t2v-a14b-image.dgl) · [First/last frames](../../dgl-templates/wan/wan2-2-first-last-frame-a14b.dgl) |
 | [Wan 2.2 TI2V 5B](../models/wan.md) | [Text to video](../../dgl-templates/wan/wan2-2-ti2v-5b-txt2video.dgl) · [Image to video](../../dgl-templates/wan/wan2-2-ti2v-5b-img2video.dgl) |
+| [Kandinsky S2V Lite and Pro Distill](../models/kandinsky_s2v.md) | [Lite](../../dgl-templates/kandinsky_s2v/lite-distill.dgl) / [Pro](../../dgl-templates/kandinsky_s2v/pro-distill.dgl) |
 | [Wan 2.2 S2V](../models/wan.md) | [Speech to video, 14B](../../dgl-templates/wan/wan2-2-s2v-14b.dgl) |
 | [Wan 2.2 VACE Fun A14B](../models/wan.md) | [Reference to video](../../dgl-templates/wan/wan2-2-vace-fun-a14b-ref2video.dgl) |
 
