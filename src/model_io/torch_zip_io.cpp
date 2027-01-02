@@ -46,10 +46,11 @@ static bool parse_zip_data_pkl(const uint8_t* buffer,
                                zip_t* zip,
                                const std::string& dir,
                                std::vector<TensorStorage>& tensor_storages,
-                               std::string* error) {
+                               std::string* error,
+                               bool upscaler_weights_only) {
     std::vector<TensorStorage> parsed_tensors;
     std::unordered_map<std::string, uint64_t> storage_nbytes;
-    if (!parse_torch_state_dict_pickle(buffer, buffer_size, parsed_tensors, storage_nbytes, error)) {
+    if (!parse_torch_state_dict_pickle(buffer, buffer_size, parsed_tensors, storage_nbytes, error, upscaler_weights_only)) {
         if (error != nullptr && error->empty()) {
             *error = "failed to parse torch zip pickle metadata";
         }
@@ -94,7 +95,8 @@ static bool parse_zip_data_pkl(const uint8_t* buffer,
 
 bool read_torch_zip_file(const std::string& file_path,
                          std::vector<TensorStorage>& tensor_storages,
-                         std::string* error) {
+                         std::string* error,
+                         bool upscaler_weights_only) {
     zip_t* zip = zip_open(file_path.c_str(), 0, 'r');
     if (zip == nullptr) {
         set_error(error, "failed to open '" + file_path + "'");
@@ -119,7 +121,7 @@ bool read_torch_zip_file(const std::string& file_path,
             if (pkl_data == nullptr || pkl_size == 0) {
                 set_error(error, "failed to read '" + name + "' from '" + file_path + "'");
                 success = false;
-            } else if (!parse_zip_data_pkl((const uint8_t*)pkl_data, pkl_size, zip, dir, tensor_storages, error)) {
+            } else if (!parse_zip_data_pkl((const uint8_t*)pkl_data, pkl_size, zip, dir, tensor_storages, error, upscaler_weights_only)) {
                 success = false;
             }
 

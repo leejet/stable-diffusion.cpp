@@ -9,6 +9,7 @@
 bool is_torch_zip_file(const std::string& file_path);
 bool read_torch_zip_file(const std::string& file_path,
                          std::vector<TensorStorage>& tensor_storages,
-                         std::string* error = nullptr);
+                         std::string* error         = nullptr,
+                         bool upscaler_weights_only = false);
 
 #endif  // __SD_MODEL_IO_TORCH_ZIP_IO_H__

@@ -2,6 +2,7 @@
 
 #include "model/upscaler/esrgan.hpp"
 #include "model/upscaler/mosr.hpp"
+#include "model/upscaler/srvgg.hpp"
 #include "model_loader.h"
 
 namespace sd::upscaling {
@@ -9,6 +10,10 @@ namespace sd::upscaling {
         if (tensors.count("gblocks.0.weight")) {
             const auto config = MoSRConfig::detect_from_weights(tensors);
             return config.is_valid() ? Description{Architecture::MoSR, config.scale} : Description{};
+        }
+        if (tensors.count("body.0.weight")) {
+            const auto config = SRVGGConfig::detect_from_weights(tensors);
+            return config.is_valid() ? Description{Architecture::SRVGG, config.scale} : Description{};
         }
         const auto first = tensors.find("conv_first.weight");
         const auto last  = tensors.find("conv_last.weight");
