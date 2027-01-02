@@ -43,7 +43,7 @@ fn main({{inputs}}) {
     mask_conditioned = mask_first
 {% endif %}
 {% endif %}
-{% if flags.decode_audio %}
+{% if flags.load_audio_vae %}
     audio_vae = load_audio_vae(audio_vae_path{{audio_vae_options}})
     audio_shape = audio_latent_shape(audio_vae, frames = frames, fps = fps)
 {% else %}

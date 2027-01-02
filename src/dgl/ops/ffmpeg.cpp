@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 
@@ -74,6 +75,12 @@ namespace sd::dgl::ops {
             std::ofstream file(path_, std::ios::binary);
             if (!file || !file.write(text.data(), std::streamsize(text.size())) || (file.close(), !file))
                 throw std::runtime_error("cannot write FFmpeg temporary input");
+        }
+
+        void write_bytes(const std::vector<uint8_t>& data) const {
+            std::ofstream file(path_, std::ios::binary);
+            if (!file || !file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size())) || (file.close(), !file))
+                throw std::runtime_error("cannot write FFmpeg temporary binary input");
         }
 
         void write(MediaInput& input) const {
@@ -247,7 +254,98 @@ namespace sd::dgl::ops {
     }
 
     std::vector<uint8_t> encode_video_with_ffmpeg(const sd_tensor_t& frames, const VideoSaveOptions& options, const std::string& format, const std::filesystem::path* path) {
-        const bool audio = options.audio.samples && options.audio.samples->bytes;
+        if (!ffmpeg_available(true))
+            throw UnsupportedMedia("video output format '" + format + "' requires FFmpeg");
+
+        const bool has_audio = options.audio.samples && options.audio.samples->bytes;
+        const auto crf       = std::to_string(40 - options.quality * 22 / 100);
+        // By default FFmpeg converts RGB with BT.601 and leaves the stream unlabeled, so players guess the colors.
+        const std::string colors = "scale=out_color_matrix=bt709:out_range=tv,setparams=range=tv:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709";
+
+        // Fast path for MP4: pipe raw contiguous RGB24 frames directly to FFmpeg, skipping the
+        // intermediate BGR24 AVI allocation + memcpy (~200-350 MB saved on 5s 480p-720p videos).
+        if (format == "mp4" && frames.type == SD_TENSOR_U8 && frames.shape().size() == 4 && frames.shape()[0] == 3 && frames.bytes > 0) {
+            validate_video_frames(frames);
+            const auto width       = int64_t(frames.shape()[1]);
+            const auto height      = int64_t(frames.shape()[2]);
+            const auto frame_count = size_t(frames.shape()[3]);
+            const auto expected    = size_t(3) * size_t(width) * size_t(height) * frame_count;
+            if (frames.bytes == expected) {
+                const auto divisor = std::gcd(options.fps_num, options.fps_den);
+                const auto fps_num = options.fps_num / divisor;
+                const auto fps_den = options.fps_den / divisor;
+                const std::string fps_str = fps_den == 1 ? std::to_string(fps_num) : (std::to_string(fps_num) + "/" + std::to_string(fps_den));
+
+                auto args = ffmpeg_args();
+                args.insert(args.end(), {
+                    "-f", "rawvideo",
+                    "-pixel_format", "rgb24",
+                    "-video_size", std::to_string(width) + "x" + std::to_string(height),
+                    "-framerate", fps_str,
+                    "-i", "pipe:0",
+                });
+
+                int next_input = 1;
+                int audio_idx  = -1;
+                std::optional<TemporaryMediaInput> audio_tmp;
+                if (has_audio) {
+                    auto view = audio_view(*options.audio.samples, options.audio.sample_rate);
+                    if (options.trim_audio && view.data) {
+                        // Trim only the audio track to video duration (never truncate video if audio is shorter),
+                        // matching write_avi's overflow-safe check.
+                        const auto duration  = uint64_t(frame_count) * uint64_t(fps_den);
+                        const auto track_end = view.sample_count * uint64_t(fps_num);
+                        if (duration <= (track_end - 1) / view.sample_rate)
+                            view.sample_count = duration * view.sample_rate / uint64_t(fps_num);
+                    }
+                    if (view.data && view.sample_count > 0) {
+                        audio_tmp.emplace("audio.f32");
+                        audio_tmp->write_bytes(encode_pcm_audio(view, false, 0, view.sample_count));
+                        args.insert(args.end(), {
+                            "-f", "f32le",
+                            "-ar", std::to_string(view.sample_rate),
+                            "-ac", std::to_string(view.channels),
+                            "-i", audio_tmp->path(),
+                        });
+                        audio_idx = next_input++;
+                    }
+                }
+
+                std::optional<TemporaryMediaInput> metadata;
+                if (!options.metadata.empty()) {
+                    metadata.emplace("metadata.txt");
+                    metadata->write(ffmetadata("dgl", options.metadata));
+                    args.insert(args.end(), {"-f", "ffmetadata", "-i", metadata->path(), "-map_metadata", std::to_string(next_input)});
+                    next_input++;
+                }
+
+                args.insert(args.end(), {"-map", "0:v:0"});
+                if (audio_idx >= 0)
+                    args.insert(args.end(), {"-map", std::to_string(audio_idx) + ":a:0"});
+
+                // FFmpeg before 4.4 does not pass the labels from the filter to the encoder.
+                args.insert(args.end(), {"-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "tv"});
+                const std::string vf = ((width % 2) != 0 || (height % 2) != 0)
+                                           ? ("pad=ceil(iw/2)*2:ceil(ih/2)*2," + colors)
+                                           : colors;
+                args.insert(args.end(), {"-c:v", "libx264", "-preset", "superfast", "-crf", crf, "-vf", vf, "-pix_fmt", "yuv420p"});
+                if (audio_idx >= 0)
+                    args.insert(args.end(), {"-c:a", "aac"});
+                args.insert(args.end(), {"-movflags", path ? "+faststart+use_metadata_tags" : "+frag_keyframe+empty_moov+default_base_moof+use_metadata_tags"});
+                args.insert(args.end(), {"-f", "mp4"});
+                if (path)
+                    args.insert(args.end(), {"-y", std::filesystem::absolute(*path)});
+                else
+                    args.emplace_back("pipe:1");
+
+                auto converted = run_ffmpeg_raw(args, static_cast<const uint8_t*>(frames.data()), frames.bytes, media_decode_limit);
+                if (!converted.available)
+                    throw UnsupportedMedia("video output format 'mp4' requires FFmpeg");
+                return std::move(converted.bytes);
+            }
+        }
+
+        const bool audio = has_audio;
         auto args        = ffmpeg_args();
         args.insert(args.end(), {"-f", "avi", "-i", "pipe:0"});
         // The AVI tag name would carry over; pass the source under its own key.
@@ -260,13 +358,10 @@ namespace sd::dgl::ops {
         args.insert(args.end(), {"-map", "0:v:0"});
         if (audio)
             args.insert(args.end(), {"-map", "0:a:0?"});
-        const auto crf = std::to_string(40 - options.quality * 22 / 100);
-        // By default FFmpeg converts RGB with BT.601 and leaves the stream unlabeled, so players guess the colors.
-        const std::string colors = "scale=out_color_matrix=bt709:out_range=tv,setparams=range=tv:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709";
         // FFmpeg before 4.4 does not pass the labels from the filter to the encoder.
         args.insert(args.end(), {"-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "tv"});
         if (format == "mp4") {
-            args.insert(args.end(), {"-c:v", "libx264", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2," + colors, "-pix_fmt", "yuv420p"});
+            args.insert(args.end(), {"-c:v", "libx264", "-preset", "superfast", "-crf", crf, "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2," + colors, "-pix_fmt", "yuv420p"});
             if (audio)
                 args.insert(args.end(), {"-c:a", "aac"});
             args.insert(args.end(), {"-movflags", path ? "+faststart+use_metadata_tags" : "+frag_keyframe+empty_moov+default_base_moof+use_metadata_tags"});
@@ -277,8 +372,6 @@ namespace sd::dgl::ops {
         } else {
             throw UnsupportedMedia("unsupported video output format '" + format + "'");
         }
-        if (!ffmpeg_available(true))
-            throw UnsupportedMedia("video output format '" + format + "' requires FFmpeg");
         args.insert(args.end(), {"-f", format});
         if (path)
             args.insert(args.end(), {"-y", std::filesystem::absolute(*path)});

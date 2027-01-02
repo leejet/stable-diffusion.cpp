@@ -21,7 +21,7 @@ fn main({{inputs}}) {
 {% if flags.last %}
     last_frame_pixels = tensor::unsqueeze(image::to_f32(fit_canvas(last_frame, width, height, mode = "nearest"), channels = 3), axis = 2)
 {% endif %}
-{% if flags.decode_audio %}
+{% if flags.load_audio_vae %}
     audio_vae = load_audio_vae(audio_vae_path{{audio_vae_options}})
     audio_shape = audio_latent_shape(audio_vae, frames = frames, fps = fps)
 {% else %}

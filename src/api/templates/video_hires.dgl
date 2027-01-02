@@ -19,7 +19,7 @@
     hires_width = hires_video_shape[0] * hires_vae_scale
     hires_height = hires_video_shape[1] * hires_vae_scale
     hires_frames = (hires_video_shape[2] - 1) * 8 + 1
-{% if flags.decode_audio %}
+{% if flags.load_audio_vae %}
     hires_audio_shape = audio_latent_shape(audio_vae, frames = hires_frames, fps = fps)
 {% else %}
     hires_audio_shape = [16, math::ceil(hires_frames * 25 / fps), 8, 1]
