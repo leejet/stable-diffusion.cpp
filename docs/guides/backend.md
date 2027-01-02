@@ -412,9 +412,9 @@ unknown HIP architectures, are benchmarked.
 
 The probe compares ordinary and flash attention through the same attention
 builder used by models, including layout conversion and F16 conversion. It uses
-two small self-attention graphs (512 tokens with head size 64, and 1024 tokens
-with head size 128, both with four heads), checks their outputs, warms up each
-path, then alternates five synchronized measurements. Flash attention is enabled
+three small self-attention graphs (512 tokens with head size 64, and 1024 tokens
+with head sizes 128 and 80, all with four heads), checks their outputs, warms up
+each path, then alternates five synchronized measurements. Flash attention is enabled
 when the sum of its median times is at least 5% lower. These representative
 shapes are a startup heuristic, not a guarantee for every model or resolution.
 Allocation/execution failures and inconclusive probes select `off`. Timing stops
@@ -439,6 +439,12 @@ shapes and unrecognized layouts use the normal backend path. Use
 `-v` to see the detected layout. Set `SD_VULKAN_DISABLE_CM1_ATTN=1` before
 startup to skip this kernel and its layout check while keeping flash attention
 available.
+
+AMD Vulkan devices without cooperative matrices, such as RDNA1 and RDNA2, use
+an optimized kernel for flash attention with head sizes 64, 128 and 256 and at
+least 48 query tokens (24 with head size 256). It supports additive FP16 masks
+and batch sizes above one. Set `SD_VULKAN_DISABLE_TILE_ATTN=1` before startup to
+use the normal backend path instead.
 
 Library callers set the `attn_type` context-option key with `sd_opt_set_string()`
 to the same string, for example `"int8"` or `"auto,diffusion=sage,te=off"`; the

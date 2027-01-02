@@ -962,6 +962,22 @@ order. The probability exchange restores token order before multiplication
 by V. Masked inputs and devices without the required Wave64 layout or
 shared memory keep the Wave32 kernel.
 
+AMD devices without cooperative matrices, such as RDNA1 and RDNA2, use a
+tiled kernel for attention with 64, 128 or 256 channels per head, with or
+without an additive mask. A workgroup computes 64 query rows of one head, or
+32 rows at 256 channels, and passes K and V through shared memory in tiles of
+64 keys, so both are read once for all rows. Every multiply-add works on a
+pair of FP16 values. An FP16 sum covers at most 16 products for the scores and
+64 for the output, everything beyond is added in FP32. The weights of a tile are
+normalized before they multiply V, so its output cannot overflow for any finite
+V. Values of V below about 0.001 lose precision instead. The scores stay divided
+by 16 until the softmax, which keeps their sums in range up to scores of about
+700,000. Scaled queries below about 0.0007 lose precision, which only changes the
+scores when values of K are in the thousands. The kernel requires FP16, Wave32
+with full subgroups and shuffles, and 32 KiB of shared memory. Other head sizes,
+attention with fewer than 48 queries, 24 at 256 channels, and attention with
+sinks, K/V row lists or a bias keep the native shader.
+
 The AMD INT8 CM1 kernel uses 128×128 projection tiles by default.
 Devices supporting Wave32 can use a 64×64 tile with two waves for
 fewer than 128 rows or widths divisible by 64 but not by 128. The shared shader uses the subgroup
