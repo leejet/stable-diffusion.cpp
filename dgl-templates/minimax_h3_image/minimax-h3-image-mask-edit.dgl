@@ -1,0 +1,201 @@
+# version: 0.0.0
+# Honest-mask editing for MiniMax-H3-Image.
+#
+# The H3-Image edit pipeline is reference-only: the whole photo is re-rendered
+# from pure noise with the source image as conditioning (PDD, 6 steps). To keep
+# everything outside an edited region pixel-perfect, this template blends the
+# full-frame edit with the original through a feathered input mask:
+#   white = keep the edit, black = keep the original (bit-exact outside the mask).
+#
+#   Stage 1: full-frame H3-Image edit (source as reference, pure noise start);
+#   Stage 2: mask blend (mask resized to the canvas with nearest, then blurred;
+#             provide a single-channel grayscale mask);
+#   Stage 3 (run_kisr = true): optional Kandinsky-ImageSR-2.0 x1 detail polish.
+#
+# IMPORTANT: dilate the mask with a margin before submitting it. The model
+# re-renders freely inside the masked region, and the regeneration typically
+# extends beyond the drawn area, so a tight mask leaves pieces of the old
+# content around the edited zone.
+#
+# The width/height must be multiples of 32 within the 4-20 MP working range of
+# the model (e.g. 3072 x 2048); the input photo and mask can have any size.
+
+var {
+    model_path = "models/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors"  # @input select-model: diffusion_model, DiT (https://huggingface.co/Comfy-Org/MiniMax-H3-Image)
+    text_path  = "models/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"  # @input select-model: llm, MiniMax H3 text encoder (https://huggingface.co/leejet/MiniMax-H3-GGUF)
+    vae_path   = "models/vae/minimax_h3_image_vae_fp16.safetensors"  # @input select-model: vae, H3-Image 2D VAE (https://huggingface.co/Comfy-Org/MiniMax-H3-Image)
+
+    kisr_path  = "models/diffusion_models/Kandinsky-ImageSR-2.0-x1-Q8_0.gguf"  # @input select-model: diffusion_model, optional detailer (https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0)
+    kisr_vae   = "models/vae/ae.sft"  # @input select-model: vae, FLUX VAE for the optional detailer
+
+    input_path  = "input/photo.png"  # @input image
+    mask_path   = "input/mask.png"   # @input image: white = edit, black = keep (dilate with a margin!)
+    output_path = "output/minimax-h3-image-mask-edit_%05d.png"  # @output
+    prompt      = "Edit <Picture 1>. "  # @input textarea
+
+    width  = 3072
+    height = 2048
+    seed   = 42
+    rng_type = "cpu"
+    method   = "euler"
+    mask_blur = 8
+    run_kisr = false
+    kisr_creativity = 2
+    custom_sigmas = [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132, 0.0]
+}
+
+fn h3_image_reference_noise(latent, seed) {
+    shape = tensor::shape(latent)
+    patches = tensor::zeros([2, 2, shape[-2], math::floor(shape[0] / 2), math::floor(shape[1] / 2)])
+    rng = make_rng("cpu", seed = seed)
+    noise = tensor::reshape(tensor::permute(tensor::randn_like(patches, rng = rng), [0, 3, 1, 4, 2]), shape)
+    return tensor::lerp(latent, noise, 0.001)
+}
+
+fn align_side(pixels) {
+    units = pixels / 32
+    rounded = math::ceil((units - 0.5) / 2) + math::floor((units + 0.5) / 2)
+    return -math::min(-1, -rounded) * 32
+}
+
+fn prepare_reference(original, max_short_edge) {
+    shape = tensor::shape(original)
+    short = math::min(shape[0], shape[1])
+    scale = math::min(max_short_edge, -math::min(-1024, -short)) / short
+    size = [align_side(shape[0] * scale), align_side(shape[1] * scale)]
+    return tensor::interpolate(original, size = size, mode = "lanczos")
+}
+
+fn encode_reference(pixels, vae, rng, seed) {
+    raw = vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = rng, tiling = tiling()))
+    return h3_image_reference_noise(raw, seed)
+}
+
+fn image_block(index) {
+    return {kind = "image", video = index}
+}
+
+# --- Kandinsky-ImageSR-2.0 (4B), x1, из dgl-templates/kandinsky_imagesr/upscale.dgl ---
+
+fn calibrated_timestep(factor, level) {
+    x1 = tensor::vector([0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.10, 0.118])
+    x2 = tensor::vector([0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.30])
+    x4 = tensor::vector([0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38])
+    levels = [x1, x2, tensor::vector([]), x4][factor - 1]
+    return tensor::index_select(levels, axis = 0, indices = [level])[0]
+}
+
+fn double_angle(weight, step) {
+    return tensor::mul(weight, tensor::affine(weight, scale = -4, offset = 4))
+}
+
+fn hann_window() {
+    angle = tensor::mul(tensor::cast(tensor::arange(0, 1024), "f32"), 3.141592653589793 / 32768)
+    squared = tensor::mul(angle, angle)
+    sine = tensor::mul(angle, tensor::add(1, tensor::mul(squared, tensor::affine(squared, scale = 1 / 120, offset = -1 / 6))))
+    return fold([0, 1, 2, 3, 4], tensor::mul(sine, sine), process = double_angle)
+}
+
+fn boundary_window(window, index, count) {
+    left = tensor::full([512], 1 - math::min(1, index))
+    right = tensor::full([512], 1 - math::min(1, count - index - 1))
+    return tensor::maximum(window, tensor::concat([left, right], axis = 0))
+}
+
+fn pad_indices(length, tile) {
+    padded = length + tile - math::min(length, tile)
+    indices = tensor::cast(tensor::arange(0, padded), "f64")
+    return tensor::cast(tensor::clamp(indices, 0, length - 1), "i64")
+}
+
+fn upscale_tile(state, index, pixels, geometry, predict, vae, rng, sigmas, window) {
+    cols = geometry.cols
+    row = math::floor(index / cols)
+    col = index - row * cols
+    side = geometry.side
+    left = math::min(col * geometry.stride, geometry.width - side)
+    top = math::min(row * geometry.stride, geometry.height - side)
+    tile = tensor::crop(pixels, axes = [0, 1], start = [left, top], size = [side, side])
+    enlarged = tensor::clamp(tensor::interpolate(tile, [1024, 1024], mode = "bicubic"), 0, 1)
+    encoded = vae_encode(vae, enlarged, rng = rng, posterior = "mode")
+    latent = tensor::mul(encoded, 0.3611)
+    restored = sample(latent, sigmas, predict = predict, method = "euler", rng = rng)
+    decoded = vae_decode(vae, tensor::div(restored, 0.3611), dtype = "f32")
+    wx = boundary_window(window, col, cols)
+    wy = boundary_window(window, row, geometry.rows)
+    weight = tensor::mul(wx, tensor::reshape(wy, [1, 1024]))
+    x = left * geometry.factor
+    y = top * geometry.factor
+    pad = [x, geometry.width * geometry.factor - x - 1024, y, geometry.height * geometry.factor - y - 1024]
+    return {
+        pixels = tensor::add(state.pixels, tensor::pad(tensor::mul(decoded, weight), pad)),
+        weights = tensor::add(state.weights, tensor::pad(weight, pad))
+    }
+}
+
+fn kisr_enhance(pixels, dit, vae, rng, creativity) {
+    timestep = calibrated_timestep(1, creativity)
+    input = image::to_f32(pixels, channels = 3)
+    kshape = tensor::shape(input)
+    side = 1024
+    stride = 768
+    padded_x = tensor::index_select(input, axis = 0, indices = pad_indices(kshape[0], side))
+    padded = tensor::index_select(padded_x, axis = 1, indices = pad_indices(kshape[1], side))
+    pshape = tensor::shape(padded)
+    kwidth = pshape[0]
+    kheight = pshape[1]
+    cols = 1 + math::ceil_div(kwidth - side, stride)
+    rows = 1 + math::ceil_div(kheight - side, stride)
+    geometry = {width = kwidth, height = kheight, cols = cols, rows = rows, side = side, stride = stride, factor = 1}
+    initial = {pixels = tensor::zeros([kwidth, kheight, 3, 1]), weights = tensor::zeros([kwidth, kheight])}
+    tiles = tensor::to_list(tensor::arange(0, cols * rows))
+    predict = predictor(dit, {})
+    sigmas = tensor::vector([timestep, 0.0])
+    window = hann_window()
+    accum = fold(tiles, initial, process = upscale_tile, pixels = padded, geometry = geometry, predict = predict, vae = vae, rng = rng, sigmas = sigmas, window = window)
+    cropped = tensor::crop(tensor::div(accum.pixels, accum.weights), axes = [0, 1], start = [0, 0], size = [kshape[0], kshape[1]])
+    return image::to_u8(cropped)
+}
+
+fn main() {
+    canvas = image::to_f32(image::load(input_path), channels = 3)
+    base_model = load_dit(model_path, family = "minimax_h3_image", attn_type = "flash", params_backend = "cpu")
+    text = load_text_encoder(text_path, family = "minimax_h3_image", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "minimax_h3_image", params_backend = "cpu")
+
+    encode_rng = make_rng(rng_type, seed = seed)
+    image_base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    base = tensor::unsqueeze(image_base, axis = 2)
+
+    reference_pixels = [prepare_reference(canvas, max_short_edge = 2048)]
+    reference_latents = [encode_reference(reference_pixels[0], vae, encode_rng, seed)]
+    reference_blocks = [image_block(0)]
+
+    vision_pixels = [prepare_reference(canvas, max_short_edge = 1024)]
+    condition = encode_prompt(text, prompt, width = width, height = height, media = vision_pixels)
+    predict = predictor(base_model, condition, video_sigma_shift = 1, reference_blocks = reference_blocks, ref_latents = reference_latents, ref_index_mode = "increase")
+
+    sigmas = tensor::vector(custom_sigmas, dtype = "f32")
+    rng = make_rng(rng_type, seed = seed)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = method, rng = rng)
+    gen = vae_decode(vae, dit_to_vae_latents(vae, latent), tiling = tiling())
+
+    original = tensor::interpolate(canvas, size = [width, height], mode = "lanczos")
+    edit = image::to_f32(gen, channels = 3)
+    mask = image::to_f32(image::load(mask_path), channels = 1)
+    mask_sized = tensor::interpolate(mask, size = [width, height], mode = "nearest")
+    mask_blurred = tensor::gaussian_blur(mask_sized, sigma = mask_blur, radius = math::ceil(mask_blur * 2.5), axes = [0, 1])
+    edit_u8 = image::to_u8(edit)
+    enhanced_u8 = if run_kisr {
+        kisr_enhance(edit_u8, load_dit(kisr_path, attn_type = "flash"), load_vae(kisr_vae, family = "flux"), make_rng(rng_type, seed = seed), kisr_creativity)
+    } else {
+        edit_u8
+    }
+    enhanced = image::to_f32(enhanced_u8, channels = 3)
+    blend = tensor::lerp(original, enhanced, mask_blurred)
+    result = image::to_u8(blend)
+
+    output = result    saved = image::save(output_path, output)
+    return {output_path = saved}
+}

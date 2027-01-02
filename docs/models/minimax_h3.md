@@ -237,6 +237,23 @@ upscaler = load_latent_upscaler("minimax_h3_latent_upscaler_3d_conv_v1_bf16.safe
 bigger = upscale_latent(upscaler, draft_av.video, width = 76, height = 42)
 ```
 
+#### REGEN 2K detailing (draft -> latent upscale -> IC refine)
+
+The [REGEN 2K](../../dgl-templates/minimax_h3/minimax-h3-regen-2k.dgl) template
+reproduces the official Open-H3-Regenerate-2K path A on a single Ref2VA
+checkpoint:
+
+1. a draft clip is generated as plain T2VA (no LoRA);
+2. the draft latent is upscaled with the H3 latent upscaler (LBH 3D conv);
+3. the upscaled latent is refined with the IC LoRA plus the HyperFlow 8-step
+   LoRA (up3 schedule: 3 euler steps from sigma 0.834942), using the decoded
+   draft as a video reference.
+
+The IC and HyperFlow LoRAs are published in diffusers layout; sd.cpp expects
+fused qkv weights, swapped fc1 halves and per-tensor alpha equal to the rank.
+Preprocess both LoRAs (comfyui-style `diffusion_model.blocks.N.*` names) before
+use. The frame count must follow the 5+17k grid (e.g. 39 = 5 + 17*2).
+
 ### Legacy CLI
 
 CLI examples use the [shared path and shell conventions](README.md#example-conventions).
