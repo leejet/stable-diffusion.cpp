@@ -33,12 +33,15 @@ namespace sd_cuda::sage {
     // FP32 or FP16 [head_dim][len][heads][batch] with element strides for the token, head and
     // batch dimensions; channels are contiguous.
     struct Input {
-        const void* data = nullptr;
-        bool f16         = false;
-        int64_t token    = 0;
-        int64_t head     = 0;
-        int64_t batch    = 0;
-        const int* order = nullptr;
+        const void* data    = nullptr;
+        bool f16            = false;
+        int64_t token       = 0;
+        int64_t head        = 0;
+        int64_t batch       = 0;
+        const int* order    = nullptr;
+        const float* prefix = nullptr;
+        int prefix_tokens   = 0;
+        int prefix_head     = 0;
     };
 
     // q, k and v are read in place. head_dim is the real head dimension; the kernels zero-pad
@@ -68,7 +71,7 @@ namespace sd_cuda::sage {
         float v_scale             = 1.0f;
         bool query_quantized      = false;
         bool key_quantized        = false;
-        int value_groups          = 1;
+        int kv_groups             = 1;
     };
 
     inline int pad_to(int value, int multiple) {
@@ -178,6 +181,18 @@ namespace sd_cuda::sage {
         return t.f16 ? __half2float(static_cast<const half*>(t.data)[offset]) : static_cast<const float*>(t.data)[offset];
     }
 
+    // Both parts have the same token stride. The head stride can differ when tokens
+    // are contiguous within each head. Split inputs have a single batch.
+    template <bool Split>
+    static __device__ __forceinline__ float load_kv(const Input& in, int plane, size_t base, int token, int channel) {
+        if constexpr (Split) {
+            if (token < in.prefix_tokens)
+                return in.prefix[plane * in.prefix_head + token * int(in.token) + channel];
+            return static_cast<const float*>(in.data)[base + (token - in.prefix_tokens) * int(in.token) + channel];
+        }
+        return load(in, base + size_t(token) * in.token + channel);
+    }
+
     template <bool REORDER>
     static __device__ __forceinline__ int input_token(const Input& input, int plane, int length, int token) {
         if constexpr (REORDER)
@@ -261,7 +276,7 @@ namespace sd_cuda::sage {
     // blockIdx.z 0 reduces K to its channel mean; 1 reduces V to the per-channel INT8 mean and
     // scale of V - mean, or the FP8 scale of V. Each block covers one token chunk of a plane
     // and the last block of the plane combines the chunk partials in a fixed order.
-    template <int D, bool ValueOnly = false>
+    template <int D, bool ValueOnly = false, bool Split = false>
     static __global__ void __launch_bounds__(256) sage_kv_stats(const StatsArgs a) {
         constexpr int ROWS = 256 / D;
         const bool value   = ValueOnly || blockIdx.z == 1;
@@ -275,14 +290,14 @@ namespace sd_cuda::sage {
         const int end      = min(a.length, begin + per);
         float sum = 0.0f, lo = INFINITY, hi = -INFINITY;
         if (channel < a.head_dim) {
-            const size_t base = plane_offset(in, a.heads, plane) + channel;
+            const size_t base = plane_offset(in, a.heads, plane);
             int token         = begin + row;
             // Batches of independent loads keep enough reads in flight.
             for (; token + 7 * ROWS < end; token += 8 * ROWS) {
                 float x[8];
 #pragma unroll
                 for (int j = 0; j < 8; ++j)
-                    x[j] = load(in, base + size_t(token + j * ROWS) * in.token);
+                    x[j] = load_kv<Split>(in, plane, base, token + j * ROWS, channel);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     sum += x[j];
@@ -291,7 +306,7 @@ namespace sd_cuda::sage {
                 }
             }
             for (; token < end; token += ROWS) {
-                const float x = load(in, base + size_t(token) * in.token);
+                const float x = load_kv<Split>(in, plane, base, token, channel);
                 sum += x;
                 lo = fminf(lo, x);
                 hi = fmaxf(hi, x);
@@ -312,7 +327,9 @@ namespace sd_cuda::sage {
             }
         }
         if (chunks > 1) {
-            float* partial = a.partial + ((size_t(blockIdx.z) * gridDim.y + plane) * chunks + blockIdx.x) * 3 * D + channel;
+            // Split K/V have one batch. Each group owns a slice of both counter arrays.
+            const int slot = blockIdx.z * (Split ? a.heads : gridDim.y) + plane;
+            float* partial = a.partial + (size_t(slot) * chunks + blockIdx.x) * 3 * D + channel;
             if (row == 0) {
                 partial[0]     = sum;
                 partial[D]     = lo;
@@ -322,7 +339,7 @@ namespace sd_cuda::sage {
             __shared__ bool last;
             __syncthreads();
             if (threadIdx.x == 0)
-                last = atomicAdd(&a.counters[blockIdx.z * gridDim.y + plane], 1u) == uint32_t(chunks - 1);
+                last = atomicAdd(&a.counters[slot], 1u) == uint32_t(chunks - 1);
             __syncthreads();
             if (!last)
                 return;
@@ -423,7 +440,7 @@ namespace sd_cuda::sage {
 
     // Four per-thread groups of 16 keys per 64-key tile after K smoothing; two warps share a
     // group and combine their maxima through shared memory.
-    template <int D, bool ROTATE, bool REORDER>
+    template <int D, bool ROTATE, bool REORDER, bool Split>
     static __device__ __forceinline__ void sage_quantize_key(const QuantArgs& a, int plane, int block) {
         constexpr int VALUES = D / 4;
         const int warp       = threadIdx.x / 32;
@@ -438,7 +455,7 @@ namespace sd_cuda::sage {
             const int channel = index % D;
             const int row     = warp % 2 * 8 + index / D;
             const int token   = block * 64 + row / 2 * 8 + group * 2 + row % 2;
-            values[i]         = token < a.lk && channel < a.head_dim ? load(a.k, base + size_t(input_token<REORDER>(a.k, plane, a.lk, token)) * a.k.token + channel) - mean[channel] : 0.0f;
+            values[i]         = token < a.lk && channel < a.head_dim ? load_kv<Split>(a.k, plane, base, input_token<REORDER>(a.k, plane, a.lk, token), channel) - mean[channel] : 0.0f;
         }
         if constexpr (ROTATE) {
 #pragma unroll
@@ -472,7 +489,7 @@ namespace sd_cuda::sage {
 
     // V [plane][head_dim][padded_kv] in the permuted, transposed token order that the 8-bit
     // MMA consumes: INT8 of V - mean, or FP8 E4M3.
-    template <int D, ValueQuant VALUE, bool REORDER>
+    template <int D, ValueQuant VALUE, bool REORDER, bool Split>
     static __device__ __forceinline__ void sage_quantize_value(const QuantArgs& a, int plane, int block) {
         __shared__ uint8_t tile[32][D + 4];
         const int first    = block * 32;
@@ -485,7 +502,7 @@ namespace sd_cuda::sage {
             const int channel = i % D;
             float value       = 0.0f;
             if (token < a.lk && channel < a.head_dim) {
-                value = load(a.v, base + size_t(input_token<REORDER>(a.v, plane, a.lk, token)) * a.v.token + channel);
+                value = load_kv<Split>(a.v, plane, base, input_token<REORDER>(a.v, plane, a.lk, token), channel);
                 if constexpr (VALUE == ValueQuant::Int8)
                     value -= mean[channel];
                 value /= scale[channel];
@@ -504,22 +521,22 @@ namespace sd_cuda::sage {
             out[size_t(i / 32) * a.padded_kv + first + i % 32] = tile[i % 32][i / 32];
     }
 
-    // Quantizes Q, K and V in one launch; blocks are laid out as all Q blocks, then K, then V.
-    template <int D, bool ROTATE, ValueQuant VALUE, bool REORDER>
+    // Consume split K/V while the statistics pass is still hot in L2, before streaming Q.
+    template <int D, bool ROTATE, ValueQuant VALUE, bool REORDER, bool Split = false>
     static __global__ void __launch_bounds__(256) sage_quantize_qkv(const QuantArgs a) {
-        int block = blockIdx.x;
+        int block = Split ? gridDim.x - 1 - blockIdx.x : blockIdx.x;
         if (block < a.q_blocks * a.q_planes) {
             sage_quantize_query<D, ROTATE, REORDER>(a, block / a.q_blocks, block % a.q_blocks);
             return;
         }
         block -= a.q_blocks * a.q_planes;
         if (block < a.k_blocks * a.kv_planes) {
-            sage_quantize_key<D, ROTATE, REORDER>(a, block / a.k_blocks, block % a.k_blocks);
+            sage_quantize_key<D, ROTATE, REORDER, Split>(a, a.first_plane + block / a.k_blocks, block % a.k_blocks);
             return;
         }
         if constexpr (VALUE != ValueQuant::None) {
             block -= a.k_blocks * a.kv_planes;
-            sage_quantize_value<D, VALUE, REORDER>(a, a.first_plane + block / a.v_blocks, block % a.v_blocks);
+            sage_quantize_value<D, VALUE, REORDER, Split>(a, a.first_plane + block / a.v_blocks, block % a.v_blocks);
         }
     }
 
@@ -653,6 +670,8 @@ namespace sd_cuda::sage {
                                 b.k_mean, b.v_mean, b.v_scale, value, fp8_max, first};
         if (p.key_quantized)
             sage_kv_stats<D, true><<<dim3(chunks, count ? count : kv_planes), 256, 0, stream>>>(args);
+        else if (p.k.prefix)
+            sage_kv_stats<D, false, true><<<dim3(chunks, count ? count : kv_planes, tensors), 256, 0, stream>>>(args);
         else
             sage_kv_stats<D><<<dim3(chunks, kv_planes, tensors), 256, 0, stream>>>(args);
     }
@@ -673,7 +692,7 @@ namespace sd_cuda::sage {
         args.q_blocks    = pad_to(p.lq, 128) / 32;
         args.k_blocks    = p.key_quantized ? 0 : padded / 64;
         args.v_blocks    = padded / 32;
-        args.q_planes    = p.query_quantized ? 0 : p.hq * p.batch;
+        args.q_planes    = p.query_quantized || first != 0 ? 0 : p.hq * p.batch;
         args.kv_planes   = count ? count : p.hk * p.batch;
         args.first_plane = first;
         args.q_out       = b.q;
@@ -686,21 +705,28 @@ namespace sd_cuda::sage {
         args.v_mean      = b.v_mean;
         const int blocks = args.q_blocks * args.q_planes + args.k_blocks * args.kv_planes +
                            (VALUE == ValueQuant::None ? 0 : args.v_blocks * args.kv_planes);
+        if constexpr (VALUE == ValueQuant::Fp8) {
+            if (p.k.prefix) {
+                sage_quantize_qkv<D, ROTATE, VALUE, REORDER, true><<<blocks, 256, 0, stream>>>(args);
+                return;
+            }
+        }
         sage_quantize_qkv<D, ROTATE, VALUE, REORDER><<<blocks, 256, 0, stream>>>(args);
     }
 
-    inline int fp8_value_groups(const Problem& p, int l2_bytes, int sm_count) {
-        if (!p.query_quantized || !p.key_quantized || p.v.f16 || l2_bytes <= 0 || sm_count <= 0)
+    inline int fp8_kv_groups(const Problem& p, int l2_bytes, int sm_count) {
+        if ((!p.k.prefix && !(p.query_quantized && p.key_quantized)) || p.v.f16 || l2_bytes <= 0 || sm_count <= 0)
             return 1;
 
-        // Keep V and its packed output in L2 between passes. Smaller working sets
-        // already see cache hits and do not amortize the extra launches.
-        constexpr size_t min_input_caches = 3;
-        const int planes                  = p.hk * p.batch;
-        const size_t input_bytes          = size_t(p.head_dim) * p.lk * sizeof(float);
+        // Split K/V reuse both inputs. When K is already packed, grouping V
+        // alone only pays off for larger working sets.
+        const size_t tensors          = p.key_quantized ? 1 : 2;
+        const size_t min_input_caches = p.key_quantized ? 3 : 1;
+        const int planes              = p.hk * p.batch;
+        const size_t input_bytes      = tensors * p.head_dim * p.lk * sizeof(float);
         if (input_bytes * planes < min_input_caches * l2_bytes)
             return 1;
-        const size_t packed_bytes = size_t(padded_head_dim(p.head_dim)) * pad_to(p.lk, 64);
+        const size_t packed_bytes = tensors * padded_head_dim(p.head_dim) * pad_to(p.lk, 64);
         const int fit             = int(l2_bytes / (input_bytes + packed_bytes));
         if (fit == 0)
             return 1;
@@ -716,7 +742,7 @@ namespace sd_cuda::sage {
         const int hq = p.hq, hk = p.hk, batch = p.batch;
         const Buffers b(data, work);
         const int planes = p.hk * p.batch;
-        const int groups = p.value_groups;
+        const int groups = p.kv_groups;
         for (int i = 0; i < groups; ++i) {
             const int first = i * (planes / groups) + std::min(i, planes % groups);
             const int count = planes / groups + (i < planes % groups);

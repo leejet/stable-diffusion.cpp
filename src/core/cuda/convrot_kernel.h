@@ -25,13 +25,6 @@ namespace SD_CUDA_NAMESPACE {
                 x = fmaxf(x, cuda_shuffle_xor(x, offset, Width));
             return x;
         }
-        static __device__ float2 block_sum(float2 x, float2* shared) {
-            x = warp_reduce_sum(x);
-            if (threadIdx.x % 32 == 0)
-                shared[threadIdx.x / 32] = x;
-            __syncthreads();
-            return warp_reduce_sum(shared[threadIdx.x % 32]);
-        }
         static __device__ __forceinline__ float convrot_h4_cuda(float a, float b, float c, float d, int index) {
             a = index == 3 ? -a : a;
             b = index == 2 ? -b : b;
@@ -153,6 +146,29 @@ namespace SD_CUDA_NAMESPACE {
                 rms_scale       = rsqrtf(sum / k + eps);
             }
 
+            [[maybe_unused]] float mean = 0.0f, inv_std = 1.0f;
+            if constexpr (normalize) {
+                __shared__ float2 sums[logical_warp];
+                // Keep the same reduction tree when one warp rotates each group.
+                for (int index = tid; index < reduction_threads; index += blockDim.x) {
+                    float2 partial = make_float2(0.0f, 0.0f);
+                    for (int64_t i = index; i < k; i += reduction_threads) {
+                        const float value = src_row[i];
+                        partial.x += value;
+                        partial.y += value * value;
+                    }
+                    partial = warp_reduce_sum(partial);
+                    if (tid % logical_warp == 0)
+                        sums[index / logical_warp] = partial;
+                }
+                __syncthreads();
+                const float2 total = warp_reduce_sum(sums[tid % logical_warp]);
+                mean               = total.x / k;
+                // Preserve the fast-math contraction of the shared-memory kernel.
+                // Fusing the mean square instead changes INT8 rounding.
+                const float variance = fmaxf(0.0f, warp_rotation ? __fmaf_rn(total.y, 1.0f / k, -__fmul_rn(mean, mean)) : total.y / k - mean * mean);
+                inv_std              = rsqrtf(variance + eps);
+            }
             if constexpr (swiglu || warp_rotation) {
                 const int lane = tid % 32;
                 for (int64_t group = tid / 32; group < k / group_size; group += blockDim.x / 32) {
@@ -162,6 +178,11 @@ namespace SD_CUDA_NAMESPACE {
                         const int64_t i = group * group_size + j * 32 + lane;
                         if constexpr (!swiglu) {
                             float value = src_row[i];
+                            if constexpr (normalize) {
+                                value = __fmul_rn(__fsub_rn(value, mean), inv_std);
+                                if constexpr (!modulate)
+                                    value = __fmul_rn(value, modulation[i]);
+                            }
                             if constexpr (head_gate) {
                                 const unsigned head_dim = unsigned(k) / unsigned(up_stride);
                                 value                   = __fmul_rn(value, up[row * up_stride + unsigned(i) / head_dim]);
@@ -222,17 +243,6 @@ namespace SD_CUDA_NAMESPACE {
                 constexpr int group_threads   = group_size / 4;
                 constexpr int groups_per_wave = 1024 / group_threads;
                 if constexpr (normalize) {
-                    __shared__ float2 sums[logical_warp];
-                    float2 mean_var = make_float2(0.0f, 0.0f);
-                    for (int64_t i = tid; i < k; i += 1024) {
-                        const float value = src_row[i];
-                        mean_var.x += value;
-                        mean_var.y += value * value;
-                    }
-                    mean_var             = block_sum(mean_var, sums);
-                    const float mean     = mean_var.x / k;
-                    const float variance = fmaxf(0.0f, mean_var.y / k - mean * mean);
-                    const float inv_std  = rsqrtf(variance + eps);
                     for (int64_t i = tid; i < k; i += 1024) {
                         const float normalized = __fmul_rn(__fsub_rn(src_row[i], mean), inv_std);
                         float value            = __fmul_rn(normalized, modulation[i]);

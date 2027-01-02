@@ -2,9 +2,11 @@
 #include <climits>
 #include <cstring>
 #include <iterator>
+#include "core/ggml_compat.h"
 #include "core/ggml_extensions.h"
 #include "core/indexed_modulation.h"
 #include "ggml-ext-vulkan.h"
+#include "layer_norm.h"
 #include "projection.hpp"
 #include "rms_affine_pack_bf16.h"
 #include "rms_affine_pack_f16.h"
@@ -55,6 +57,71 @@ namespace sd_vulkan_rms_affine {
                 return false;
         return true;
     }
+    struct LayerNormParameters {
+        uint32_t columns, stride[3], offsets[4];
+        float eps;
+    };
+    static_assert(sizeof(LayerNormParameters) == 36, "LayerNorm push constant layout");
+
+    static int match_layer_norm(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
+        auto* g = const_cast<ggml_cgraph*>(graph);
+        if (first + 2 >= ggml_graph_n_nodes(g))
+            return 0;
+        const auto* norm = ggml_graph_node(g, first);
+        const auto* mul  = ggml_graph_node(g, first + 1);
+        const auto* add  = ggml_graph_node(g, first + 2);
+        if (mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD || mul->src[0] != norm || add->src[0] != mul ||
+            norm->view_src || mul->view_src || add->view_src || add->data || add->buffer)
+            return 0;
+        const auto* service = api(device);
+        ggml_ext_vulkan_device_info info;
+        if (!service || !service->device_info(device, &info) || info.fusion_disabled ||
+            info.max_group_size[0] < SD_RMS_THREADS || info.max_group_invocations < SD_RMS_THREADS ||
+            info.max_push_constants < sizeof(LayerNormParameters))
+            return 0;
+        const auto* x = norm->src[0];
+        if (!bounded(x, info) || ggml_is_empty(x) || !bounded(add, info) || !ggml_is_contiguous(add) || !ggml_are_same_shape(x, add) ||
+            norm->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32)
+            return 0;
+        for (int i = 0; i < 3; ++i)
+            if (x->ne[i + 1] > info.max_group_count[i])
+                return 0;
+        for (const auto* t : {mul->src[1], add->src[1]})
+            if (t == norm || t == mul || !bounded(t, info) || !ggml_is_vector(t) || t->ne[0] != x->ne[0])
+                return 0;
+        if (first + 3 < ggml_graph_n_nodes(g) && x->ne[0] % 2 == 0 && ggml_graph_use_count(g, add) == 1 &&
+            !(add->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            const auto* cast = ggml_graph_node(g, first + 3);
+            if (sd_vulkan_bf16::half_cast(cast, add))
+                return 4;
+        }
+        return 3;
+    }
+
+    static ggml_status execute_layer_norm(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count, void*, void*) {
+        const auto* service                      = api(ggml_backend_get_device(e->backend));
+        const auto* x                            = nodes[0]->src[0];
+        const ggml_ext_vulkan_binding bindings[] = {{x}, {nodes[1]->src[1]}, {nodes[2]->src[1]}, {nodes[count - 1]}};
+        LayerNormParameters p                    = {};
+        p.columns                                = uint32_t(x->ne[0]);
+        std::memcpy(&p.eps, nodes[0]->op_params, sizeof(p.eps));
+        uint32_t groups[3];
+        for (int i = 0; i < 3; ++i) {
+            groups[i]   = uint32_t(x->ne[i + 1]);
+            p.stride[i] = uint32_t(x->nb[i + 1] / sizeof(float));
+        }
+        for (size_t i = 0; i < std::size(bindings); ++i) {
+            ggml_ext_vulkan_buffer_info buffer;
+            if (!service || !service->buffer_info(e->backend, bindings + i, &buffer))
+                return GGML_STATUS_FAILED;
+            p.offsets[i] = buffer.shader_offset / sizeof(float);
+        }
+        const uint32_t packed = count == 4;
+        const ggml_ext_vulkan_pipeline pipeline{"sd.layer_norm.vulkan", sd_vulkan_shaders::layer_norm,
+                                                sizeof(sd_vulkan_shaders::layer_norm), 4, sizeof(p), &packed, 1};
+        return service->dispatch(e->backend, &pipeline, bindings, &p, groups);
+    }
+
     static const ggml_tensor* other(const ggml_tensor* node, const ggml_tensor* input) {
         return node->src[0] == input ? node->src[1] : node->src[1] == input ? node->src[0]
                                                                             : nullptr;
@@ -252,13 +319,18 @@ void sd_ggml_register_vulkan_rms_affine(ggml_backend_dev_t device) {
         return;
     ggml_ext_kernel_desc desc = {};
     desc.abi_version          = GGML_EXT_ABI_VERSION;
-    desc.name                 = "sd.rms_affine.vulkan.v1";
-    desc.op                   = GGML_OP_RMS_NORM;
     desc.priority             = 150;
-    desc.match                = sd_vulkan_rms_affine::match;
-    desc.optimize             = sd_vulkan_rms_affine::optimize;
-    desc.prepare              = sd_vulkan_rms_affine::prepare;
-    desc.execute              = sd_vulkan_rms_affine::execute;
-    desc.destroy              = sd_vulkan_rms_affine::destroy;
+    desc.name                 = "sd.layer_norm.vulkan.v1";
+    desc.op                   = GGML_OP_NORM;
+    desc.match                = sd_vulkan_rms_affine::match_layer_norm;
+    desc.execute              = sd_vulkan_rms_affine::execute_layer_norm;
+    GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+    desc.name     = "sd.rms_affine.vulkan.v1";
+    desc.op       = GGML_OP_RMS_NORM;
+    desc.match    = sd_vulkan_rms_affine::match;
+    desc.optimize = sd_vulkan_rms_affine::optimize;
+    desc.prepare  = sd_vulkan_rms_affine::prepare;
+    desc.execute  = sd_vulkan_rms_affine::execute;
+    desc.destroy  = sd_vulkan_rms_affine::destroy;
     GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
 }

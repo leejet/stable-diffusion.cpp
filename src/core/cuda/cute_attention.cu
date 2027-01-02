@@ -548,15 +548,36 @@ static bool attention_supports(ggml_backend_dev_t device, const ggml_tensor* nod
            q->ne[2] <= 65535 && q->ne[3] <= 65535 && ggml_nelements(q) <= INT_MAX && ggml_nelements(k) <= INT_MAX;
 }
 
-static bool attention_preferred(ggml_backend_dev_t, const ggml_tensor* node, void*) {
+static constexpr int query_tile = 64;
+
+static bool attention_direct_input(const ggml_tensor* src) {
+    size_t offset     = 0;
+    const auto* owner = src;
+    while (!owner->data && owner->view_src) {
+        offset += owner->view_offs;
+        owner = owner->view_src;
+    }
+    return src->type == GGML_TYPE_F16 && ggml_is_contiguous(src) && (uintptr_t(owner->data) + offset) % 16 == 0;
+}
+
+static bool attention_preferred(ggml_backend_dev_t device, const ggml_tensor* node, void*) {
     const auto* q = node->src[0];
     const auto* k = node->src[1];
+    if (q->ne[1] < 512 || k->ne[1] < 512)
+        return false;
     if (q->ne[0] == 40 || q->ne[0] == 72)
-        return q->ne[1] >= 512 && k->ne[1] >= 512;
+        return true;
     if (q->ne[0] == 80 || q->ne[0] == 96 || q->ne[0] == 112)
         return false;
-    const int minimum = q->ne[0] == 128 ? 2048 : 4096;
-    return q->ne[1] >= minimum && k->ne[1] >= minimum;
+    if (q->ne[0] != 128)
+        return q->ne[1] >= 4096 && k->ne[1] >= 4096;
+    if (q->ne[1] >= 2048 && k->ne[1] >= 2048)
+        return true;
+    if (!attention_direct_input(k) || !attention_direct_input(node->src[2]))
+        return false;
+    const auto* info  = cuda_device(device);
+    const auto blocks = ((q->ne[1] + query_tile - 1) / query_tile) * q->ne[2] * q->ne[3];
+    return info && blocks >= info->properties.multiProcessorCount;
 }
 
 static bool attention_selected(ggml_backend_dev_t device, const ggml_tensor* node) {
@@ -734,16 +755,6 @@ struct AttentionPlan {
     bool direct_output;
 };
 
-static bool attention_direct_input(const ggml_tensor* src) {
-    size_t offset     = 0;
-    const auto* owner = src;
-    while (!owner->data && owner->view_src) {
-        offset += owner->view_offs;
-        owner = owner->view_src;
-    }
-    return src->type == GGML_TYPE_F16 && ggml_is_contiguous(src) && (uintptr_t(owner->data) + offset) % 16 == 0;
-}
-
 static ggml_status attention_prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void** state, size_t* workspace_size, void*) {
     auto* plan = new AttentionPlan{};
     *state     = plan;
@@ -770,8 +781,8 @@ static ggml_status attention_prepare(ggml_backend_t, ggml_tensor* const* nodes, 
 
 template <int D, bool FullDim, bool QRegs = false>
 static cudaError_t attention_launch(const ggml_ext_cuda_context& context, const sd_fattn_cute::Params& p, int64_t batches) {
-    auto kernel                = sd_fattn_cute::kernel<64, 64, D, FullDim, 4, QRegs>;
-    constexpr int shared_bytes = sd_fattn_cute::Traits<64, 64, D>::SharedBytes;
+    auto kernel                = sd_fattn_cute::kernel<query_tile, 64, D, FullDim, 4, QRegs>;
+    constexpr int shared_bytes = sd_fattn_cute::Traits<query_tile, 64, D>::SharedBytes;
     static std::mutex mutex;
     static std::unordered_map<int, bool> initialized;
     {
@@ -783,7 +794,7 @@ static cudaError_t attention_launch(const ggml_ext_cuda_context& context, const 
             initialized[context.device] = true;
         }
     }
-    kernel<<<dim3((p.nq + 63) / 64, batches, p.heads), 128, shared_bytes, static_cast<cudaStream_t>(context.stream)>>>(p);
+    kernel<<<dim3((p.nq + query_tile - 1) / query_tile, batches, p.heads), 128, shared_bytes, static_cast<cudaStream_t>(context.stream)>>>(p);
     return cudaGetLastError();
 }
 
@@ -916,7 +927,7 @@ void sd_ggml_register_cuda_attention(ggml_backend_dev_t device) {
     if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(info->ordinal) != cudaSuccess)
         return;
     cudaFuncAttributes attributes{};
-    const auto error    = cudaFuncGetAttributes(&attributes, sd_fattn_cute::kernel<64, 64>);
+    const auto error    = cudaFuncGetAttributes(&attributes, sd_fattn_cute::kernel<query_tile, 64>);
     const auto restored = cudaSetDevice(previous);
     // JIT preserves instruction guards from the original PTX architecture.
     if (restored != cudaSuccess || error != cudaSuccess ||

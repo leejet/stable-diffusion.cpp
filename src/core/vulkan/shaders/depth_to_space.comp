@@ -1,0 +1,28 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer X {
+    float x[];
+};
+layout(binding = 1) writeonly buffer Y {
+    float y[];
+};
+layout(push_constant) uniform Parameters {
+    uint w, h, frames, ft, q, r, horizontal_first, src, dst;
+}
+p;
+
+void main() {
+    uint pos   = gl_GlobalInvocationID.x;
+    uint plane = p.w * p.h;
+    if (pos >= plane)
+        return;
+    uint dy     = gl_WorkGroupID.y % p.q;
+    uint z      = gl_WorkGroupID.y / p.q;
+    uint t      = z / p.ft % p.frames;
+    uint c      = (z / (p.ft * p.frames) * p.ft + z % p.ft) * (p.q * p.r) + dy * (p.horizontal_first != 0 ? p.r : 1);
+    uint offset = p.src + (c * p.frames + t) * plane + pos;
+    uint pitch  = (p.horizontal_first != 0 ? 1 : p.q) * p.frames * plane;
+    uint dst    = p.dst + ((z * p.h + pos / p.w) * p.q * p.w + dy * p.w + pos % p.w) * p.r;
+    for (uint i = 0; i < p.r; ++i)
+        y[dst + i] = x[offset + i * pitch];
+}

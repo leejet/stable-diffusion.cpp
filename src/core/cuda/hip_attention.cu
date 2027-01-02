@@ -161,7 +161,7 @@ namespace sd_hip {
         }
     }
 
-    template <int HeadDim, bool Packed = false>
+    template <int HeadDim, bool Packed = false, bool FullKeys = false>
     static __global__ __launch_bounds__((Packed ? 1 : AttentionTile<HeadDim>::query_waves) * WAVE_SIZE) void wmma_attention(
         AttentionInput query,
         AttentionInput key,
@@ -254,7 +254,7 @@ namespace sd_hip {
         float maximum = -INFINITY;
         float sum     = 0.f;
         for (int base = 0; base < keys; base += key_tile) {
-            const int tile_keys = min(keys - base, key_tile);
+            const int tile_keys = FullKeys ? key_tile : min(keys - base, key_tile);
             if constexpr (!Packed) {
                 for (int index = threadIdx.x; index < key_tile * channels / vector_width; index += blockDim.x) {
                     const int token   = index / (channels / vector_width);
@@ -322,7 +322,7 @@ namespace sd_hip {
             for (int t = 0; t < key_tile / WMMA_TILE; ++t) {
 #pragma unroll
                 for (int i = 0; i < vector_width; ++i) {
-                    if constexpr (!Packed)
+                    if constexpr (!Packed && !FullKeys)
                         scores[t][i] = t * WMMA_TILE + acc_offset + acc_stride * i < tile_keys ? scores[t][i] : -INFINITY;
                     tile_max = fmaxf(tile_max, scores[t][i]);
                 }
@@ -561,8 +561,9 @@ namespace sd_hip {
                                   q->ne[1], k->ne[1], q->ne[2], k->ne[2], q->ne[3], scale, output_scale);
 
         const dim3 grid((q->ne[1] + Tile::queries - 1) / Tile::queries, q->ne[2], q->ne[3]);
-        wmma_attention<HeadDim><<<grid, Tile::query_waves * WAVE_SIZE, 0, stream>>>(
-            input(q), input(k), packed, output, q->ne[1], k->ne[1], k->ne[2], q->ne[2] / k->ne[2], scale, 1.f);
+        auto kernel = k->ne[1] % Tile::keys == 0 ? wmma_attention<HeadDim, false, true> : wmma_attention<HeadDim>;
+        kernel<<<grid, Tile::query_waves * WAVE_SIZE, 0, stream>>>(
+            input(q), input(k), packed, output, q->ne[1], k->ne[1], k->ne[2], q->ne[2] / k->ne[2], scale, 1.f, nullptr, false);
         return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     }
 
@@ -600,17 +601,17 @@ namespace sd_hip {
     }
 
     static bool supports_attention(const ggml_tensor* dst) {
-        constexpr int min_tokens = 512;
-        const auto* q            = dst->src[0];
-        const auto* k            = dst->src[1];
-        const auto* v            = dst->src[2];
-        const auto* kernel       = select_attention_kernel(q->ne[0]);
+        constexpr int min_queries = 512;
+        const auto* q             = dst->src[0];
+        const auto* k             = dst->src[1];
+        const auto* v             = dst->src[2];
+        const auto* kernel        = select_attention_kernel(q->ne[0]);
         float params[3];
         std::memcpy(params, dst->op_params, sizeof(params));
         return kernel && !dst->src[3] && !dst->src[4] && std::isfinite(params[0]) && params[1] == 0.f && params[2] == 0.f &&
                q->ne[0] == k->ne[0] && ggml_are_same_shape(k, v) &&
                k->ne[2] > 0 && q->ne[2] % k->ne[2] == 0 && q->ne[3] == k->ne[3] && q->ne[2] <= max_grid_yz && q->ne[3] <= max_grid_yz &&
-               q->ne[1] >= min_tokens && k->ne[1] >= min_tokens && q->ne[1] <= INT_MAX - kernel->query_tile &&
+               q->ne[1] >= min_queries && k->ne[1] > 0 && q->ne[1] <= INT_MAX - kernel->query_tile &&
                k->ne[1] <= INT_MAX - kernel->key_tile &&
                attention_layout(q, GGML_TYPE_F32, sizeof(float)) &&
                attention_layout(k, GGML_TYPE_F16, q->ne[0] % vector_width == 0 ? vector_width * sizeof(_Float16) : sizeof(_Float16)) &&

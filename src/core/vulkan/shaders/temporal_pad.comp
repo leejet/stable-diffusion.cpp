@@ -1,0 +1,31 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer X {
+    float x[];
+};
+layout(binding = 1) readonly buffer Left {
+    float left[];
+};
+layout(binding = 2) writeonly buffer Y {
+    float y[];
+};
+layout(push_constant) uniform Parameters {
+    uint area, frames, src, previous, dst;
+}
+p;
+
+void main() {
+    uint pos = gl_GlobalInvocationID.x;
+    if (pos >= p.area)
+        return;
+    uint frame = gl_WorkGroupID.y;
+    uint c     = frame / (p.frames + 2);
+    uint t     = frame % (p.frames + 2);
+    uint dst   = p.dst + frame * p.area + pos;
+    if (t == 0) {
+        y[dst] = left[p.previous + c * p.area + pos];
+    } else {
+        uint idx = c * p.frames + min(t, p.frames) - 1;
+        y[dst]   = x[p.src + idx * p.area + pos];
+    }
+}

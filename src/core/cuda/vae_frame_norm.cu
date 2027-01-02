@@ -1,6 +1,8 @@
 #include "core/cuda/runtime.h"
 #include "core/ggml_extensions.h"
 
+#include <cstdlib>
+
 namespace SD_CUDA_NAMESPACE {
 
     constexpr int norm_threads = 1024;
@@ -61,7 +63,7 @@ namespace SD_CUDA_NAMESPACE {
     static bool frame_norm_supports(ggml_backend_dev_t, const ggml_tensor* dst, void*) {
         SDVAEFrameNormParams params;
         return sd_ggml_vae_frame_norm_describe(dst, &params) && ggml_nelements(dst) <= INT32_MAX &&
-               dst->ne[0] * dst->ne[1] % norm_threads == 0 && dst->ne[2] <= 65535;
+               dst->ne[0] * dst->ne[1] % norm_threads == 0 && dst->ne[2] <= max_grid_yz;
     }
 
     static ggml_status frame_norm_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int, void*, void*) {
@@ -81,6 +83,9 @@ namespace SD_CUDA_NAMESPACE {
     }
 
     void register_vae_frame_norm(ggml_backend_dev_t device) {
+        const char* disabled = std::getenv("GGML_CUDA_DISABLE_FUSION");
+        if (disabled && std::atoi(disabled))
+            return;
         ggml_ext_kernel_desc desc = {};
         desc.abi_version          = GGML_EXT_ABI_VERSION;
         desc.name                 = "sd.vae_frame_norm." SD_CUDA_NAME ".v1";

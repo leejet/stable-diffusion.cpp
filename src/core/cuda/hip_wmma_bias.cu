@@ -1,4 +1,5 @@
 #define SD_CUDA_VENDOR_HIP 1
+#include "convrot_kernel.h"
 #include "core/ggml_compat.h"
 #include "core/vae_tile.h"
 #include "hip_wmma.cuh"
@@ -95,6 +96,8 @@ namespace sd_hip {
                    DownBias,
                    Count };
             static constexpr int projection      = Bias + 1;
+            static constexpr int with_residual   = projection + 1;
+            static constexpr int geglu_residual  = Count + 1;
             static constexpr int norm_prefix     = 2;
             static constexpr int residual_suffix = 2;
         };
@@ -146,11 +149,41 @@ namespace sd_hip {
             const Acc* bias;
             const Acc* scale;
             const Acc* residual;
+            unsigned* peaks = nullptr;
+            uint8_t* shifts = nullptr;
+            bool keep_f32   = false;
         };
 
-        template <bool fp16, bool glu, bool skip>
+        enum class Output { Bias,
+                            SwiGLU,
+                            Residual,
+                            ScaledResidual,
+                            GEGLU,
+                            Down };
+
+        // Each wave can only see part of the gate. Align its packed blocks to the
+        // largest exponent in the row before the down projection consumes them.
+        static __global__ void rescale_rows(Block* hidden, const uint8_t* shifts, const unsigned* peaks, int n) {
+            const int row  = blockIdx.x;
+            const int peak = peaks[row];
+            if (!peak)
+                return;
+            for (int i = threadIdx.x; i < n / block_elements; i += blockDim.x) {
+                const int at    = panel(row, i * block_elements, n);
+                const int shift = shifts[at];
+                if (shift == peak)
+                    continue;
+                const float scale = ldexpf(1.f, shift - peak);
+                using Half        = _Float16 __attribute__((ext_vector_type(block_elements)));
+                const Acc values  = __builtin_convertvector(__builtin_bit_cast(Half, hidden[at]), Acc);
+                hidden[at]        = __builtin_bit_cast(Block, __builtin_convertvector(values * scale, Half));
+            }
+        }
+
+        template <bool fp16, Output output>
         static __global__ __launch_bounds__(threads_per_tile) void project(const Block* __restrict__ weights, const Block* __restrict__ input, void* dst, int m, int n, int k, int mask, Epilogue post) {
 #ifdef SD_HIP_WMMA_16
+            constexpr bool glu  = output == Output::SwiGLU || output == Output::GEGLU;
             constexpr int width = glu ? glu_cols : tile_cols;
             constexpr int group = glu ? 16 : 4;
             const int first     = blockIdx.y / group * group;
@@ -174,17 +207,47 @@ namespace sd_hip {
                     continue;
 #pragma unroll
                 for (int j = 0; j < width / (waves * fragment); j++) {
-                    const int col   = col0 + j * fragment + tid / fragment % blocks_per_row * block_elements;
-                    const int at    = (row * n + col) / block_elements;
-                    const Acc value = projection_result<fp16>(sums[i][j]) + post.bias[col / block_elements];
+                    const int col = col0 + j * fragment + tid / fragment % blocks_per_row * block_elements;
+                    const int at  = (row * n + col) / block_elements;
+                    Acc sum       = sums[i][j];
+                    // Explicit FP32 down projections bypass gfx11's usual output rounding.
+                    if (output != Output::Down || !post.keep_f32)
+                        sum = projection_result<fp16>(sum);
+                    if constexpr (output == Output::Down) {
+                        const int peak = post.peaks[row];
+                        if (peak)
+                            sum *= ldexpf(1.f, peak);
+                    }
+                    const Acc value = sum + post.bias[col / block_elements];
                     if constexpr (glu) {
                         const Acc up = projection_result<fp16>(sums[i][j + fragments / 2]) + post.bias[(n + col) / block_elements];
                         Block packed;
+                        if constexpr (output == Output::GEGLU) {
+                            Acc vals;
+                            float peak = 0.f;
 #pragma unroll
-                        for (int t = 0; t < block_elements; t++)
-                            packed[t] = gated<fp16, true>(value[t], up[t]);
+                            for (int t = 0; t < block_elements; ++t) {
+                                vals[t] = __fmul_rn(value[t], sd_convrot::gelu_tanh(up[t]));
+                                peak    = fmaxf(peak, fabsf(vals[t]));
+                            }
+                            const unsigned shift = geglu_shift(peak);
+                            if (shift) {
+                                vals *= ldexpf(1.f, -int(shift));
+                                atomicMax(post.peaks + row, shift);
+                            }
+                            post.shifts[panel(row, col, n)] = shift;
+#pragma unroll
+                            for (int t = 0; t < block_elements; ++t)
+                                packed[t] = encode<true>(vals[t]);
+                        } else {
+#pragma unroll
+                            for (int t = 0; t < block_elements; t++)
+                                packed[t] = gated<fp16, true>(value[t], up[t]);
+                        }
                         static_cast<Block*>(dst)[panel(row, col, n)] = packed;
-                    } else if constexpr (skip) {
+                    } else if constexpr (output == Output::Residual || output == Output::Down) {
+                        static_cast<Acc*>(dst)[at] = value + post.residual[at];
+                    } else if constexpr (output == Output::ScaledResidual) {
                         static_cast<Acc*>(dst)[at] = add_residual(value, post.scale[col / block_elements], post.residual[at]);
                     } else {
                         static_cast<Acc*>(dst)[at] = value;
@@ -221,13 +284,54 @@ namespace sd_hip {
             return n <= narrow_cols || (n > wide_threshold && n % wide_stride == 0 && n <= 16 * m && k <= max_wide_depth);
         }
 
-        // Each K start is 128 elements apart. The two SwiGLU halves must
+        // Each K start is 128 elements apart. The two GLU halves must
         // wrap around to the same start for a wave to compute both together.
         static int phases(int k) {
             int count = 32;
             while (count * stagger_depth > k)
                 count /= 2;
             return count;
+        }
+
+        static int match_residual(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
+            auto* g = const_cast<ggml_cgraph*>(graph);
+            if (first + BiasNodes::with_residual > ggml_graph_n_nodes(g))
+                return 0;
+            const auto* up   = ggml_graph_node(g, first);
+            const auto* gate = ggml_graph_node(g, first + BiasNodes::Glu);
+            const bool geglu = gate->op == GGML_OP_GLU;
+            if (geglu) {
+                const auto* add = ggml_graph_node(g, first + BiasNodes::Bias);
+                if (first + BiasNodes::geglu_residual > ggml_graph_n_nodes(g) ||
+                    !wmma::projection(up, true) || up->src[3] || up->src[0]->type != GGML_TYPE_F16 ||
+                    add->op != GGML_OP_ADD || add->src[0] != up || add->view_src || !ggml_are_same_shape(up, add) ||
+                    !row_vector(add->src[1], up->ne[0]) || gate->src[0] != add || gate->src[1] || gate->view_src ||
+                    ggml_get_glu_op(gate) != GGML_GLU_OP_GEGLU || gate->op_params[1] != 1 || gate->ne[0] * 2 != up->ne[0] ||
+                    up->src[0]->ne[0] < stagger_depth || up->src[0]->ne[0] % stagger_depth || up->ne[0] / pack_rows > max_grid_yz ||
+                    gate->ne[0] % (tile_cols * phases(up->src[0]->ne[0])))
+                    return 0;
+                first += BiasNodes::Down;
+            }
+            const auto* mat  = ggml_graph_node(g, first);
+            const auto* bias = ggml_graph_node(g, first + BiasNodes::Bias);
+            const auto* dst  = ggml_graph_node(g, first + BiasNodes::projection);
+            if (bias->op != GGML_OP_ADD || bias->src[0] != mat || bias->view_src || dst->op != GGML_OP_ADD ||
+                dst->view_src || dst->data || (dst->src[0] != bias && dst->src[1] != bias) ||
+                ggml_is_matrix(mat) || mat->src[3] || !wmma::projection(mat, true, geglu) ||
+                (geglu && (mat->src[1] != gate || mat->src[0]->type != up->src[0]->type)))
+                return 0;
+            const auto* skip = dst->src[0] == bias ? dst->src[1] : dst->src[0];
+            const auto m = ggml_nrows(mat), n = mat->ne[0], k = mat->src[0]->ne[0];
+            // Short products do not amortize packing both operands.
+            constexpr int min_rows = 1024;
+            if (m < min_rows || n <= 0 || k <= 0 || n % tile_cols || k % stagger_depth ||
+                n / pack_rows > max_grid_yz || (m + panel_rows - 1) / panel_rows * (panel_rows / pack_rows) > max_grid_yz)
+                return 0;
+            return skip != bias && row_vector(bias->src[1], n) && ggml_are_same_shape(mat, bias) &&
+                           ggml_are_same_shape(mat, dst) && ggml_are_same_shape(mat, skip) &&
+                           dense(skip, GGML_TYPE_F32, sizeof(Acc), true) && dense(dst, GGML_TYPE_F32, sizeof(Acc), true)
+                       ? (geglu ? BiasNodes::geglu_residual : BiasNodes::with_residual)
+                       : 0;
         }
 
         static int match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void*) {
@@ -280,10 +384,13 @@ namespace sd_hip {
                 count -= BiasNodes::norm_prefix;
             }
             const auto* p = nodes[0];
-            size_t temp   = panel_size(p->ne[1], p->src[0]->ne[0]) * sizeof(Block) + ggml_nbytes(p->src[0]);
+            size_t temp   = panel_size(int(ggml_nrows(p)), p->src[0]->ne[0]) * sizeof(Block) + ggml_nbytes(p->src[0]);
             if (count >= BiasNodes::Count) {
-                temp = std::max(temp, ggml_nbytes(nodes[BiasNodes::Down]->src[0]));
-                temp += panel_size(p->ne[1], nodes[BiasNodes::Glu]->ne[0]) * sizeof(Block);
+                temp                = std::max(temp, ggml_nbytes(nodes[BiasNodes::Down]->src[0]));
+                const size_t blocks = panel_size(int(ggml_nrows(p)), nodes[BiasNodes::Glu]->ne[0]);
+                temp += blocks * sizeof(Block);
+                if (count == BiasNodes::geglu_residual)
+                    temp += blocks * sizeof(uint8_t) + ggml_nrows(p) * sizeof(unsigned);
             }
             *bytes = temp;
             return GGML_STATUS_SUCCESS;
@@ -292,20 +399,20 @@ namespace sd_hip {
         template <bool fp16>
         static ggml_status run(const ggml_ext_execution_context* e, ggml_tensor* const* nodes, int count) {
             ggml_ext_gpu_context context;
-            if (!cuda_context(e->backend, &context) || !e->workspace)
+            if (!cuda_context(e->backend, &context) || (!e->workspace && !e->scratch))
                 return GGML_STATUS_FAILED;
             size_t bytes;
             prepare(e->backend, nodes, count, nullptr, &bytes, nullptr);
-            if (ggml_backend_buffer_get_size(e->workspace) < bytes)
+            if ((e->scratch ? ggml_nbytes(e->scratch) : ggml_backend_buffer_get_size(e->workspace)) < bytes)
                 return GGML_STATUS_FAILED;
             auto stream  = static_cast<CUDAStream>(context.stream);
-            auto* hidden = static_cast<Block*>(ggml_backend_buffer_get_base(e->workspace));
+            auto* hidden = static_cast<Block*>(e->scratch ? e->scratch->data : ggml_backend_buffer_get_base(e->workspace));
             auto* norm   = nodes[0]->op == GGML_OP_RMS_NORM ? nodes : nullptr;
             if (norm) {
                 nodes += BiasNodes::norm_prefix;
                 count -= BiasNodes::norm_prefix;
             }
-            const int m = nodes[0]->ne[1], k = nodes[0]->src[0]->ne[0];
+            const int m = int(ggml_nrows(nodes[0])), k = nodes[0]->src[0]->ne[0];
             const bool glu = count >= BiasNodes::Count;
             auto* x        = hidden + (glu ? panel_size(m, nodes[BiasNodes::Glu]->ne[0]) : 0);
             auto* w        = x + panel_size(m, k);
@@ -322,17 +429,29 @@ namespace sd_hip {
             if (cuda_last_error() != cuda_success)
                 return GGML_STATUS_FAILED;
             auto weights = [&](const ggml_tensor* mat, Block*& target) {
-                auto* cache = Cache::active;
+                auto* cache = count == BiasNodes::with_residual || count == BiasNodes::geglu_residual ? nullptr : Cache::active;
                 if (cache && cache->backend == e->backend && cache->stream == stream && cache->lookup(mat->src[0], target))
                     return true;
                 return pack_weights(stream, mat, target);
             };
             if (!weights(nodes[0], w))
                 return GGML_STATUS_FAILED;
+            unsigned* peaks = nullptr;
             if (glu) {
                 const int n = nodes[BiasNodes::Glu]->ne[0];
                 Epilogue post{static_cast<const Acc*>(nodes[BiasNodes::Bias]->src[1]->data), nullptr, nullptr};
-                project<fp16, true, false><<<dim3(n / glu_cols, (m + panel_rows - 1) / panel_rows), threads_per_tile, 0, stream>>>(w, x, hidden, m, n, k, phases(k) - 1, post);
+                const dim3 grid(n / glu_cols, (m + panel_rows - 1) / panel_rows);
+                if (count == BiasNodes::geglu_residual) {
+                    peaks       = reinterpret_cast<unsigned*>(reinterpret_cast<char*>(hidden) + bytes) - m;
+                    post.peaks  = peaks;
+                    post.shifts = reinterpret_cast<uint8_t*>(peaks) - panel_size(m, n);
+                    if (hipMemsetAsync(peaks, 0, m * sizeof(unsigned), stream) != hipSuccess)
+                        return GGML_STATUS_FAILED;
+                    project<fp16, Output::GEGLU><<<grid, threads_per_tile, 0, stream>>>(w, x, hidden, m, n, k, phases(k) - 1, post);
+                    rescale_rows<<<m, pack_threads, 0, stream>>>(hidden, post.shifts, peaks, n);
+                } else {
+                    project<fp16, Output::SwiGLU><<<grid, threads_per_tile, 0, stream>>>(w, x, hidden, m, n, k, phases(k) - 1, post);
+                }
                 if (cuda_last_error() != cuda_success || !weights(nodes[BiasNodes::Down], x))
                     return GGML_STATUS_FAILED;
                 w = x;
@@ -344,12 +463,22 @@ namespace sd_hip {
             const int n = dst->ne[0], depth = nodes[0]->src[0]->ne[0];
             const dim3 grid(n / tile_cols, (m + panel_rows - 1) / panel_rows);
             Epilogue post{static_cast<const Acc*>(nodes[BiasNodes::Bias]->src[1]->data), nullptr, nullptr};
-            if (count == BiasNodes::projection + BiasNodes::residual_suffix) {
+            if (count == BiasNodes::with_residual) {
+                const auto* skip = dst->src[0] == nodes[BiasNodes::Bias] ? dst->src[1] : dst->src[0];
+                post.residual    = static_cast<const Acc*>(skip->data);
+                if (peaks) {
+                    post.peaks    = peaks;
+                    post.keep_f32 = ggml_prec_get_acc(nodes[0]) == GGML_PREC_F32;
+                    project<fp16, Output::Down><<<grid, threads_per_tile, 0, stream>>>(w, x, dst->data, m, n, depth, phases(depth) - 1, post);
+                } else {
+                    project<fp16, Output::Residual><<<grid, threads_per_tile, 0, stream>>>(w, x, dst->data, m, n, depth, phases(depth) - 1, post);
+                }
+            } else if (count == BiasNodes::projection + BiasNodes::residual_suffix) {
                 post.scale    = static_cast<const Acc*>(nodes[BiasNodes::projection]->src[1]->data);
                 post.residual = static_cast<const Acc*>(dst->src[0]->data);
-                project<fp16, false, true><<<grid, threads_per_tile, 0, stream>>>(w, x, dst->data, m, n, depth, phases(depth) - 1, post);
+                project<fp16, Output::ScaledResidual><<<grid, threads_per_tile, 0, stream>>>(w, x, dst->data, m, n, depth, phases(depth) - 1, post);
             } else {
-                project<fp16, false, false><<<grid, threads_per_tile, 0, stream>>>(w, x, dst->data, m, n, depth, phases(depth) - 1, post);
+                project<fp16, Output::Bias><<<grid, threads_per_tile, 0, stream>>>(w, x, dst->data, m, n, depth, phases(depth) - 1, post);
             }
             return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
         }
@@ -373,6 +502,10 @@ namespace sd_hip {
         desc.destroy              = [](void*, void*) {};
         desc.execute              = bias::execute;
         GGML_ASSERT(ggml_ext_register_kernel(device, &desc));
+        desc.name                = "sd.wmma_bias_residual.hip.v1";
+        desc.match               = bias::match_residual;
+        constexpr uint32_t flags = GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE | GGML_EXT_KERNEL_GRAPH_SCRATCH;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, flags));
         desc.name     = "sd.wmma_bias_rms.hip.v1";
         desc.op       = GGML_OP_RMS_NORM;
         desc.match    = bias::match_norm;

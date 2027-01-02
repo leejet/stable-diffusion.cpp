@@ -1,5 +1,6 @@
 #define SD_CUDA_VENDOR_HIP 1
 #include "hip_attention.cuh"
+#include "hip_sage_kernels.cuh"
 
 namespace sd_hip::wave64 {
     constexpr int parts     = lanes / tile;
@@ -270,6 +271,160 @@ namespace sd_hip::wave64 {
 #endif
     }
 
+    // Four query tiles cause register spills on gfx1200.
+    constexpr int sage_query_tiles = 3;
+#if __has_builtin(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12) && __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w64_gfx12) && __has_builtin(__builtin_amdgcn_cvt_pk_fp8_f32)
+#define SD_HIP_SAGE_W64
+#endif
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(SD_HIP_SAGE_W64)
+    constexpr int sage_threads = 1;
+#else
+    constexpr int sage_threads = threads;
+#endif
+
+    static __global__ __launch_bounds__(sage_threads) void sage_fp8_attention(sage::Problem p, sage::Workspace w, int nq, int nk) {
+#ifdef SD_HIP_SAGE_W64
+        using Int4 = int __attribute__((ext_vector_type(outputs)));
+        static_assert(outputs == sizeof(int) && tile == sage::tile && channels == sage::large_dim && keys_per_tile == sage::key_group);
+        constexpr int words = sage::wave64_qk_words;
+        static_assert(fragments % words == 0 && sizeof(Int4) == words * sizeof(int));
+        const int plane = blockIdx.y, kv = plane / (p.hq / p.hk);
+        const int lane = threadIdx.x % lanes, part = lane / tile;
+        const int offset = part % 2 * half_tile + part / 2 * outputs;
+        const int row0   = (blockIdx.x * waves + threadIdx.x / lanes) * sage_query_tiles * tile + lane % tile;
+        if (row0 >= nq)
+            return;
+        // Group four depth fragments per load. The same permutation of Q and K
+        // preserves the integer dot products and leaves the key order unchanged.
+        const int index                             = lane % tile * parts + offset / outputs;
+        const int query                             = plane * nq + row0;
+        Int4 q[sage_query_tiles][fragments / words] = {};
+        Float4 out[sage_query_tiles][fragments]     = {};
+        float scale[sage_query_tiles]               = {};
+        float sum[sage_query_tiles]                 = {};
+        float maximum[sage_query_tiles];
+#pragma unroll
+        for (int r = 0; r < sage_query_tiles; ++r) {
+            maximum[r] = -INFINITY;
+            if (row0 + r * tile < nq) {
+                scale[r] = w.q_scale[query + r * tile] * (p.scale * sage::log2e);
+#pragma unroll
+                for (int d = 0; d < fragments / words; ++d)
+                    q[r][d] = reinterpret_cast<const Int4*>(w.q)[((query / tile + r) * (fragments / words) + d) * lanes + index];
+            }
+        }
+        for (int base = 0; base < p.lk; base += keys_per_tile) {
+            const size_t key                       = kv * nk + base;
+            Int4 dots[sage_query_tiles][key_tiles] = {};
+#pragma unroll
+            for (int d = 0; d < fragments; ++d) {
+#pragma unroll
+                for (int t = 0; t < key_tiles; ++t) {
+                    const auto k = reinterpret_cast<const Int4*>(w.k)[((key / tile + t) * (fragments / words) + d / words) * lanes + index];
+#pragma unroll
+                    for (int r = 0; r < sage_query_tiles; ++r)
+                        dots[r][t] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w64_gfx12(true, k[d % words], true, q[r][d / words][d % words], dots[r][t], false);
+                }
+            }
+            Float4 scores[sage_query_tiles][key_tiles];
+#pragma unroll
+            for (int t = 0; t < key_tiles; ++t) {
+                const auto ks = *reinterpret_cast<const Float4*>(w.k_scale + key + t * tile + offset);
+#pragma unroll
+                for (int r = 0; r < sage_query_tiles; ++r)
+                    scores[r][t] = __builtin_convertvector(dots[r][t], Float4) * ks;
+            }
+            if (base + keys_per_tile > p.lk) {
+#pragma unroll
+                for (int t = 0; t < key_tiles; ++t) {
+#pragma unroll
+                    for (int i = 0; i < outputs; ++i) {
+                        if (base + t * tile + offset + i >= p.lk) {
+#pragma unroll
+                            for (int r = 0; r < sage_query_tiles; ++r)
+                                scores[r][t][i] = -INFINITY;
+                        }
+                    }
+                }
+            }
+            int prob[sage_query_tiles][key_tiles];
+            float rescale[sage_query_tiles];
+#pragma unroll
+            for (int r = 0; r < sage_query_tiles; ++r) {
+                float peak = -INFINITY;
+#pragma unroll
+                for (int t = 0; t < key_tiles; ++t)
+#pragma unroll
+                    for (int i = 0; i < outputs; ++i)
+                        peak = fmaxf(peak, scores[r][t][i]);
+                peak       = fmaf(peak, scale[r], -sage::fp8_shift);
+                peak       = fmaxf(peak, swap16(peak));
+                peak       = fmaxf(peak, swap32(peak));
+                peak       = fmaxf(peak, maximum[r]);
+                rescale[r] = sage::fast_exp2(maximum[r] - peak);
+                maximum[r] = peak;
+            }
+#pragma unroll
+            for (int r = 0; r < sage_query_tiles; ++r) {
+                // Relay the sum between half-waves to preserve wave32's eight-key addition order.
+                float sub = 0.f;
+#pragma unroll
+                for (int t = 0; t < key_tiles; ++t) {
+                    float x[outputs];
+                    sub = swap32(sub);
+#pragma unroll
+                    for (int i = 0; i < outputs; ++i) {
+                        x[i] = sage::fast_exp2(fmaf(scores[r][t][i], scale[r], -maximum[r]));
+                        sub += x[i];
+                    }
+                    // Both halves are overwritten. Reuse a dead score to avoid initializing the packed register.
+                    const int lo = __builtin_amdgcn_cvt_pk_fp8_f32(x[0], x[1], __float_as_int(scores[r][t][0]), false);
+                    prob[r][t]   = __builtin_amdgcn_cvt_pk_fp8_f32(x[2], x[3], lo, true);
+                    sub          = swap32(sub);
+#pragma unroll
+                    for (int i = 0; i < outputs; ++i)
+                        sub += x[i];
+                }
+                sum[r] = sum[r] * rescale[r] + sub;
+                if (rescale[r] != 1.f) {
+#pragma unroll
+                    for (int d = 0; d < fragments; ++d)
+                        out[r][d] *= rescale[r];
+                }
+            }
+#pragma unroll
+            for (int d = 0; d < fragments; ++d) {
+#pragma unroll
+                for (int t = 0; t < key_tiles; ++t) {
+                    const int v = static_cast<const int*>(w.v)[((key / tile + t) * fragments + d) * lanes + index];
+#pragma unroll
+                    for (int r = 0; r < sage_query_tiles; ++r)
+                        out[r][d] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w64_gfx12(v, prob[r][t], out[r][d]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < sage_query_tiles; ++r) {
+            const float total = sum[r] + swap16(sum[r]);
+            const float peer  = swap32(total);
+            const float inv   = 1.f / (part < parts / 2 ? peer : total);
+            const int row     = row0 + r * tile;
+            if (row < p.lq) {
+                const int dst = ((plane / p.hq * p.lq + row) * p.hq + plane % p.hq) * channels;
+#pragma unroll
+                for (int d = 0; d < fragments; ++d) {
+                    const int c        = d * tile + offset;
+                    const auto s       = *reinterpret_cast<const Float4*>(w.v_scale + kv * channels + c);
+                    const Float4 value = out[r][d] * inv * s;
+                    __builtin_memcpy(p.out + dst + c, &value, sizeof(value));
+                }
+            }
+        }
+#elif defined(__HIP_DEVICE_COMPILE__)
+        __builtin_trap();
+#endif
+    }
+
     bool supported() {
         // The stub compiled without the wave64 WMMA builtin only admits one thread.
         hipFuncAttributes attr{};
@@ -281,5 +436,17 @@ namespace sd_hip::wave64 {
         dim3 grid((queries + query_tile - 1) / query_tile, heads, batches);
         wmma_attention<<<grid, threads, 0, stream>>>(query, key, value, dst, queries, keys, kv_heads, heads / kv_heads, scale, output_scale);
         return cuda_last_error() == cuda_success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    }
+}
+
+namespace sd_hip::sage {
+    bool fp8_wave64_supported() {
+        hipFuncAttributes attr{};
+        return hipFuncGetAttributes(&attr, reinterpret_cast<const void*>(wave64::sage_fp8_attention)) == hipSuccess && attr.maxThreadsPerBlock >= wave64::threads;
+    }
+
+    void launch_fp8_wave64(hipStream_t stream, Problem p, Workspace w, int nq, int nk) {
+        constexpr int rows = wave64::sage_query_tiles * wave64::waves * wave64::tile;
+        wave64::sage_fp8_attention<<<dim3((nq + rows - 1) / rows, p.hq * p.batch), wave64::threads, 0, stream>>>(p, w, nq, nk);
     }
 }

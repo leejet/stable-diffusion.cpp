@@ -114,7 +114,7 @@ void transform_group(uint row, uint group, out float v[ROT_LANE_VALUES]) {
 }
 
 void main() {
-    for (uint row = gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
+    for (uint row = gl_NumWorkGroups.x - 1 - gl_WorkGroupID.x; row < p.rows; row += gl_NumWorkGroups.x) {
         float local_max = 0.0;
 #ifdef SINGLE_PASS
         float values[((K + ROT_PASS - 1) / ROT_PASS) * ROT_LANE_VALUES];

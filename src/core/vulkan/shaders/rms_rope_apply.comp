@@ -83,12 +83,9 @@ layout(push_constant) uniform parameter {
 }
 pc;
 
-float shuffle_channel(vec4 values, uint channel) {
-    const uint lane     = channel & 31u;
-    const vec4 shuffled = vec4(subgroupShuffle(values.x, lane), subgroupShuffle(values.y, lane),
-                               subgroupShuffle(values.z, lane), subgroupShuffle(values.w, lane));
-    return shuffled[channel / 32];
-}
+#if defined(PACK_QUERY) || defined(KEY_SUMS)
+layout(constant_id = 0) const uint SPLIT_HALF = 0;
+#endif
 
 vec4 rotate_row(uint batch, uint head, uint token, uint lane) {
     const uint base = pc.x_offset + head * pc.x_stride[1] + token * pc.x_stride[2] + batch * pc.x_stride[3];
@@ -111,29 +108,45 @@ vec4 rotate_row(uint batch, uint head, uint token, uint lane) {
     [[unroll]] for (uint i = 0; i < 4; ++i) {
         weighted[i] *= data_w[pc.w_offset + lane + i * 32];
     }
-    vec4 result;
-    [[unroll]] for (uint i = 0; i < 4; ++i) {
-        const uint col      = lane + i * 32;
-        precise float value = weighted[i];
-        if (pc.interleaved != 0) {
-            const float a = subgroupShuffle(value, lane & ~1u);
-            const float b = subgroupShuffle(value, lane | 1u);
+#if defined(PACK_QUERY) || defined(KEY_SUMS)
+    const uint split = SPLIT_HALF;
+#else
+    const uint split = pc.interleaved == 0 ? pc.rot_half : 0;
+#endif
+    vec4 result = weighted;
+    if (split != 0) {
+        // Each lane owns four channels spaced 32 apart. Both partner lanes
+        // are independent of the channel index, even for a partial rotation.
+        vec4 ahead, behind;
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            ahead[i]  = subgroupShuffle(weighted[i], (lane + split) & 31u);
+            behind[i] = subgroupShuffle(weighted[i], (lane - split) & 31u);
+        }
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const uint col = lane + i * 32;
+            if (col < 2 * split) {
+                const bool first    = col < split;
+                const uint pair     = first ? col : col - split;
+                const uint matrix   = pc.pe_offset + pair * pc.pe_stride[2] + token * pc.pe_stride[3];
+                const float c       = data_pe[matrix];
+                const float s       = data_pe[matrix + pc.pe_stride[1]];
+                precise float value = first ? weighted[i] * c - ahead[(col + split) / 32] * s
+                                            : behind[pair / 32] * s + weighted[i] * c;
+                result[i]           = value;
+            }
+        }
+    } else {
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            const uint col      = lane + i * 32;
+            precise float value = weighted[i];
+            const float a       = subgroupShuffle(value, lane & ~1u);
+            const float b       = subgroupShuffle(value, lane | 1u);
             if (col / 2 < pc.rot_half) {
                 const uint matrix = pc.pe_offset + (col / 2) * pc.pe_stride[2] + token * pc.pe_stride[3] + (col & 1u) * pc.pe_stride[1];
                 value             = a * data_pe[matrix] + b * data_pe[matrix + pc.pe_stride[0]];
             }
-        } else {
-            const uint pair = col % pc.rot_half;
-            const float a   = shuffle_channel(weighted, pair);
-            const float b   = shuffle_channel(weighted, pair + pc.rot_half);
-            if (col < 2 * pc.rot_half) {
-                const uint matrix = pc.pe_offset + pair * pc.pe_stride[2] + token * pc.pe_stride[3];
-                const float c     = data_pe[matrix];
-                const float s     = data_pe[matrix + pc.pe_stride[1]];
-                value             = col < pc.rot_half ? a * c - b * s : a * s + b * c;
-            }
+            result[i] = value;
         }
-        result[i] = value;
     }
     return result;
 }

@@ -1,0 +1,143 @@
+#version 460
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(binding = 0, std430) readonly buffer Query {
+    float query[];
+};
+layout(binding = 1, std430) readonly buffer Key {
+    float16_t key[];
+};
+layout(binding = 2, std430) readonly buffer Value {
+    float16_t value[];
+};
+layout(binding = 3, std430) writeonly buffer Output {
+    float dst[];
+};
+layout(push_constant) uniform Params {
+    uint queries, keys, heads;
+    float scale;
+}
+p;
+
+const uint D      = 128;
+const uint TILE   = 64;
+const uint REDUCE = 16;
+
+#define ACC(n) coopmat<float, gl_ScopeWorkgroup, TILE, n, gl_MatrixUseAccumulator>
+#define OUT coopmat<float16_t, gl_ScopeWorkgroup, TILE, D, gl_MatrixUseAccumulator>
+#define A(n) coopmat<float16_t, gl_ScopeWorkgroup, TILE, n, gl_MatrixUseA>
+#define B(k, n) coopmat<float16_t, gl_ScopeWorkgroup, k, n, gl_MatrixUseB>
+#define LOW uintBitsToFloat(0xfeffffff)
+
+float mask_tail(const in uint i, const in uint j, const in float x, const in uint valid) {
+    return j < valid ? x : LOW;
+}
+
+float maximum(const in float x, const in float y) {
+    return max(x, y);
+}
+
+float broadcast_row(const in float x, const in float y) {
+    return x;
+}
+
+float update_max(const in uint i, const in uint j, const in float x, const in float prev) {
+    // Match ggml's FATTN_KQ_MAX_OFFSET before narrowing probabilities to FP16.
+    return max(x + 3.0 * 0.6931, prev);
+}
+
+float exponential(const in uint i, const in uint j, const in float x) {
+    return exp(x);
+}
+
+void accumulate_tile(A(D) q, B(D, TILE) kt, B(TILE, D) v, uint valid, inout ACC(REDUCE) peak, inout ACC(REDUCE) total, inout OUT outv) {
+    ACC(TILE)
+    scores = coopMatMulAdd(q, kt, ACC(TILE)(0));
+    if (valid < TILE)
+        coopMatPerElementNV(scores, scores, mask_tail, valid);
+
+    ACC(REDUCE)
+    hi, adjust;
+    ACC(TILE)
+    prob, offset;
+    coopMatReduceNV(hi, scores, gl_CooperativeMatrixReduceRowNV, maximum);
+    ACC(REDUCE)
+    old = peak;
+    coopMatPerElementNV(peak, hi, update_max, old);
+    coopMatReduceNV(offset, peak, gl_CooperativeMatrixReduceRowNV, broadcast_row);
+    coopMatPerElementNV(prob, scores - offset, exponential);
+    coopMatPerElementNV(adjust, old - peak, exponential);
+
+    // Every column of the product with ones is identical. Keep only one
+    // matrix fragment across the loop, retaining the native reduction order.
+    A(TILE)
+    pa = A(TILE)(prob);
+    ACC(REDUCE)
+    subtotal = coopMatMulAdd(pa, B(TILE, REDUCE)(1), ACC(REDUCE)(0));
+    total    = adjust * total + subtotal;
+    ACC(D)
+    correction;
+    coopMatReduceNV(correction, adjust, gl_CooperativeMatrixReduceRowNV, broadcast_row);
+    outv *= OUT(correction);
+    outv = coopMatMulAdd(pa, v, outv);
+}
+
+void main() {
+    const uint head  = gl_WorkGroupID.y;
+    const uint first = gl_WorkGroupID.x * TILE;
+    ACC(D)
+    q;
+    coopMatLoad(q, query, (head * p.queries + first) * D, D, gl_CooperativeMatrixLayoutRowMajor);
+    q *= p.scale;
+    A(D)
+    qa       = A(D)(q);
+    OUT outv = OUT(0);
+    ACC(REDUCE)
+    peak = ACC(REDUCE)(LOW);
+    ACC(REDUCE)
+    total = ACC(REDUCE)(0);
+
+    const uint full = p.keys / TILE * TILE;
+    // Keep one copy of the tile update in the hot loop to limit register pressure.
+    [[dont_unroll]] for (uint start = 0; start < full; start += TILE) {
+        const uint base = (head * p.keys + start) * D;
+        B(D, TILE)
+        kt;
+        B(TILE, D)
+        v;
+        coopMatLoad(kt, key, base, D, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(v, value, base, D, gl_CooperativeMatrixLayoutRowMajor);
+        accumulate_tile(qa, kt, v, TILE, peak, total, outv);
+    }
+
+    if (full < p.keys) {
+        const uint base                                                 = (head * p.keys + full) * D;
+        tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tail = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+        tail                                                            = setTensorLayoutDimensionNV(tail, p.keys - full, D);
+        tensorViewNV<2, false, 1, 0> transpose                          = createTensorViewNV(2, false, 1, 0);
+        B(D, TILE)
+        kt;
+        B(TILE, D)
+        v;
+        coopMatLoadTensorNV(kt, key, base, sliceTensorLayoutNV(tail, 0, TILE, 0, D), transpose);
+        coopMatLoadTensorNV(v, value, base, sliceTensorLayoutNV(tail, 0, TILE, 0, D));
+        accumulate_tile(qa, kt, v, p.keys - full, peak, total, outv);
+    }
+
+    ACC(D)
+    norm;
+    coopMatReduceNV(norm, total, gl_CooperativeMatrixReduceRowNV, broadcast_row);
+    [[unroll]] for (int i = 0; i < norm.length(); ++i)
+        norm[i] = norm[i] == 0.0 ? 0.0 : 1.0 / norm[i];
+    ACC(D)
+    result = ACC(D)(outv) * norm;
+    coopMatStore(result, dst, (first * p.heads + head) * D, p.heads * D, gl_CooperativeMatrixLayoutRowMajor);
+}

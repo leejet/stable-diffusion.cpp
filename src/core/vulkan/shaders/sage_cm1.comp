@@ -144,7 +144,7 @@ void main() {
 #endif
 #else
 #ifdef DIRECT_KV
-layout(local_size_x = 256) in;
+layout(local_size_x = ATTN_THREADS) in;
 #else
 layout(local_size_x = 128) in;
 #endif
@@ -190,6 +190,19 @@ layout(binding = 7, std430) writeonly buffer Dst {
 #ifdef FP8_K16
 layout(binding = 7, std430) writeonly buffer Dst4 {
     vec4 dst4[];
+};
+#include "f16_rne.glsl"
+layout(constant_id = 4) const bool HALF_OUTPUT = false;
+layout(binding = 7, std430) writeonly buffer HalfOutput {
+    uvec2 dst16[];
+};
+#elif defined(NATIVE_FP8) && DEPTH == 32
+layout(constant_id = 3) const bool HALF_OUTPUT = false;
+layout(binding = 7, std430) writeonly buffer Pairs {
+    vec2 dst2[];
+};
+layout(binding = 7, std430) writeonly buffer HalfOutput {
+    uint dst16[];
 };
 #endif
 layout(push_constant) uniform Parameters {
@@ -594,7 +607,30 @@ void main() {
                         const vec2 s = v_stats[kv * D + channel + i];
                         out4[i]      = result[d][j + i] / sum[r] * s.y + s.x;
                     }
-                    dst4[(out_base + channel) / 4] = out4;
+                    const uint index = (out_base + channel) / 4;
+                    if (HALF_OUTPUT)
+                        dst16[index] = pack_f16_rne(out4);
+                    else
+                        dst4[index] = out4;
+                }
+            }
+            continue;
+        }
+#elif defined(NATIVE_FP8) && DEPTH == 32
+        if (HALF_OUTPUT || p.dim == D) {
+            // K32 accumulators own adjacent pairs separated by eight columns.
+            [[unroll]] for (uint d = 0; d < D / 16; ++d) {
+                [[unroll]] for (uint i = 0; i < COLS; i += 2) {
+                    const uint channel = d * 16 + column_index(lane, i);
+                    vec2 pair;
+                    [[unroll]] for (uint j = 0; j < 2; ++j) {
+                        const vec2 s = v_stats[kv * D + channel + j];
+                        pair[j]      = result[d][element(r, i + j)] / sum[r] * s.y + s.x;
+                    }
+                    if (HALF_OUTPUT)
+                        dst16[(out_base + channel) / 2] = packHalf2x16(pair);
+                    else
+                        dst2[(out_base + channel) / 2] = pair;
                 }
             }
             continue;

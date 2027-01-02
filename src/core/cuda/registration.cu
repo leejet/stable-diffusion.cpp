@@ -22,9 +22,13 @@ namespace SD_CUDA_NAMESPACE {
     void register_vae_frame_norm(ggml_backend_dev_t device);
     void register_audio_activation1d(ggml_backend_dev_t device);
 #if !defined(SD_CUDA_VENDOR_MUSA)
+    void register_conv3d(ggml_backend_dev_t device);
+    void register_pixel_norm(ggml_backend_dev_t device);
+    void register_depth_to_space(ggml_backend_dev_t device);
     void register_swiglu_f16(ggml_backend_dev_t device);
 #endif
 #if defined(SD_CUDA_VENDOR_HIP)
+    void register_conv2d(ggml_backend_dev_t device);
     bool register_wmma(ggml_backend_dev_t device);
     void register_wmma_i8(ggml_backend_dev_t device);
     void register_wmma_attention(ggml_backend_dev_t device, bool projections);
@@ -53,9 +57,13 @@ namespace SD_CUDA_NAMESPACE {
         register_vae_frame_norm(device);
         register_audio_activation1d(device);
 #if !defined(SD_CUDA_VENDOR_MUSA)
+        register_conv3d(device);
+        register_pixel_norm(device);
+        register_depth_to_space(device);
         register_swiglu_f16(device);
 #endif
 #if defined(SD_CUDA_VENDOR_HIP)
+        register_conv2d(device);
         register_wmma_attention(device, register_wmma(device));
         register_wmma_i8(device);
         register_sage_attention(device);

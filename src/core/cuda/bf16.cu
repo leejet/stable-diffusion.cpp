@@ -61,7 +61,8 @@ namespace SD_CUDA_NAMESPACE {
             return mat->op == GGML_OP_MUL_MAT && mat->src[1] == input && ggml_prec_get_acc(mat) == GGML_PREC_UNDEFINED &&
                    ggml_prec_get_src(mat, 1) == GGML_PREC_UNDEFINED && matrix(input, GGML_TYPE_F32) &&
                    input->ne[1] >= min_rows && ggml_nelements(input) <= INT_MAX &&
-                   matrix(mat, GGML_TYPE_F32) && matrix(mat->src[0], weight) && !mat->view_src;
+                   matrix(mat, GGML_TYPE_F32) && matrix(mat->src[0], weight) && !mat->view_src &&
+                   !mat->src[2] && !mat->src[3] && ggml_nelements(mat) <= INT_MAX;
         }
 
         static int match(ggml_backend_dev_t, const ggml_cgraph* graph, int first, void* data) {
@@ -174,8 +175,15 @@ namespace SD_CUDA_NAMESPACE {
                 dst[i] = float(src[i]);
         }
 
+        ggml_status blas_gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output, bool narrow, ggml_prec acc, int batches) {
+#if !defined(SD_CUDA_VENDOR_MUSA)
+            const bool half_compute = narrow && w->type == GGML_TYPE_F16 && acc == GGML_PREC_UNDEFINED;
+            const float alpha = 1.f, beta = 0.f;
+            const half alpha16 = __float2half(1.f), beta16 = __float2half(0.f);
+            const void* a = half_compute ? static_cast<const void*>(&alpha16) : static_cast<const void*>(&alpha);
+            const void* b = half_compute ? static_cast<const void*>(&beta16) : static_cast<const void*>(&beta);
+#endif
 #if defined(SD_CUDA_VENDOR_HIP)
-        ggml_status hip_gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output, bool narrow) {
 #if HIP_VERSION >= 60500000 || defined(HIPBLAS_V2)
             constexpr auto f32_compute = HIPBLAS_COMPUTE_32F, f16_compute = HIPBLAS_COMPUTE_16F;
 #else
@@ -188,20 +196,41 @@ namespace SD_CUDA_NAMESPACE {
             const auto input_type   = w->type == GGML_TYPE_F16 ? HIPBLAS_R_16F : HIPBLAS_R_16B;
             constexpr auto f32_type = HIPBLAS_R_32F;
 #endif
-            const bool half_compute = narrow && w->type == GGML_TYPE_F16;
-            const float alpha = 1.f, beta = 0.f;
-            const half alpha16 = __float2half(1.f), beta16 = __float2half(0.f);
-            const void* a = half_compute ? static_cast<const void*>(&alpha16) : static_cast<const void*>(&alpha);
-            const void* b = half_compute ? static_cast<const void*>(&beta16) : static_cast<const void*>(&beta);
             return hipblasGemmEx(static_cast<hipblasHandle_t>(handle), HIPBLAS_OP_T, HIPBLAS_OP_N,
-                                 int(w->ne[1]), rows, int(w->ne[0]), a,
+                                 int(w->ne[1]), rows * batches, int(w->ne[0]), a,
                                  w->data, input_type, int(w->ne[0]), input, input_type, int(w->ne[0]),
                                  b, output, narrow ? input_type : f32_type, int(w->ne[1]),
                                  half_compute ? f16_compute : f32_compute, HIPBLAS_GEMM_DEFAULT) == HIPBLAS_STATUS_SUCCESS
                        ? GGML_STATUS_SUCCESS
                        : GGML_STATUS_FAILED;
-        }
+#elif defined(SD_CUDA_VENDOR_MUSA)
+            const float alpha = 1.f, beta = 0.f;
+            return mublasGemmEx(static_cast<mublasHandle_t>(handle), MUBLAS_OP_T, MUBLAS_OP_N,
+                                int(w->ne[1]), rows, int(w->ne[0]), &alpha,
+                                w->data, MUSA_R_16BF, int(w->ne[0]), input, MUSA_R_16BF, int(w->ne[0]),
+                                &beta, output, MUSA_R_32F, int(w->ne[1]), MUSA_R_32F, MUBLAS_GEMM_DEFAULT) == MUBLAS_STATUS_SUCCESS
+                       ? GGML_STATUS_SUCCESS
+                       : GGML_STATUS_FAILED;
+#else
+            const auto type    = w->type == GGML_TYPE_F16 ? CUDA_R_16F : CUDA_R_16BF;
+            const auto result  = narrow ? type : CUDA_R_32F;
+            const auto compute = half_compute ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F;
+            const int n = int(w->ne[1]), k = int(w->ne[0]);
+            if (batches > 1) {
+                // Flattening batches can change cuBLAS's FP16 accumulation order.
+                return cublasGemmStridedBatchedEx(static_cast<cublasHandle_t>(handle), CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k,
+                                                  a, w->data, type, k, 0, input, type, k, k * rows,
+                                                  b, output, result, n, n * rows, batches, compute, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS
+                           ? GGML_STATUS_SUCCESS
+                           : GGML_STATUS_FAILED;
+            }
+            return cublasGemmEx(static_cast<cublasHandle_t>(handle), CUBLAS_OP_T, CUBLAS_OP_N, n, rows, k,
+                                a, w->data, type, k, input, type, k, b, output, result, n,
+                                compute, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS
+                       ? GGML_STATUS_SUCCESS
+                       : GGML_STATUS_FAILED;
 #endif
+        }
 
         static ggml_status gemm(void* handle, const ggml_tensor* w, const void* input, int rows, void* output, CUDAStream stream, const Config& config) {
 #ifdef SD_CUDA_BF16_CUTLASS
@@ -213,26 +242,9 @@ namespace SD_CUDA_NAMESPACE {
                     return GGML_STATUS_FAILED;
             }
 #else
-            (void)config;
+            (void)stream;
 #endif
-#if defined(SD_CUDA_VENDOR_HIP)
-            return hip_gemm(handle, w, input, rows, output, config.narrow);
-#elif defined(SD_CUDA_VENDOR_MUSA)
-            const float alpha = 1.f, beta = 0.f;
-            return mublasGemmEx(static_cast<mublasHandle_t>(handle), MUBLAS_OP_T, MUBLAS_OP_N,
-                                int(w->ne[1]), rows, int(w->ne[0]), &alpha,
-                                w->data, MUSA_R_16BF, int(w->ne[0]), input, MUSA_R_16BF, int(w->ne[0]),
-                                &beta, output, MUSA_R_32F, int(w->ne[1]), MUSA_R_32F, MUBLAS_GEMM_DEFAULT) == MUBLAS_STATUS_SUCCESS
-                       ? GGML_STATUS_SUCCESS
-                       : GGML_STATUS_FAILED;
-#else
-            const float alpha = 1.f, beta = 0.f;
-            return cublasGemmEx(static_cast<cublasHandle_t>(handle), CUBLAS_OP_T, CUBLAS_OP_N, int(w->ne[1]), rows, int(w->ne[0]),
-                                &alpha, w->data, CUDA_R_16BF, int(w->ne[0]), input, CUDA_R_16BF, int(w->ne[0]),
-                                &beta, output, CUDA_R_32F, int(w->ne[1]), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS
-                       ? GGML_STATUS_SUCCESS
-                       : GGML_STATUS_FAILED;
-#endif
+            return blas_gemm(handle, w, input, rows, output, config.narrow);
         }
 
         template <typename T, typename Pair>
@@ -327,18 +339,23 @@ namespace SD_CUDA_NAMESPACE {
         desc.op       = GGML_OP_RMS_NORM;
         desc.priority = 400;
         GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+#if !defined(SD_CUDA_VENDOR_MUSA)
 #if defined(SD_CUDA_VENDOR_HIP)
-        if (caps.rdna_wmma) {
-            static sd_bf16::Config fp16[] = {{GGML_TYPE_F16, false, false}, {GGML_TYPE_F16, false, true}};
-            desc.user_data                = &fp16[!caps.fp32_output];
-            desc.execute                  = sd_bf16::execute<half, half2>;
-            desc.name                     = "sd.rms_affine_f16_matmul.hip.v1";
-            GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
-            desc.name     = "sd.swiglu_f16_down.hip.v1";
-            desc.op       = GGML_OP_GLU;
-            desc.priority = 200;
-            GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
-        }
+        if (!caps.rdna_wmma)
+            return;
+        const bool narrow = !caps.fp32_output;
+#else
+        constexpr bool narrow = true;
+#endif
+        static sd_bf16::Config fp16[] = {{GGML_TYPE_F16, false, false}, {GGML_TYPE_F16, false, true}};
+        desc.user_data                = &fp16[narrow];
+        desc.execute                  = sd_bf16::execute<half, half2>;
+        desc.name                     = "sd.rms_affine_f16_matmul." SD_CUDA_NAME ".v1";
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
+        desc.name     = "sd.swiglu_f16_down." SD_CUDA_NAME ".v1";
+        desc.op       = GGML_OP_GLU;
+        desc.priority = 200;
+        GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 #endif
     }
 }
