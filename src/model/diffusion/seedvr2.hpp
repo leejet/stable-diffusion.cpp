@@ -7,14 +7,14 @@
 namespace SeedVR2 {
 
     struct SeedVR2Config {
-        int dim        = 0;
-        int layers     = 0;
-        int mm_layers  = 0;
-        int hidden     = 0;
-        int text_dim   = 0;
-        int text_len   = 0;
-        int rope_freqs = 0;
-        bool swiglu    = false;
+        int dim                   = 0;
+        int layers                = 0;
+        int mm_layers             = 0;
+        int hidden                = 0;
+        int text_dim              = 0;
+        int64_t embedded_text_len = 0;
+        int rope_freqs            = 0;
+        bool swiglu               = false;
 
         static SeedVR2Config detect_from_weights(const String2TensorStorage& weights, const std::string& prefix) {
             SeedVR2Config config;
@@ -24,10 +24,16 @@ namespace SeedVR2 {
                     throw std::runtime_error("Missing SeedVR2 tensor: " + prefix + "." + key);
                 return found->second;
             };
-            config.dim        = int(at("vid_in.proj.weight").ne[1]);
-            config.hidden     = int(at("blocks.0.mlp.vid.proj_in.weight").ne[1]);
-            config.text_dim   = int(at("positive_conditioning").ne[0]);
-            config.text_len   = int(at("positive_conditioning").ne[1]);
+            config.dim      = int(at("vid_in.proj.weight").ne[1]);
+            config.hidden   = int(at("blocks.0.mlp.vid.proj_in.weight").ne[1]);
+            config.text_dim = int(at("txt_in.weight").logical_ne0());
+            if (auto embedding = weights.find(prefix + ".positive_conditioning"); embedding != weights.end()) {
+                const auto& tensor = embedding->second;
+                if (tensor.ne[0] != config.text_dim || tensor.ne[1] <= 0 ||
+                    tensor.nelements() != config.text_dim * tensor.ne[1])
+                    throw std::runtime_error("Invalid SeedVR2 positive conditioning shape");
+                config.embedded_text_len = tensor.ne[1];
+            }
             config.rope_freqs = int(at("blocks.0.attn.rope.rope.freqs").ne[0]);
             config.swiglu     = weights.count(prefix + ".blocks.0.mlp.vid.proj_in_gate.weight") != 0;
             while (weights.count(prefix + ".blocks." + std::to_string(config.layers) + ".attn.rope.rope.freqs")) {
@@ -52,7 +58,7 @@ namespace SeedVR2 {
         sd::Tensor<float> text_positions;
         std::vector<int> lengths;
 
-        WindowPlan(int width, int height, int frames, int text_len, bool shifted, bool multimodal)
+        WindowPlan(int width, int height, int frames, int64_t text_len, bool shifted, bool multimodal)
             : order({width * height * frames}), reverse({width * height * frames}), positions({1, 3, width * height * frames}), text_positions({1, 3, text_len}) {
             const double scale = std::sqrt(720.0 * 1280.0 / 256.0 / (width * height));
             const int wh       = int(std::ceil(std::nearbyint(height * scale) / 3));
@@ -89,7 +95,7 @@ namespace SeedVR2 {
                     }
             if (index != width * height * frames)
                 throw std::runtime_error("SeedVR2 window partition is incomplete");
-            for (int i = 0; i < text_len; ++i)
+            for (int64_t i = 0; i < text_len; ++i)
                 for (int a = 0; a < 3; ++a)
                     text_positions.data()[3 * i + a] = multimodal ? float(i) : 0.f;
         }
@@ -252,11 +258,6 @@ namespace SeedVR2 {
     class NaDiT : public GGMLBlock {
         SeedVR2Config config_;
 
-    protected:
-        void init_params(ggml_context* ctx, const String2TensorStorage&, const std::string) override {
-            params["positive_conditioning"] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, config_.text_dim, config_.text_len);
-        }
-
     public:
         explicit NaDiT(const SeedVR2Config& config)
             : config_(config) {
@@ -276,7 +277,7 @@ namespace SeedVR2 {
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* input, ggml_tensor* timestep, const std::vector<WindowPlan>& plans, VSR::GraphInputs& inputs, ggml_tensor* context) {
             auto linear = [&](const std::string& name, ggml_tensor* x) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, x); };
             auto vid    = linear("vid_in.proj", input);
-            auto txt    = linear("txt_in", context ? context : params["positive_conditioning"]);
+            auto txt    = linear("txt_in", context);
             auto emb    = linear("emb_in.proj_in", timestep);
             emb         = linear("emb_in.proj_hid", ggml_silu(ctx->ggml_ctx, emb));
             emb         = linear("emb_in.proj_out", ggml_silu(ctx->ggml_ctx, emb));
@@ -325,17 +326,17 @@ namespace SeedVR2 {
         }
         std::string positive_embedding_weight() const { return prefix + ".positive_conditioning"; }
 
-        sd::Tensor<float> compute(int n_threads, const sd::Tensor<float>& input, int width, int height, int frames, const sd::Tensor<float>* context = nullptr, double time = 1000.0) {
+        sd::Tensor<float> compute(int n_threads, const sd::Tensor<float>& input, int width, int height, int frames, const sd::Tensor<float>& context, double time) {
             const auto embedding = time == 1000.0 ? timestep : timestep_embedding(time);
             std::vector<WindowPlan> plans;
             for (bool shifted : {false, true})
-                plans.emplace_back(width, height, frames, config.text_len, shifted, config.swiglu);
+                plans.emplace_back(width, height, frames, context.shape()[1], shifted, config.swiglu);
             VSR::GraphInputs inputs;
             auto graph = [&]() {
                 inputs.begin_graph();
                 auto gf  = new_graph_custom(MAX_GRAPH_SIZE);
                 auto ctx = get_context(gf);
-                auto out = model.forward(&ctx, make_input(input), make_input(embedding), plans, inputs, context ? make_input(*context) : nullptr);
+                auto out = model.forward(&ctx, make_input(input), make_input(embedding), plans, inputs, make_input(context));
                 ggml_build_forward_expand(gf, out);
                 return gf;
             };
@@ -359,14 +360,14 @@ namespace SeedVR2 {
             expected_condition[channels] = 17;
             if (condition.shape() != expected_condition)
                 throw std::runtime_error("SeedVR2 concat conditioning requires 16 latent channels and a one-channel task mask");
-            if (context.shape() != std::vector<int64_t>{config.text_dim, config.text_len})
-                throw std::runtime_error("SeedVR2 requires a matching crossattn embedding");
+            if (context.empty() || context.dim() != 2 || context.shape()[0] != config.text_dim)
+                throw std::runtime_error("SeedVR2 requires a crossattn embedding shaped [5120, tokens]");
 
             auto input = sd::ops::concat(x, condition, channels);
             input.reshape_({2, w / 2, 2, h / 2, t, 33});
             input.permute_({5, 0, 2, 1, 3, 4});
             input.reshape_({132, (w / 2) * (h / 2) * t});
-            auto output = compute(n_threads, input, int(w / 2), int(h / 2), int(t), &context, times[0]);
+            auto output = compute(n_threads, input, int(w / 2), int(h / 2), int(t), context, times[0]);
             if (output.empty())
                 return {};
             output.reshape_({16, 2, 2, w / 2, h / 2, t});
