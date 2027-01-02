@@ -1,0 +1,120 @@
+# REGEN 2K detailing for MiniMax-H3 (path A: draft -> latent upscale -> IC refine).
+#
+# Stage 1: a draft clip is generated as plain T2VA (no LoRA).
+# Stage 2: the draft latent is upscaled with the H3 latent upscaler (LBH 3D conv).
+# Stage 3: the upscaled latent is refined with the IC LoRA (+ HyperFlow 8-step),
+#   using the decoded draft as a video reference (up3 schedule, 3 Euler steps).
+#
+# IMPORTANT: the IC LoRA and the HyperFlow LoRA are shipped in diffusers layout
+#   by the official repository. sd.cpp expects fused qkv (block-diagonal B,
+#   concatenated A), swapped fc1 halves and per-tensor alpha equal to the rank.
+#   Preprocess both LoRAs before use (rename to comfyui-style
+#   diffusion_model.blocks.N.* with *_comfyui.safetensors suffix).
+#   Frame count must follow the 5+17k grid (e.g. 39 = 5 + 17*2).
+
+
+
+
+
+var {
+    model_path = "/home/llm/models_sd.cpp/diffusion_models/minimax_h3_ref2va_pruned-Q4_K.gguf"
+    text_path = "/home/llm/models_sd.cpp/text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf"
+    vae_path = "/home/llm/models_sd.cpp/vae/h3_av/minimax_h3_video_vae_fp16.safetensors"
+    audio_vae_path = "models/vae/minimax_h3_audio_vae_fp32.safetensors"  # @input select-model: audio_vae
+    hires_model_path = "models/loras/h3/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"  # @input select-model: lora (latent upscaler, LBH 3D conv)
+    lora_paths = [
+        "/home/llm/models_sd.cpp/loras/h3/open_h3_regenerate_2k_ic_lora_comfyui.safetensors",
+        "/home/llm/models_sd.cpp/loras/h3/minimax_h3_hyperflow_8step_v1.0_comfyui.safetensors",
+    ]
+    lora_strengths = [1.0, 1.0]
+
+    seed = 42
+    rng_type = "cpu"
+    method = "euler"
+    audio_scale = 4
+
+    
+    width = 1344
+    height = 768
+    frames = 39
+    fps = 24
+    steps = 8
+
+    
+    hires_target_width = 2560
+    hires_target_height = 1440
+    hires_vae_scale = 16
+    up3_sigmas = [0.834942, 0.696852, 0.468753, 0.0]
+    prompt = "A cinematic beach scene with a woman in a red bikini, integrated_multimodal_description."  # @input textarea
+    output_path = "output/h3-regen-2k.webm"  # @output
+}
+
+fn pack_av(video, audio, audio_scale) {
+    shape = tensor::shape(video)
+    count = tensor::numel(audio)
+    tail_channels = math::ceil_div(count, shape[0] * shape[1] * shape[2])
+    tail_shape = [shape[0], shape[1], shape[2], tail_channels, 1]
+    flat = tensor::reshape(tensor::mul(audio, audio_scale), [count])
+    padded = tensor::pad(flat, [0, math::product(tail_shape) - count])
+    return tensor::concat([video, tensor::reshape(padded, tail_shape)], axis = 3)
+}
+
+fn unpack_audio(packed, channels, audio_shape, audio_scale) {
+    tail = packed[:, :, :, channels:]
+    flat = tensor::reshape(tail, [tensor::numel(tail)])
+    return tensor::div(tensor::reshape(flat[:math::product(audio_shape)], audio_shape), audio_scale)
+}
+
+fn h3_reference_noise(latent, seed) {
+    rng = make_rng("cpu", seed = seed)
+    return tensor::lerp(latent, tensor::randn_like(latent, rng = rng), 0.001)
+}
+
+fn main() {
+    base_model = load_dit(model_path, family = "minimax_h3", params_backend = "cpu")
+    loras = load_loras(lora_paths)
+    model = apply_loras(base_model, loras, weights = lora_strengths)
+    text = load_text_encoder(text_path, family = "minimax_h3", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "minimax_h3", params_backend = "cpu")
+    audio_vae = load_audio_vae(audio_vae_path, family = "minimax_h3", params_backend = "cpu")
+    rng = make_rng(rng_type, seed = seed)
+
+    
+    video_base = tensor::zeros(latent_shape(vae, width = width, height = height, frames = frames))
+    audio_shape = audio_latent_shape(audio_vae, frames = frames, fps = fps)
+    base = pack_av(video_base, tensor::zeros(audio_shape), audio_scale = audio_scale)
+    condition = encode_prompt(text, prompt, width = width, height = height)
+    draft_predict = predictor(base_model, condition, audio_length = audio_shape[0])
+    sigmas = make_sigmas(draft_predict, latent = base, steps = steps, scheduler = "discrete")
+    start = add_noise(draft_predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = draft_predict, method = method, rng = rng)
+    draft_video = latent[:, :, :tensor::shape(video_base)[2], :tensor::shape(video_base)[3]]
+    draft_frames = vae_decode(vae, dit_to_vae_latents(vae, draft_video))
+
+    
+    hires_upscaler = load_latent_upscaler(hires_model_path, family = "minimax_h3", params_backend = "cpu")
+    hires_upscaled = upscale_latent(hires_upscaler, draft_video,
+        width = math::floor(hires_target_width / hires_vae_scale),
+        height = math::floor(hires_target_height / hires_vae_scale))
+    hires_shape = tensor::shape(hires_upscaled)
+    hires_video = tensor::reshape(hires_upscaled, [hires_shape[0], hires_shape[1], hires_shape[2], hires_shape[3], 1])
+    hires_video_shape = tensor::shape(hires_video)
+    hires_base = pack_av(hires_video, tensor::zeros(audio_shape), audio_scale = audio_scale)
+
+    
+    media = [{video = {frames = draft_frames, fps_num = 24, fps_den = 1}, stride = 12}]
+    condition2 = encode_prompt(text, prompt, width = hires_target_width, height = hires_target_height, media = media)
+    ref_latents = [h3_reference_noise(vae_to_dit_latents(vae, vae_encode(vae, draft_frames, rng = rng)), seed)]
+    reference_blocks = [{kind = "video", video = 0}]
+    predict = predictor(model, condition2, audio_length = audio_shape[0], ref_latents = ref_latents, reference_blocks = reference_blocks)
+    sigmas2 = tensor::vector(up3_sigmas, dtype = "f32")
+    start2 = add_noise(predict, hires_base, tensor::randn_like(hires_base, rng = rng), sigma = sigmas2[0])
+    hires_latent = sample(start2, sigmas2, predict = predict, method = method, rng = rng)
+
+    
+    video_latent = hires_latent[:, :, :hires_video_shape[2], :hires_video_shape[3]]
+    output_frames = vae_decode(vae, dit_to_vae_latents(vae, video_latent))
+    sound_latent = unpack_audio(hires_latent, channels = hires_video_shape[3], audio_shape = audio_shape, audio_scale = audio_scale)
+    audio = audio_vae_decode(audio_vae, sound_latent)
+    return {video = video::encode({frames = output_frames, fps_num = fps, fps_den = 1}, audio = audio, format = "webm")}
+}
