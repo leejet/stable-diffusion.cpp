@@ -972,9 +972,11 @@ pair of FP16 values. An FP16 sum covers at most 16 products for the scores and
 normalized before they multiply V, so its output cannot overflow for any finite
 V. Values of V below about 0.001 lose precision instead. The scores stay divided
 by 16 until the softmax, which keeps their sums in range up to scores of about
-700,000. The kernel requires FP16, Wave32 with full subgroups and shuffles, and
-32 KiB of shared memory. Other head sizes and attention with fewer than 48
-queries, 24 at 256 channels, keep the native shader.
+700,000. Scaled queries below about 0.0007 lose precision, which only changes the
+scores when values of K are in the thousands. The kernel requires FP16, Wave32
+with full subgroups and shuffles, and 32 KiB of shared memory. Other head sizes,
+attention with fewer than 48 queries, 24 at 256 channels, and attention with
+sinks, K/V row lists or a bias keep the native shader.
 
 The AMD INT8 CM1 kernel uses 128×128 projection tiles by default.
 Devices supporting Wave32 can use a 64×64 tile with two waves for

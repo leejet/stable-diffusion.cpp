@@ -593,7 +593,8 @@ namespace sd_vulkan_attention {
             if (mask && (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) || mask->ne[0] != k->ne[1] || mask->ne[1] < q->ne[1] ||
                          mask->ne[2] <= 0 || q->ne[2] % mask->ne[2] != 0 || mask->ne[3] <= 0 || q->ne[3] % mask->ne[3] != 0))
                 return false;
-            if (dst->src[4] || dst->src[5] || !std::isfinite(params[0]) || params[1] != 0.f || params[2] != 0.f ||
+            if (dst->src[4] || dst->src[5] || dst->src[6] || dst->src[7] ||
+                !std::isfinite(params[0]) || params[1] != 0.f || params[2] != 0.f ||
                 q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 ||
                 dst->type != GGML_TYPE_F32 || dst->view_src || !ggml_is_contiguous(dst) ||
                 (dim != 64 && dim != 128 && dim != 256) || k->ne[0] != dim || !ggml_are_same_shape(k, v) ||
