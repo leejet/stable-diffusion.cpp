@@ -863,7 +863,7 @@ sd::Tensor<float> clip_preprocess(const sd::Tensor<float>& image, int target_wid
 //  [', sun, ', 1.1],
 //  ['sky', 1.4641000000000006],
 //  ['.', 1.1]]
-std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::string& text) {
+std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::string& prompt) {
     std::vector<std::pair<std::string, float>> res;
     std::vector<int> round_brackets;
     std::vector<int> square_brackets;
@@ -875,8 +875,7 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
     // overflow the stack. Split runs are merged back below.
     const int max_plain_text_run = 1024;
     std::regex re_attention(R"(\\\(|\\\)|\\\[|\\\]|\\\\|\\|\(|\[|\)|\]|\bBREAK\b|[^\\()\[\]:B]{1,)" +
-                            std::to_string(max_plain_text_run) + R"(}|:|\bB)");
-    std::regex re_break(R"(\s*\bBREAK\b\s*)");
+                            std::to_string(max_plain_text_run) + R"(}|:|B)");
 
     auto multiply_range = [&](int start_position, float multiplier) {
         for (int p = start_position; p < res.size(); ++p) {
@@ -909,22 +908,25 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
         return end + 1;
     };
 
-    std::smatch m, m2;
-    std::string remaining_text = text;
+    std::smatch m;
+    auto cursor = prompt.cbegin();
+    auto flags  = std::regex_constants::match_default;
 
-    while (std::regex_search(remaining_text, m, re_attention)) {
-        std::string text   = m[0];
-        std::string suffix = m.suffix();
+    while (std::regex_search(cursor, prompt.cend(), m, re_attention, flags)) {
+        // Keep the preceding character visible to \b so DAYBREAK stays a single word.
+        flags            = std::regex_constants::match_prev_avail;
+        cursor           = m[0].second;
+        std::string text = m[0];
 
         if (text == ":") {
             float weight_value   = 1.0f;
-            size_t weight_length = lex_weight(suffix, weight_value);
+            size_t weight_length = lex_weight(m.suffix().str(), weight_value);
             if (weight_length > 0) {
                 if (!round_brackets.empty()) {
                     multiply_range(round_brackets.back(), weight_value);
                     round_brackets.pop_back();
                 }
-                remaining_text = suffix.substr(weight_length);
+                cursor += weight_length;
                 continue;
             }
         }
@@ -941,13 +943,11 @@ std::vector<std::pair<std::string, float>> parse_prompt_attention(const std::str
             square_brackets.pop_back();
         } else if (text.size() == 2 && text[0] == '\\') {
             res.push_back({text.substr(1), 1.0f});
-        } else if (std::regex_search(text, m2, re_break)) {
+        } else if (text == "BREAK") {
             res.push_back({"BREAK", -1.0f});
         } else {
             res.push_back({text, 1.0f});
         }
-
-        remaining_text = suffix;
     }
 
     for (int pos : round_brackets) {
