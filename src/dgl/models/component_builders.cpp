@@ -23,6 +23,7 @@
 #include "model/vae/minimax_h3_vae.hpp"
 #include "model/vae/seedvr2_vae.hpp"
 #include "model/vae/tae.hpp"
+#include "model/vae/turbo_vaed.hpp"
 #include "model/vae/vae.hpp"
 #include "model/vae/wan_vae.hpp"
 #include "model_definition.h"
@@ -109,7 +110,14 @@ namespace sd::dgl::models::component_builders {
         }
 
         auto create_vae = [&]() -> std::shared_ptr<::VAE> {
-            if (vae_version == VERSION_RELAY_VSR) {
+            if (tensor_storage_map.count("first_stage_model.mid_block.resnets.0.conv1.depthwise_conv.weight") &&
+                tensor_storage_map.count("first_stage_model.upsampler2d_1.conv.weight")) {
+                if (vae_version != VERSION_WAN2_2_TI2V)
+                    throw std::runtime_error("TurboVAED requires Wan2.2 TI2V 48-channel latents");
+                LOG_INFO("using TurboVAED decoder");
+                return std::make_shared<TURBOVAED::TurboVAEDRunner>(ctx.backends.runtime_backend(SDBackendModule::VAE),
+                                                                    tensor_storage_map, "first_stage_model", vae_version, weight_manager);
+            } else if (vae_version == VERSION_RELAY_VSR) {
                 return build_relay_vsr_vae(ctx, loader);
             } else if (vae_version == VERSION_SEEDVR2) {
                 const char* prefix = tensor_storage_map.count("first_stage_model.encoder.conv_out.bias") ? "first_stage_model" : "vae";
