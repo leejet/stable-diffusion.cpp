@@ -400,8 +400,8 @@ void refresh_lora_cache(ServerRuntime& rt) {
     // The catalog accepts LoRA symlinks whose target stays inside the model root
     // (model_catalog.cpp); mirror that boundary here so such files are loadable.
     struct LoraDirectory {
-        ModelRoot                 directory;
-        std::filesystem::path     containment_root;
+        ModelRoot directory;
+        std::filesystem::path containment_root;
     };
     std::vector<LoraEntry> new_cache;
     std::vector<LoraDirectory> directories;
