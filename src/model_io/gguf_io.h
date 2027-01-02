@@ -28,6 +28,7 @@ public:
                       const uint8_t* data,
                       size_t size,
                       std::string* error = nullptr) const override;
+    bool write_range(std::ostream& output, size_t tensor_index, uint64_t offset, const uint8_t* data, size_t size, std::string* error) const;
     uint64_t file_size() const override;
     void close();
 

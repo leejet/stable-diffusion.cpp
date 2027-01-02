@@ -123,10 +123,10 @@ void convert_tensor(void* src,
                     ggml_type src_type,
                     void* dst,
                     ggml_type dst_type,
-                    int nrows,
-                    int n_per_row,
+                    int64_t nrows,
+                    int64_t n_per_row,
                     std::vector<float> imatrix) {
-    int n = nrows * n_per_row;
+    const int64_t n = nrows * n_per_row;
     if (src_type == dst_type) {
         size_t nbytes = n * ggml_type_size(src_type) / ggml_blck_size(src_type);
         memcpy(((char*)dst), ((char*)src), nbytes);
@@ -145,7 +145,7 @@ void convert_tensor(void* src,
         if (src_type == GGML_TYPE_F16) {
             ggml_fp16_to_fp32_row((ggml_fp16_t*)src, (float*)dst, n);
         } else if (src_type == GGML_TYPE_I32) {
-            for (int i = 0; i < n; i++) {
+            for (int64_t i = 0; i < n; i++) {
                 ((float*)dst)[i] = static_cast<float>(((int32_t*)src)[i]);
             }
         } else {
@@ -1532,8 +1532,8 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
                                            tensor_storage.type,
                                            convert_buf,
                                            dst_tensor->type,
-                                           (int)tensor_storage.nelements() / (int)tensor_storage.ne[0],
-                                           (int)tensor_storage.ne[0],
+                                           tensor_storage.nelements() / tensor_storage.ne[0],
+                                           tensor_storage.ne[0],
                                            std::move(imatrix));
                         } catch (const std::exception& e) {
                             LOG_ERROR("failed to convert tensor '%s': %s", tensor_storage.name.c_str(), e.what());

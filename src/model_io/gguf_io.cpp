@@ -518,7 +518,17 @@ bool GGUFStreamingWriter::write_tensor(std::ostream& output,
         set_error(error, "size mismatch while writing tensor '" + plan.name + "'");
         return false;
     }
-    output.seekp(static_cast<std::streamoff>(tensor_offsets_[tensor_index]), std::ios::beg);
+    return write_range(output, tensor_index, 0, data, size, error);
+}
+
+bool GGUFStreamingWriter::write_range(std::ostream& output, size_t tensor_index, uint64_t offset, const uint8_t* data, size_t size, std::string* error) const {
+    if (tensor_index >= tensors_.size() || tensor_index >= tensor_offsets_.size() ||
+        offset > tensors_[tensor_index].nbytes() || size > tensors_[tensor_index].nbytes() - offset) {
+        set_error(error, "invalid GGUF tensor range");
+        return false;
+    }
+    const auto& plan = tensors_[tensor_index];
+    output.seekp(static_cast<std::streamoff>(tensor_offsets_[tensor_index] + offset), std::ios::beg);
     if (!output) {
         set_error(error, "failed to seek output for tensor '" + plan.name + "'");
         return false;
