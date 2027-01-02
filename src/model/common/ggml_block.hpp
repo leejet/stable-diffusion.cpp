@@ -162,12 +162,16 @@ public:
         return forward_rows(ctx, x, 0, out_features);
     }
 
-    ggml_tensor* forward_rows(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t begin, int64_t end) {
+    ggml_tensor* forward_direction(GGMLRunnerContext* ctx, ggml_tensor* x) {
+        return forward_rows(ctx, x, 0, out_features, false);
+    }
+
+    ggml_tensor* forward_rows(GGMLRunnerContext* ctx, ggml_tensor* x, int64_t begin, int64_t end, bool include_bias = true) {
         GGML_ASSERT(begin >= 0 && begin < end && end <= out_features);
         const bool sliced = begin != 0 || end != out_features;
         if (sliced && (ctx->weight_adapter || w4_convrot_kind)) {
             // Adapter updates and W4 metadata still describe the complete output axis.
-            return ggml_ext_slice(ctx, forward(ctx, x), 0, begin, end, false);
+            return ggml_ext_slice(ctx, include_bias ? forward(ctx, x) : forward_direction(ctx, x), 0, begin, end, false);
         }
         auto select_rows = [&](ggml_tensor* tensor, int axis) {
             return sliced ? ggml_ext_slice(ctx, tensor, axis, begin, end, false) : tensor;
@@ -181,7 +185,7 @@ public:
         }
         w              = ggml_ext_prepare_linear_weight(ctx, w, x, force_prec_f32);
         ggml_tensor* b = nullptr;
-        if (bias) {
+        if (bias && include_bias) {
             b = select_rows(params["bias"], 0);
         }
         ggml_tensor* linear_bias = has_weight_scale ? nullptr : b;
@@ -696,6 +700,8 @@ public:
           elementwise_affine(elementwise_affine),
           bias(bias) {}
 
+    float epsilon() const { return eps; }
+
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
         ggml_tensor* w = nullptr;
         ggml_tensor* b = nullptr;
@@ -789,14 +795,18 @@ public:
           eps(eps),
           elementwise_affine(elementwise_affine) {}
 
+    float epsilon() const { return eps; }
+
+    ggml_tensor* affine_weight(GGMLRunnerContext* ctx) {
+        auto w = params.at("weight");
+        return ctx->weight_adapter ? ctx->weight_adapter->patch_weight(ctx, w, prefix + "weight") : w;
+    }
+
     ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
         if (!elementwise_affine) {
             return ggml_rms_norm(ctx->ggml_ctx, x, eps);
         }
-        ggml_tensor* w = params["weight"];
-        if (ctx->weight_adapter) {
-            w = ctx->weight_adapter->patch_weight(ctx, w, prefix + "weight");
-        }
+        ggml_tensor* w = affine_weight(ctx);
         x = ggml_rms_norm(ctx->ggml_ctx, x, eps);
         // The affine multiply may run on a different backend after normalization falls back.
         x = ggml_mul(ctx->ggml_ctx, x, w);

@@ -32,7 +32,7 @@ namespace sd::dgl {
             const auto& key   = option.first;
             const auto& value = option.second.scalar;
             if (key == "mode") {
-                static const std::map<std::string, sd_cache_mode_t> modes{{"disabled", SD_CACHE_DISABLED}, {"easycache", SD_CACHE_EASYCACHE}, {"ucache", SD_CACHE_UCACHE}, {"dbcache", SD_CACHE_DBCACHE}, {"taylorseer", SD_CACHE_TAYLORSEER}, {"cache_dit", SD_CACHE_CACHE_DIT}, {"spectrum", SD_CACHE_SPECTRUM}};
+                static const std::map<std::string, sd_cache_mode_t> modes{{"disabled", SD_CACHE_DISABLED}, {"easycache", SD_CACHE_EASYCACHE}, {"ucache", SD_CACHE_UCACHE}, {"dbcache", SD_CACHE_DBCACHE}, {"taylorseer", SD_CACHE_TAYLORSEER}, {"cache_dit", SD_CACHE_CACHE_DIT}, {"spectrum", SD_CACHE_SPECTRUM}, {"liteca", SD_CACHE_LITECA}};
                 auto found = modes.find(value.get<std::string>());
                 if (found == modes.end())
                     throw std::runtime_error("unknown cache mode");
@@ -63,6 +63,18 @@ namespace sd::dgl {
                 params.taylorseer_skip_interval = value.get<int>();
             else if (key == "scm_mask")
                 params.scm_mask = value.get_ref<const std::string&>().c_str();
+            else if (key == "liteca_rank")
+                params.liteca_rank = value.get<int>();
+            else if (key == "liteca_warmup")
+                params.liteca_warmup = value.get<int>();
+            else if (key == "liteca_interval")
+                params.liteca_interval = value.get<int>();
+            else if (key == "liteca_order")
+                params.liteca_order = value.get<int>();
+            else if (key == "liteca_ttc")
+                params.liteca_ttc = value.get<bool>();
+            else if (key == "liteca_fp16")
+                params.liteca_fp16 = value.get<bool>();
             else if (key == "spectrum_w")
                 params.spectrum_w = value.get<float>();
             else if (key == "spectrum_m")

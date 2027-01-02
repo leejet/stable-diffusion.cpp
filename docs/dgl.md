@@ -1005,7 +1005,7 @@ frame tensors and `fps_num`/`fps_den`, and writes AVI.
 
 Pass `cache(mode="ucache", reuse_threshold=0.8)` to `sample(cache=...)` to
 enable a sampling cache. Available modes are `disabled`, `easycache`, `ucache`,
-`dbcache`, `taylorseer`, `cache_dit` and `spectrum`. Support depends on the
+`dbcache`, `taylorseer`, `cache_dit`, `spectrum` and `liteca`. Support depends on the
 denoiser and sampler. Spectrum requires one denoiser, one sigma schedule and a
 sampler without CFG++. Each sample call owns its cache state. The runtime
 prepares each denoiser and active conditioning component on first use in that
@@ -1019,6 +1019,16 @@ nodes are part of the key even when they share every model leaf with the base
 predictor. For CFG++, only the branch that supplies the root unconditional
 output is additionally retained; nested guidance does not inherit that demand.
 With caching disabled, execution skips the activity-key traversal entirely.
+
+[LiteCa](guides/caching.md#liteca) forecasts internal transformer features
+for selected DiT models with Euler. Use `cache(mode="liteca")` for the model
+preset or override individual fields as in this FLUX example.
+
+```dgl
+features = cache(mode="liteca", liteca_rank=1, liteca_order=2,
+                 liteca_warmup=3, liteca_interval=6, liteca_ttc=true, liteca_fp16=true)
+latent = sample(start, sigmas, predict=guided, method="euler", rng=rng, cache=features)
+```
 
 Condition-level caches (`easycache`, `ucache`, `dbcache`, `taylorseer` and
 `cache_dit`) store separate histories for model conditions. Only enabled caches

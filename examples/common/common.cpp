@@ -1480,8 +1480,8 @@ ArgOptions SDGenerationParams::get_options() {
         }
         cache_mode = argv_to_utf8(index, argv);
         if (cache_mode != "easycache" && cache_mode != "ucache" &&
-            cache_mode != "dbcache" && cache_mode != "taylorseer" && cache_mode != "cache-dit" && cache_mode != "spectrum") {
-            fprintf(stderr, "error: invalid cache mode '%s', must be 'easycache', 'ucache', 'dbcache', 'taylorseer', 'cache-dit', or 'spectrum'\n", cache_mode.c_str());
+            cache_mode != "dbcache" && cache_mode != "taylorseer" && cache_mode != "cache-dit" && cache_mode != "spectrum" && cache_mode != "liteca") {
+            fprintf(stderr, "error: invalid cache mode '%s', must be 'easycache', 'ucache', 'dbcache', 'taylorseer', 'cache-dit', 'spectrum', or 'liteca'\n", cache_mode.c_str());
             return -1;
         }
         return 1;
@@ -1659,11 +1659,11 @@ ArgOptions SDGenerationParams::get_options() {
          on_audio_arg},
         {"",
          "--cache-mode",
-         "caching method: 'easycache' (DiT), 'ucache' (UNET), 'dbcache'/'taylorseer'/'cache-dit' (DiT condition-level), 'spectrum' (UNET/DiT Chebyshev+Taylor forecasting)",
+         "caching method: 'easycache' (DiT), 'ucache' (UNET), 'dbcache'/'taylorseer'/'cache-dit' (DiT condition-level), 'spectrum' (UNET/DiT Chebyshev+Taylor forecasting), 'liteca' (DiT feature caching)",
          on_cache_mode_arg},
         {"",
          "--cache-option",
-         "named cache params (key=value format, comma-separated). easycache/ucache: threshold=,start=,end=,decay=,relative=,reset=; dbcache/taylorseer/cache-dit: threshold=,warmup= (Fn/Bn are ignored with a warning); spectrum: w=,m=,lam=,window=,flex=,warmup=,stop=. Examples: \"threshold=0.25\" or \"threshold=1.5,reset=0\"",
+         "named cache params (key=value format, comma-separated). easycache/ucache: threshold=,start=,end=,decay=,relative=,reset=; dbcache/taylorseer/cache-dit: threshold=,warmup= (Fn/Bn are ignored with a warning); liteca: rank=,warmup=,interval=,order=,ttc=,fp16=; spectrum: w=,m=,lam=,window=,flex=,warmup=,stop=. Examples: \"threshold=0.25\" or \"threshold=1.5,reset=0\"",
          on_cache_option_arg},
         {"",
          "--scm-mask",
@@ -2427,7 +2427,26 @@ bool SDGenerationParams::initialize_cache_params() {
             std::string key = token.substr(0, eq_pos);
             std::string val = token.substr(eq_pos + 1);
             try {
-                if (key == "threshold") {
+                if (cache_mode == "liteca") {
+                    size_t consumed = 0;
+                    int value       = std::stoi(val, &consumed);
+                    if (consumed != val.size())
+                        throw std::invalid_argument("expected an integer");
+                    if (key == "rank")
+                        cache_params.liteca_rank = value;
+                    else if (key == "warmup")
+                        cache_params.liteca_warmup = value;
+                    else if (key == "interval")
+                        cache_params.liteca_interval = value;
+                    else if (key == "order")
+                        cache_params.liteca_order = value;
+                    else if (key == "ttc" && (value == 0 || value == 1))
+                        cache_params.liteca_ttc = value != 0;
+                    else if (key == "fp16" && (value == 0 || value == 1))
+                        cache_params.liteca_fp16 = value != 0;
+                    else
+                        throw std::invalid_argument("unknown LiteCa option or invalid flag");
+                } else if (key == "threshold") {
                     if (cache_mode == "easycache" || cache_mode == "ucache") {
                         cache_params.reuse_threshold = std::stof(val);
                     } else {
@@ -2492,6 +2511,8 @@ bool SDGenerationParams::initialize_cache_params() {
             cache_params.mode = "cache_dit";
         } else if (cache_mode == "spectrum") {
             cache_params.mode = "spectrum";
+        } else if (cache_mode == "liteca") {
+            cache_params.mode = "liteca";
         } else {
             LOG_ERROR("error: invalid cache mode '%s'", cache_mode.c_str());
             return false;
@@ -2641,6 +2662,12 @@ static void set_cache_options(SDOptBuilder& opt, const SDCacheParams& params) {
     opt.set_float("cache.reuse_threshold", params.reuse_threshold);
     opt.set_string("cache.scm_mask", params.scm_mask);
     opt.set_bool("cache.scm_policy_dynamic", params.scm_policy_dynamic);
+    opt.set_int("cache.liteca_rank", params.liteca_rank);
+    opt.set_int("cache.liteca_warmup", params.liteca_warmup);
+    opt.set_int("cache.liteca_interval", params.liteca_interval);
+    opt.set_int("cache.liteca_order", params.liteca_order);
+    opt.set_bool("cache.liteca_ttc", params.liteca_ttc);
+    opt.set_bool("cache.liteca_fp16", params.liteca_fp16);
     opt.set_float("cache.spectrum_flex_window", params.spectrum_flex_window);
     opt.set_float("cache.spectrum_lam", params.spectrum_lam);
     opt.set_int("cache.spectrum_m", params.spectrum_m);

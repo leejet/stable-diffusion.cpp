@@ -662,6 +662,19 @@ namespace MiniMaxH3 {
                                                                             config.uses_adaln_curves());
         }
 
+        void collect_gates(GGMLRunnerContext* ctx, ggml_tensor* t_emb, sd::LiteCaGraph& cache, const std::vector<TokenModulationSpan>& segments) {
+            auto adaln       = std::dynamic_pointer_cast<AdaLayerNormModulation>(blocks["adaln_proj"]);
+            auto mods        = adaln->forward(ctx, t_emb);
+            const auto width = config.hidden_size;
+            const auto steps = mods->ne[1] / segments.size();
+            for (auto& span : segments) {
+                for (int gate : {2, 5}) {
+                    const auto offset = (span.modulation_row * 6 + gate) * width * mods->nb[0];
+                    cache.gate(ggml_view_2d(ctx->ggml_ctx, mods, width, steps, mods->nb[1] * segments.size(), offset));
+                }
+            }
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
                              ggml_tensor* t_emb,
@@ -671,7 +684,9 @@ namespace MiniMaxH3 {
                              ggml_tensor* modulation_indices,
                              int64_t tile_rows,
                              int64_t exact_prefix,
-                             const std::string& block_name) {
+                             const std::string& block_name,
+                             sd::LiteCaGraph* lc  = nullptr,
+                             int64_t target_start = 0) {
             auto norm1 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm1"]);
             auto norm2 = std::dynamic_pointer_cast<RMSNorm>(blocks["norm2"]);
             auto attn  = std::dynamic_pointer_cast<Attention>(blocks["attn"]);
@@ -768,7 +783,13 @@ namespace MiniMaxH3 {
                 auto residual = ggml_add(ctx->ggml_ctx, inputs[i],
                                          ggml_mul(ctx->ggml_ctx, projections[i], rows[i][2]));
                 auto h        = modulate(norm2->forward(ctx, residual), rows[i], 3, 4);
-                h             = ggml_add(ctx->ggml_ctx, residual, ggml_mul(ctx->ggml_ctx, mlp->forward(ctx, h), rows[i][5]));
+                auto feature  = mlp->forward(ctx, h);
+                if (lc && segments[i].start >= target_start) {
+                    const auto first = segments[i].start - target_start;
+                    lc->add(projections[i], first);
+                    lc->add(feature, first);
+                }
+                h             = ggml_add(ctx->ggml_ctx, residual, ggml_mul(ctx->ggml_ctx, feature, rows[i][5]));
                 output        = output == nullptr ? h : ggml_concat(ctx->ggml_ctx, output, h, 1);
             }
             return output;
@@ -822,19 +843,23 @@ namespace MiniMaxH3 {
                                                       const TokenModulationSpan& video,
                                                       const TokenModulationSpan& audio,
                                                       float sigma,
-                                                      float sigma_next) {
+                                                      float sigma_next,
+                                                      sd::LiteCaGraph* lc = nullptr) {
             auto norm      = std::dynamic_pointer_cast<RMSNorm>(blocks["norm"]);
             auto adaln     = std::dynamic_pointer_cast<AdaLayerNormModulation>(blocks["adaln_proj"]);
             auto video_out = std::dynamic_pointer_cast<Linear>(blocks["video_out"]);
             auto mods      = adaln->forward(ctx, t_emb);
-            auto apply     = [&](const TokenModulationSpan& segment) {
+            auto apply     = [&](const TokenModulationSpan& segment, Linear& projection) {
                 auto row   = modulation_row(ctx, mods, config.hidden_size, 2, 1, segment.modulation_row);
-                auto value = norm->forward(ctx, ggml_ext_slice(ctx, x, 1, segment.start, segment.end, false));
+                auto hidden = ggml_ext_slice(ctx, x, 1, segment.start, segment.end, false);
+                if (lc)
+                    lc->readout(hidden, row[1], *norm, projection, segment.start - audio.start);
+                auto value = norm->forward(ctx, hidden);
                 return ggml_add(ctx->ggml_ctx,
                                 ggml_add(ctx->ggml_ctx, value, ggml_mul(ctx->ggml_ctx, value, row[1])),
                                 row[0]);
             };
-            auto prediction = video_out->forward(ctx, apply(video));
+            auto prediction = video_out->forward(ctx, apply(video, *video_out));
             if (config.pdd_num_inference_steps > 1) {
                 GGML_ASSERT(std::isfinite(sigma_next));
                 auto weights      = pdd_head_weights(sigma, sigma_next);
@@ -850,7 +875,8 @@ namespace MiniMaxH3 {
             }
             ggml_tensor* audio_prediction = nullptr;
             if (config.audio_latent_channels > 0) {
-                audio_prediction = std::dynamic_pointer_cast<Linear>(blocks["audio_out"])->forward(ctx, apply(audio));
+                auto audio_out   = std::dynamic_pointer_cast<Linear>(blocks["audio_out"]);
+                audio_prediction = audio_out->forward(ctx, apply(audio, *audio_out));
             }
             return {prediction, audio_prediction};
         }
@@ -917,6 +943,14 @@ namespace MiniMaxH3 {
                                                "minimax_h3.condition_proj",
                                                "hidden_states");
             return token_refiner->forward(ctx, projected);
+        }
+
+        ggml_tensor* gate_table(GGMLRunnerContext* ctx, ggml_tensor* t_emb, sd::LiteCaGraph& cache, const std::vector<TokenModulationSpan>& segments) {
+            for (int64_t i = 0; i < config.num_layers; ++i) {
+                auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
+                block->collect_gates(ctx, t_emb, cache, segments);
+            }
+            return cache.table();
         }
 
         ggml_tensor* time_embedding(GGMLRunnerContext* ctx,
@@ -993,7 +1027,8 @@ namespace MiniMaxH3 {
                                                       const TokenModulationSpan& video_segment,
                                                       const TokenModulationSpan& audio_segment,
                                                       float sigma,
-                                                      float sigma_next) {
+                                                      float sigma_next,
+                                                      sd::LiteCaGraph* lc = nullptr) {
             auto video_proj = std::dynamic_pointer_cast<Linear>(blocks["video_patch_proj"]);
 
             std::vector<std::pair<int64_t, int64_t>> condition_video_ranges;
@@ -1090,17 +1125,29 @@ namespace MiniMaxH3 {
                                         curve_upper_indices,
                                         curve_fractions);
             sd::ggml_graph_cut::mark_graph_cut(t_emb, "minimax_h3.prelude", "t_emb");
-            auto pe = build_rope(ctx, position_ids);
-            for (int64_t i = 0; i < config.num_layers; ++i) {
-                const auto name = "blocks." + std::to_string(i);
-                auto block      = std::dynamic_pointer_cast<TransformerBlock>(blocks[name]);
-                const auto cut  = "minimax_h3." + name;
-                h               = block->forward(ctx, h, t_emb, segments, pe, token_indices, modulation_indices, tile_rows, video_segment.start, cut);
-                sd::ggml_graph_cut::mark_graph_cut(h, cut, "hidden_states");
+            const auto target_start = audio_segment.end > 0 ? audio_segment.start : video_segment.start;
+            auto targets            = [&]() { return ggml_ext_slice(ctx, h, 1, target_start, video_segment.end, false); };
+            auto hidden             = lc ? targets() : nullptr;
+            if (lc && lc->begin(hidden)) {
+                h = target_start ? ggml_concat(ctx->ggml_ctx, ggml_ext_slice(ctx, h, 1, 0, target_start, false), hidden, 1) : hidden;
+            } else {
+                auto pe = build_rope(ctx, position_ids);
+                for (int64_t i = 0; i < config.num_layers; ++i) {
+                    const auto name = "blocks." + std::to_string(i);
+                    auto block      = std::dynamic_pointer_cast<TransformerBlock>(blocks[name]);
+                    const auto cut  = "minimax_h3." + name;
+                    h               = block->forward(ctx, h, t_emb, segments, pe, token_indices, modulation_indices, tile_rows, video_segment.start, cut, lc, target_start);
+                    if (lc)
+                        lc->cut(cut);
+                    sd::ggml_graph_cut::mark_graph_cut(h, cut, "hidden_states");
+                }
+
+                if (lc)
+                    lc->finish(targets());
             }
 
             auto final_layer = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
-            auto output      = final_layer->forward(ctx, h, t_emb, video_segment, audio_segment, sigma, sigma_next);
+            auto output      = final_layer->forward(ctx, h, t_emb, video_segment, audio_segment, sigma, sigma_next, lc);
             auto video_out   = DiT::unpatchify_3d(ctx,
                                                   output.first,
                                                   video->ne[2] / config.patch_t,
@@ -1414,6 +1461,10 @@ namespace MiniMaxH3 {
             model.init(params_ctx, tensors, prefix);
         }
 
+        bool supports_liteca() const override {
+            return config.audio_latent_channels > 0 && config.num_layers > 0;
+        }
+
         std::string get_desc() override {
             return "minimax_h3";
         }
@@ -1580,6 +1631,18 @@ namespace MiniMaxH3 {
             }
             auto graph                      = new_graph_custom(graph_size);
             auto runner_ctx                 = get_context(graph);
+            sd::LiteCaGraph cache(&runner_ctx, liteca_state);
+            if (cache.probing()) {
+                auto emb = model.time_embedding(&runner_ctx, timestep_features, endpoint_features, curve_indices, curve_upper_indices, curve_fractions);
+                // Timestep rows are [video, audio] per step. Match feature order in the packed sequence.
+                std::vector<TokenModulationSpan> targets;
+                for (const auto& span : layout.segments)
+                    if (span.start >= layout.audio_segment.start)
+                        targets.push_back(span);
+                auto table = model.gate_table(&runner_ctx, emb, cache, targets);
+                ggml_build_forward_expand(graph, table);
+                return graph;
+            }
             ggml_tensor* modulation_indices = nullptr;
 #ifndef SD_USE_UPSTREAM_GGML
             const int64_t tokens  = static_cast<int64_t>(layout.positions.size() / 3);
@@ -1603,7 +1666,7 @@ namespace MiniMaxH3 {
                 }
                 return true;
             };
-            if (!token_indices && supports_indexed()) {
+            if (!liteca_state && !token_indices && supports_indexed()) {
                 std::vector<int32_t> indices(tokens);
                 for (const auto& span : layout.segments) {
                     GGML_ASSERT(span.start >= 0 && span.start <= span.end && span.end <= tokens &&
@@ -1635,7 +1698,7 @@ namespace MiniMaxH3 {
                                          layout.video_segment,
                                          layout.audio_segment,
                                          sigma_v,
-                                         video_sigma_next);
+                                         video_sigma_next, cache.active());
             // Convert the model's audio velocity to d(c_a) / d(sigma_v).
             if (output.second != nullptr) {
                 output.second = ggml_add(compute_ctx,
@@ -1694,6 +1757,21 @@ namespace MiniMaxH3 {
                                        r_v,
                                        r_a);
 
+            if (liteca_state && liteca_state->rank && liteca_state->basis.empty()) {
+                layout.timesteps.clear();
+                layout.endpoints.clear();
+                for (size_t i = 0; i < liteca_state->times.size(); ++i) {
+                    const auto current = std::clamp(liteca_state->times[i] / 1000.f, 1e-6f, 1.f);
+                    const auto next    = std::clamp(liteca_state->endpoints[i], 0.f, 1.f);
+                    auto append        = [&](std::vector<float>& values, float t) {
+                        values.push_back(1.f - t);
+                        values.push_back(1.f - time_shift_sigma(t, extra->video_sigma_shift, extra->audio_sigma_shift));
+                    };
+                    append(layout.timesteps, current);
+                    append(layout.endpoints, next);
+                }
+            }
+
             auto get_graph = [&](int64_t tile_rows) {
                 return build_graph(*params.x, *params.context, extra->prefix_id, conditions, audio_conditions, layout,
                                    extra->audio_length, sigma_v, sigma_a, audio_scale, extra->video_sigma_next, tile_rows);
@@ -1702,6 +1780,9 @@ namespace MiniMaxH3 {
                 return restore_trailing_singleton_dims(GGMLRunner::compute([&] { return get_graph(0); }, n_threads, false),
                                                        params.x->dim());
             };
+            // The tiled attention path overwrites the anchor input in place.
+            if (liteca_state)
+                return whole_graph();
             if (!can_segment_graph() || (attn_type != SDAttentionType::FLASH && attn_type != SDAttentionType::SOL &&
                                          attn_type != SDAttentionType::SPARK)) {
                 return whole_graph();

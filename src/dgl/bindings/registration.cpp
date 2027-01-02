@@ -117,7 +117,7 @@ namespace sd::dgl {
             number("rel_size_h", 0, 16384, 0),
             optional("extra_args", Kind::String, ""),
         });
-        std::vector<Argument> cache_args{choice("mode", {"disabled", "easycache", "ucache", "dbcache", "taylorseer", "cache_dit", "spectrum"}, "disabled")};
+        std::vector<Argument> cache_args{choice("mode", {"disabled", "easycache", "ucache", "dbcache", "taylorseer", "cache_dit", "spectrum", "liteca"}, "disabled")};
         auto cache_arg = [&](Argument argument) { argument.required=false; cache_args.push_back(std::move(argument)); };
         cache_arg(number("reuse_threshold", 0, 100000));
         cache_arg(number("start_percent", 0, 1));
@@ -132,6 +132,12 @@ namespace sd::dgl {
         cache_arg(integer("taylorseer_n_derivatives", 0, 100000));
         cache_arg(integer("taylorseer_skip_interval", 0, 100000));
         cache_arg(optional("scm_mask", Kind::String));
+        cache_arg(integer("liteca_rank", 0, 3));
+        cache_arg(integer("liteca_warmup", 1, INT32_MAX));
+        cache_arg(integer("liteca_interval", 1, INT32_MAX));
+        cache_arg(integer("liteca_order", 0, 2));
+        cache_arg(optional("liteca_ttc", Kind::Boolean));
+        cache_arg(optional("liteca_fp16", Kind::Boolean));
         cache_arg(number("spectrum_w", 0, 100000));
         cache_arg(integer("spectrum_m", 0, 100000));
         cache_arg(number("spectrum_lam", 0, 100000));

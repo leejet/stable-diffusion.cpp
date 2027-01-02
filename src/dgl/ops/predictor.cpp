@@ -10,6 +10,7 @@
 #include "dgl/models/ip_adapter.h"
 #include "dgl/models/pulid.h"
 #include "dgl/ops/spectrum_cache.h"
+#include "runtime/liteca.h"
 #include "runtime/sample-cache.h"
 
 namespace sd::dgl::ops {
@@ -173,7 +174,27 @@ namespace sd::dgl::ops {
         IPAdapterCache ip_adapter_cache;
         PuLIDCache pulid_cache;
         SpectrumCache spectrum;
+        std::map<const ModelPredictor*, LiteCaState> liteca;
         std::map<std::pair<const ModelPredictor*, const ModelPredictor*>, SDCondition> batched_conditions;
+
+        void fit_liteca() {
+            for (auto& [leaf, state] : liteca) {
+                if (state.statistics.empty())
+                    continue;
+                auto pooled = state.statistics;
+                // CFG branches may only share coefficients if they use the same gate trajectory.
+                for (const auto& [other, branch] : liteca) {
+                    if (leaf == other || branch.statistics.empty() || &leaf->dit() != &other->dit() ||
+                        state.alpha != branch.alpha || state.step != branch.step || state.basis != branch.basis)
+                        continue;
+                    for (size_t i = 0; i < pooled.size(); ++i)
+                        pooled[i] += branch.statistics[i];
+                }
+                state.fit(pooled.data());
+            }
+            for (auto& entry : liteca)
+                entry.second.statistics.clear();
+        }
 
         Resources(const ModelPredictor& primary, const std::vector<float>& sigmas, const PredictionExecutionOptions& options)
             : primary(primary), parameterization(primary.resolved_parameterization()), sigmas(sigmas), options(options), spectrum(options.cache, sigmas.size() - 1) {}
@@ -187,7 +208,7 @@ namespace sd::dgl::ops {
             auto& model = leaf.dit();
             prepared.try_emplace(&model, model);
             const auto* parameterization = &leaf.resolved_parameterization();
-            if (options.cache && options.cache->mode != SD_CACHE_DISABLED && options.cache->mode != SD_CACHE_SPECTRUM && !caches.count(parameterization)) {
+            if (options.cache && options.cache->mode != SD_CACHE_DISABLED && options.cache->mode != SD_CACHE_SPECTRUM && options.cache->mode != SD_CACHE_LITECA && !caches.count(parameterization)) {
                 auto runtime = sd_sample::init_condition_cache_runtime(model.version(), options.cache, parameterization->native(), sigmas);
                 caches.emplace(parameterization, std::move(runtime));
             }
@@ -435,6 +456,34 @@ namespace sd::dgl::ops {
                     active_pulid.push_back(window.binding);
                 }
             }
+        }
+        if (options.cache && options.cache->mode == SD_CACHE_LITECA) {
+            const auto version  = engine.version();
+            auto [it, inserted] = liteca.try_emplace(&leaf, *options.cache, version, liteca.size());
+            auto& state         = it->second;
+            if (inserted) {
+                if (options.dual_schedule || leaf.options.transform || !leaf.options.skip_layers.empty() ||
+                    !leaf.references.empty() || !leaf.condition.c_ref_images.empty() || !leaf.condition.c_concat.empty() ||
+                    bindings != windows.end() ||
+                    !leaf.options.vace_context.empty() || !leaf.options.audio_embedding.empty() || !step.mask.empty()) {
+                    LOG_WARN("LiteCa requires a supported plain text-to-image or text-to-video predictor, using full inference");
+                    state.disabled = true;
+                } else if (state.interval == 1 || sigmas.size() - 1 <= static_cast<size_t>(state.warmup)) {
+                    state.disabled = true;
+                } else {
+                    for (size_t i = 0; i + 1 < sigmas.size(); ++i) {
+                        state.times.push_back(leaf.resolved_parameterization().timestep(sigmas[i]));
+                        state.endpoints.push_back(sigmas[i + 1]);
+                    }
+                }
+            }
+            if (!state.disabled && (step.solver_index != state.step + 1 || state.step >= int(state.times.size()) ||
+                                    sigma != sigmas[state.step])) {
+                LOG_WARN("LiteCa requires consecutive Euler evaluations, using full inference");
+                state.disabled = true;
+            }
+            if (!state.disabled)
+                step.liteca = &state;
         }
         const auto cache = caches.find(&leaf.resolved_parameterization());
         if (cache != caches.end()) {
@@ -702,6 +751,8 @@ namespace sd::dgl::ops {
             state.caches.try_emplace(parameterization, cache, step.solver_index, sigma);
         }
         auto result = Evaluation(*this, x, sigma, step, state).run(resources.options.need_unconditional);
+        if (!resources.liteca.empty())
+            resources.fit_liteca();
         resources.spectrum.record(result.pred, step);
         return result;
     }
@@ -709,6 +760,11 @@ namespace sd::dgl::ops {
     void PredictionExecution::log_cache_summary() const {
         for (const auto& [parameterization, cache] : resources_->caches)
             sd_sample::log_condition_cache_summary(cache, resources_->sigmas.size() - 1);
+        for (const auto& entry : resources_->liteca) {
+            const auto& state = entry.second;
+            if (state.step)
+                LOG_INFO("LiteCa rank %d: %d full, %d skipped", state.rank, state.full_count, state.step - state.full_count);
+        }
         resources_->spectrum.log_summary();
     }
 }  // namespace sd::dgl::ops

@@ -498,7 +498,8 @@ namespace Flux {
                                                       ggml_tensor* pe,
                                                       ggml_tensor* mask                   = nullptr,
                                                       std::vector<ModulationOut> img_mods = {},
-                                                      std::vector<ModulationOut> txt_mods = {}) {
+                                                      std::vector<ModulationOut> txt_mods = {},
+                                                      sd::LiteCaGraph* lc                 = nullptr) {
             // img: [N, n_img_token, hidden_size]
             // txt: [N, n_txt_token, hidden_size]
             // pe: [n_img_token + n_txt_token, d_head/2, 2, 2]
@@ -525,6 +526,11 @@ namespace Flux {
             }
             ModulationOut img_mod1 = img_mods[0];
             ModulationOut img_mod2 = img_mods[1];
+            if (lc && lc->probing()) {
+                lc->gate(img_mod1.gate);
+                lc->gate(img_mod2.gate);
+                return {img, txt};
+            }
             if (txt_mods.empty()) {
                 if (prune_mod) {
                     txt_mods = get_distil_txt_mod(ctx, vec);
@@ -576,10 +582,15 @@ namespace Flux {
                                              txt->ne[1] * attn->nb[1]);  // [N, n_img_token, hidden_size]
 
             // calculate the img bloks
-            img = ggml_add(ctx->ggml_ctx, img, ggml_mul(ctx->ggml_ctx, img_attn->post_attention(ctx, img_attn_out), img_mod1.gate));
+            auto projected = img_attn->post_attention(ctx, img_attn_out);
+            if (lc)
+                lc->add(projected);
+            img = ggml_add(ctx->ggml_ctx, img, ggml_mul(ctx->ggml_ctx, projected, img_mod1.gate));
 
             auto img_mlp_out = img_mlp->forward(ctx, Flux::modulate(ctx, img_norm2->forward(ctx, img), img_mod2.shift, img_mod2.scale));
 
+            if (lc)
+                lc->add(img_mlp_out);
             img = ggml_add(ctx->ggml_ctx, img, ggml_mul(ctx->ggml_ctx, img_mlp_out, img_mod2.gate));
 
             // calculate the txt bloks
@@ -645,7 +656,8 @@ namespace Flux {
                              ggml_tensor* vec,
                              ggml_tensor* pe,
                              ggml_tensor* mask               = nullptr,
-                             std::vector<ModulationOut> mods = {}) {
+                             std::vector<ModulationOut> mods = {},
+                             sd::LiteCaGraph* lc             = nullptr) {
             // x: [N, n_token, hidden_size]
             // pe: [n_token, d_head/2, 2, 2]
             // return: [N, n_token, hidden_size]
@@ -666,6 +678,10 @@ namespace Flux {
 
                     mod = modulation->forward(ctx, vec)[0];
                 }
+            }
+            if (lc && lc->probing()) {
+                lc->gate(mod.gate);
+                return x;
             }
 
             auto x_mod   = Flux::modulate(ctx, pre_norm->forward(ctx, x), mod.shift, mod.scale);
@@ -695,6 +711,8 @@ namespace Flux {
             auto attn_mlp = ggml_concat(ctx->ggml_ctx, attn, mlp, 0);  // [N, n_token, hidden_size + mlp_hidden_dim]
             auto output   = linear2->forward(ctx, attn_mlp);           // [N, n_token, hidden_size]
 
+            if (lc)
+                lc->add(output);
             output = ggml_add(ctx->ggml_ctx, x, ggml_mul(ctx->ggml_ctx, output, mod.gate));
             return output;
         }
@@ -730,7 +748,8 @@ namespace Flux {
 
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
-                             ggml_tensor* c) {
+                             ggml_tensor* c,
+                             sd::LiteCaGraph* lc = nullptr) {
             // x: [N, n_token, hidden_size]
             // c: [N, hidden_size]
             // return: [N, n_token, patch_size * patch_size * out_channels]
@@ -750,6 +769,8 @@ namespace Flux {
                 scale      = m_vec[1];
             }
 
+            if (lc)
+                lc->readout(x, scale, *norm_final, *linear);
             x = Flux::modulate(ctx, norm_final->forward(ctx, x), shift, scale);
             x = linear->forward(ctx, x);
 
@@ -1015,7 +1036,8 @@ namespace Flux {
                                   std::vector<int> skip_layers                   = {},
                                   ggml_tensor* pulid_id                          = nullptr,
                                   float pulid_id_weight                          = 1.0f,
-                                  const FluxImageBlockProcessor* image_processor = nullptr) {
+                                  const FluxImageBlockProcessor* image_processor = nullptr,
+                                  sd::LiteCaGraph* lc                            = nullptr) {
             auto img_in      = std::dynamic_pointer_cast<Linear>(blocks["img_in"]);
             auto txt_in      = std::dynamic_pointer_cast<Linear>(blocks["txt_in"]);
             auto final_layer = std::dynamic_pointer_cast<LastLayer>(blocks["final_layer"]);
@@ -1073,6 +1095,8 @@ namespace Flux {
                 }
             }
 
+            if (lc && lc->begin(img))
+                return final_layer->forward(ctx, img, vec, lc);
             std::vector<ModulationOut> ds_img_mods;
             std::vector<ModulationOut> ds_txt_mods;
             std::vector<ModulationOut> ss_mods;
@@ -1111,9 +1135,11 @@ namespace Flux {
 
                 auto block = std::dynamic_pointer_cast<DoubleStreamBlock>(blocks["double_blocks." + std::to_string(i)]);
 
-                auto img_txt = block->forward(ctx, img, txt, vec, pe, txt_img_mask, ds_img_mods, ds_txt_mods);
+                auto img_txt = block->forward(ctx, img, txt, vec, pe, txt_img_mask, ds_img_mods, ds_txt_mods, lc);
                 img          = img_txt.first;   // [N, n_img_token, hidden_size]
                 txt          = img_txt.second;  // [N, n_txt_token, hidden_size]
+                if (lc)
+                    lc->cut("flux.double_blocks." + std::to_string(i));
                 sd::ggml_graph_cut::mark_graph_cut(img, "flux.double_blocks." + std::to_string(i), "img");
                 sd::ggml_graph_cut::mark_graph_cut(txt, "flux.double_blocks." + std::to_string(i), "txt");
 
@@ -1139,7 +1165,9 @@ namespace Flux {
                 }
                 auto block = std::dynamic_pointer_cast<SingleStreamBlock>(blocks["single_blocks." + std::to_string(i)]);
 
-                txt_img = block->forward(ctx, txt_img, vec, pe, txt_img_mask, ss_mods);
+                txt_img = block->forward(ctx, txt_img, vec, pe, txt_img_mask, ss_mods, lc);
+                if (lc)
+                    lc->cut("flux.single_blocks." + std::to_string(i));
                 sd::ggml_graph_cut::mark_graph_cut(txt_img, "flux.single_blocks." + std::to_string(i), "txt_img");
 
                 const bool native_pulid  = pulid_run && (i % config.pulid_single_interval == 0);
@@ -1183,8 +1211,12 @@ namespace Flux {
                                txt_img->nb[2],
                                txt->ne[1] * txt_img->nb[1]);  // [N, n_img_token, hidden_size]
 
+            if (lc && lc->probing())
+                return lc->table();
+            if (lc)
+                lc->finish(img);
             if (final_layer) {
-                img = final_layer->forward(ctx, img, vec);  // (N, T, patch_size ** 2 * out_channels)
+                img = final_layer->forward(ctx, img, vec, lc);  // (N, T, patch_size ** 2 * out_channels)
             }
 
             return img;
@@ -1290,7 +1322,8 @@ namespace Flux {
                                          std::vector<int> skip_layers                   = {},
                                          ggml_tensor* pulid_id                          = nullptr,
                                          float pulid_id_weight                          = 1.0f,
-                                         const FluxImageBlockProcessor* image_processor = nullptr) {
+                                         const FluxImageBlockProcessor* image_processor = nullptr,
+                                         sd::LiteCaGraph* lc                            = nullptr) {
             GGML_ASSERT(x->ne[3] == 1);
 
             int64_t W      = x->ne[0];
@@ -1338,7 +1371,9 @@ namespace Flux {
             }
 
             auto out = forward_orig(ctx, img, context, timestep, y, guidance, pe, mod_index_arange, skip_layers,
-                                    pulid_id, pulid_id_weight, image_processor);  // [N, num_tokens, C * patch_size * patch_size]
+                                    pulid_id, pulid_id_weight, image_processor, lc);  // [N, num_tokens, C * patch_size * patch_size]
+            if (lc && lc->probing())
+                return out;
 
             if (out->ne[1] > img_tokens) {
                 out = ggml_view_3d(ctx->ggml_ctx, out, out->ne[0], img_tokens, out->ne[2], out->nb[1], out->nb[2], 0);
@@ -1363,7 +1398,8 @@ namespace Flux {
                              std::vector<int> skip_layers                   = {},
                              ggml_tensor* pulid_id                          = nullptr,
                              float pulid_id_weight                          = 1.0f,
-                             const FluxImageBlockProcessor* image_processor = nullptr) {
+                             const FluxImageBlockProcessor* image_processor = nullptr,
+                             sd::LiteCaGraph* lc                            = nullptr) {
             // Forward pass of DiT.
             // x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
             // timestep: (N,) tensor of diffusion timesteps
@@ -1404,7 +1440,7 @@ namespace Flux {
                                            skip_layers,
                                            pulid_id,
                                            pulid_id_weight,
-                                           image_processor);
+                                           image_processor, lc);
             }
         }
     };
@@ -1449,6 +1485,10 @@ namespace Flux {
 
             flux = Flux(config);
             flux.init(params_ctx, tensor_storage_map, prefix);
+        }
+
+        bool supports_liteca() const override {
+            return version == VERSION_FLUX && !config.share_modulation && config.depth + config.depth_single_blocks > 0;
         }
 
         std::string get_desc() override {
@@ -1604,7 +1644,8 @@ namespace Flux {
                                         ? nullptr
                                         : make_input(pulid_id_tensor);
 
-            auto runner_ctx = get_context();
+            auto runner_ctx = get_context(liteca_state ? gf : nullptr);
+            sd::LiteCaGraph cache(&runner_ctx, liteca_state);
 
             ggml_tensor* out = flux.forward(&runner_ctx,
                                             x,
@@ -1620,7 +1661,7 @@ namespace Flux {
                                             skip_layers,
                                             pulid_id,
                                             pulid_id_weight,
-                                            image_processor);
+                                            image_processor, cache.active());
 
             ggml_build_forward_expand(gf, out);
 

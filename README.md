@@ -143,8 +143,8 @@ generation or reduce memory usage, see the
 - **Generation**: negative prompts, webui-style token weighting,
   [images in prompts](./docs/guides/prompt_images.md), hires fix, VAE tiling, and a wide
   range of [samplers and schedulers](./docs/guides/sampling.md).
-- **Inference caching**: [UCache, EasyCache, DBCache, TaylorSeer, Cache-DiT, and
-  Spectrum](./docs/guides/caching.md) skip redundant computation across steps.
+- **Inference caching**: [UCache, EasyCache, DBCache, TaylorSeer, Cache-DiT,
+  Spectrum, and LiteCa](./docs/guides/caching.md) skip redundant computation across steps.
 - **Reproducible outputs**: every image and video embeds the exact program and
   seed that produced it, so results can be rerun. Images also carry
   WebUI-compatible parameters, and `--rng cuda` (default) / `--rng cpu` match the

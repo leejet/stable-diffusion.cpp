@@ -8,6 +8,7 @@
 #include "core/ggml_runner.h"
 #include "core/tensor_ggml.hpp"
 #include "model/common/rope_circular.hpp"
+#include "model/diffusion/liteca.hpp"
 #include "model/diffusion/minimax_h3_reference.hpp"
 #include "model_manager.h"
 
@@ -194,6 +195,7 @@ static inline const sd::Tensor<T>& tensor_or_empty(const sd::Tensor<T>* tensor) 
 struct DiffusionModelRunner : public GGMLRunner {
 protected:
     std::string prefix;
+    sd::LiteCaState* liteca_state = nullptr;
 
     std::vector<float> finish_rope_pe(Rope::Embedding embedding) {
         Rope::apply_circular(embedding, circular_x_enabled, circular_y_enabled);
@@ -209,6 +211,10 @@ public:
 
     virtual sd::Tensor<float> compute(int n_threads,
                                       const DiffusionParams& diffusion_params) = 0;
+
+    sd::Tensor<float> compute_liteca(int n_threads, const DiffusionParams& params, sd::LiteCaState& state);
+
+    virtual bool supports_liteca() const { return false; }
 
     virtual int get_patch_size() const {
         return 1;
