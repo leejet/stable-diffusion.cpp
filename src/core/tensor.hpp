@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <numeric>
@@ -1045,33 +1046,73 @@ namespace sd {
             const int64_t output_width  = output_shape[0];
             const int64_t output_height = output_shape[1];
             const int64_t input_plane   = input_width * input_height;
-            const int64_t output_plane  = output_width * output_height;
             const int64_t plane_count   = input.numel() / input_plane;
 
             auto x_contributors = make_interpolate_contributors(input_width, output_width, mode, antialias);
             auto y_contributors = make_interpolate_contributors(input_height, output_height, mode, antialias);
 
-            parallel_for(0, plane_count * output_height, std::max<int64_t>(1, 16384 / output_width), [&](int64_t begin, int64_t end) {
+            // Ranges [first, last) of input columns that the x filter reads.
+            std::vector<std::pair<int64_t, int64_t>> reads;
+            reads.reserve(x_contributors.size());
+            for (const auto& x_axis : x_contributors) {
+                reads.push_back({x_axis.front().index, x_axis.back().index + 1});
+            }
+            std::sort(reads.begin(), reads.end());
+            std::vector<std::pair<int64_t, int64_t>> column_ranges;
+            for (const auto& read : reads) {
+                if (column_ranges.empty() || read.first > column_ranges.back().second) {
+                    column_ranges.push_back(read);
+                } else {
+                    column_ranges.back().second = std::max(column_ranges.back().second, read.second);
+                }
+            }
+
+            // The combined row holds only these columns, one range after the other.
+            std::vector<int64_t> range_offsets;
+            int64_t combined_width = 0;
+            for (const auto& range : column_ranges) {
+                range_offsets.push_back(combined_width);
+                combined_width += range.second - range.first;
+            }
+            for (auto& x_axis : x_contributors) {
+                const auto next     = std::upper_bound(column_ranges.begin(), column_ranges.end(), x_axis.front().index,
+                                                       [](int64_t index, const auto& range) { return index < range.first; });
+                const size_t range  = static_cast<size_t>(next - column_ranges.begin()) - 1;
+                const int64_t shift = column_ranges[range].first - range_offsets[range];
+                for (auto& xc : x_axis) {
+                    xc.index -= shift;
+                }
+            }
+
+            // The filter is separable: combine the input rows along y first, then filter the combined row along x.
+            // As a std::function, the loop is compiled once for both the serial and the parallel path. GCC 13 made a
+            // much slower copy when it inlined the loop here.
+            const std::function<void(int64_t, int64_t)> resize_rows = [&](int64_t begin, int64_t end) {
+                std::vector<double> combined(static_cast<size_t>(combined_width));
                 for (int64_t row = begin; row < end; ++row) {
-                    const int64_t plane               = row / output_height;
-                    const int64_t y                   = row % output_height;
-                    const int64_t input_plane_offset  = plane * input_plane;
-                    const int64_t output_plane_offset = plane * output_plane;
-                    const auto& y_axis                = y_contributors[static_cast<size_t>(y)];
-                    for (int64_t x = 0; x < output_width; ++x) {
-                        const auto& x_axis = x_contributors[static_cast<size_t>(x)];
-                        double value       = 0.0;
-                        for (const auto& yc : y_axis) {
-                            const int64_t input_row_offset = input_plane_offset + yc.index * input_width;
-                            for (const auto& xc : x_axis) {
-                                value += static_cast<double>(input.data()[input_row_offset + xc.index]) *
-                                         xc.weight * yc.weight;
+                    const T* input_rows = input.data() + row / output_height * input_plane;
+                    T* output_row       = output.data() + row * output_width;
+
+                    std::fill(combined.begin(), combined.end(), 0.0);
+                    for (const auto& yc : y_contributors[static_cast<size_t>(row % output_height)]) {
+                        const T* input_row = input_rows + yc.index * input_width;
+                        double* sum        = combined.data();
+                        for (const auto& range : column_ranges) {
+                            for (int64_t x = range.first; x < range.second; ++x) {
+                                *sum++ += static_cast<double>(input_row[x]) * yc.weight;
                             }
                         }
-                        output.data()[output_plane_offset + y * output_width + x] = static_cast<T>(value);
+                    }
+                    for (int64_t x = 0; x < output_width; ++x) {
+                        double value = 0.0;
+                        for (const auto& xc : x_contributors[static_cast<size_t>(x)]) {
+                            value += combined[static_cast<size_t>(xc.index)] * xc.weight;
+                        }
+                        output_row[x] = static_cast<T>(value);
                     }
                 }
-            });
+            };
+            parallel_for(0, plane_count * output_height, std::max<int64_t>(1, 16384 / output_width), resize_rows);
 
             return output;
         }
